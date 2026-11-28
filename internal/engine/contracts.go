@@ -15,6 +15,11 @@ const maxOutputBytes = 1 << 20
 // outputContract is what the engine knows about the final message of one
 // role: how to validate it (R-ART-01) and which bytes to store.
 type outputContract struct {
+	// schema is the JSON Schema text that the engine passes to the runtime as
+	// agent.Request.OutputSchema, so that a host that validates structured
+	// output holds the agent to the contract. The engine validates the output
+	// itself in any case.
+	schema string
 	// validate checks the agent's output strictly and returns the canonical
 	// bytes of the stored artifact.
 	validate func(output []byte) ([]byte, error)
@@ -25,7 +30,7 @@ type outputContract struct {
 // arrive with the milestones that launch those roles (M2 and M3), so a
 // StartAttempt for another role is refused with ErrNoOutputContract.
 var contracts = map[domain.Role]outputContract{
-	domain.RoleImplementer: {validate: validateImplementation},
+	domain.RoleImplementer: {schema: artifact.ImplementationResultSchema, validate: validateImplementation},
 }
 
 // contractFor returns the output contract of the role.

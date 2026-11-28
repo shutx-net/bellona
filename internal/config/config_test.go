@@ -6,8 +6,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/strictjson"
@@ -50,7 +52,7 @@ func TestDecodeSpecExample(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode of the SPEC §14 example: %v", err)
 	}
-	if cfg.SchemaVersion != 1 {
+	if cfg.SchemaVersion != SchemaVersion {
 		t.Errorf("schemaVersion = %d", cfg.SchemaVersion)
 	}
 
@@ -79,7 +81,7 @@ func TestDecodeSpecExample(t *testing.T) {
 	if !reflect.DeepEqual(im.Effort, wantEffort) {
 		t.Errorf("implementer effort = %+v", im.Effort)
 	}
-	if !slices.Equal(im.Args, []string{"<host arguments that permit edits in the worktree>"}) {
+	if !slices.Equal(im.Args, []string{"--host-option-that-permits-edits-in-the-worktree"}) {
 		t.Errorf("implementer args = %q", im.Args)
 	}
 
@@ -152,10 +154,11 @@ func TestSpecExampleResolvesAndRoundTrips(t *testing.T) {
 
 // doc builds a layer document from the members after schemaVersion.
 func doc(members string) string {
+	version := strconv.Itoa(SchemaVersion)
 	if members == "" {
-		return `{"schemaVersion":1}`
+		return `{"schemaVersion":` + version + `}`
 	}
-	return `{"schemaVersion":1,` + members + `}`
+	return `{"schemaVersion":` + version + `,` + members + `}`
 }
 
 func agent(role, members string) string {
@@ -204,12 +207,12 @@ func checkDecodeError(t *testing.T, in string, want error, pointer string) {
 func TestDecodeRejectsMalformedDocuments(t *testing.T) {
 	tests := []decodeCase{
 		{"empty input", ``, strictjson.ErrInvalidJSON, ""},
-		{"invalid JSON", `{"schemaVersion":1,`, strictjson.ErrInvalidJSON, "/schemaVersion"},
+		{"invalid JSON", `{"schemaVersion":2,`, strictjson.ErrInvalidJSON, "/schemaVersion"},
 		{"not an object", `[]`, strictjson.ErrInvalidValue, ""},
 		{"null document", `null`, strictjson.ErrNull, ""},
 		{"trailing value", doc("") + doc(""), strictjson.ErrTrailingData, ""},
 		{"trailing garbage", doc("") + `x`, strictjson.ErrTrailingData, ""},
-		{"duplicate top-level member", `{"schemaVersion":1,"schemaVersion":1}`, strictjson.ErrDuplicateMember, "/schemaVersion"},
+		{"duplicate top-level member", `{"schemaVersion":2,"schemaVersion":2}`, strictjson.ErrDuplicateMember, "/schemaVersion"},
 		{"duplicate nested member", exec(`"strategy":"phased","strategy":"strict"`), strictjson.ErrDuplicateMember, "/execution/strategy"},
 		{"duplicate command name", cmds(`"x":{"argv":["a"]},"x":{"argv":["b"]}`), strictjson.ErrDuplicateMember, "/commands/x"},
 		{"unknown top-level member", doc(`"extra":1`), strictjson.ErrUnknownMember, "/extra"},
@@ -236,6 +239,13 @@ func TestDecodeRejectsMalformedDocuments(t *testing.T) {
 		{"boolean as string", exec(`"requirePlanApproval":"yes"`), strictjson.ErrInvalidValue, "/execution/requirePlanApproval"},
 		{"string as list", agent("planner", `"args":"x"`), strictjson.ErrInvalidValue, "/agents/planner/args"},
 		{"duration as number", exec(`"timeout":7200`), strictjson.ErrInvalidValue, "/execution/timeout"},
+		{"turnTimeout as number", exec(`"turnTimeout":3600`), strictjson.ErrInvalidValue, "/execution/turnTimeout"},
+		{"startupTimeout as number", exec(`"startupTimeout":120`), strictjson.ErrInvalidValue, "/execution/startupTimeout"},
+		{"phaseTimeout as number", exec(`"phaseTimeout":600`), strictjson.ErrInvalidValue, "/execution/phaseTimeout"},
+		{"cancelGracePeriod as number", exec(`"cancelGracePeriod":10`), strictjson.ErrInvalidValue, "/execution/cancelGracePeriod"},
+		{"cancelGracePeriod as boolean", exec(`"cancelGracePeriod":true`), strictjson.ErrInvalidValue, "/execution/cancelGracePeriod"},
+		{"null turnTimeout", exec(`"turnTimeout":null`), strictjson.ErrNull, "/execution/turnTimeout"},
+		{"null phaseTimeout", exec(`"phaseTimeout":null`), strictjson.ErrNull, "/execution/phaseTimeout"},
 		{"commands as list", doc(`"commands":[]`), strictjson.ErrInvalidValue, "/commands"},
 		{"cost out of range", exec(`"maxTurnCostUsd":1e999`), strictjson.ErrInvalidValue, "/execution/maxTurnCostUsd"},
 	}
@@ -248,7 +258,8 @@ func TestDecodeRejectsInvalidValues(t *testing.T) {
 	tooLongName := strings.Repeat("a", 65)
 	tests := []decodeCase{
 		{"schemaVersion 0", `{"schemaVersion":0}`, strictjson.ErrInvalidValue, "/schemaVersion"},
-		{"schemaVersion 2", `{"schemaVersion":2}`, strictjson.ErrInvalidValue, "/schemaVersion"},
+		{"schemaVersion 1, the version before the time limits", `{"schemaVersion":1}`, strictjson.ErrInvalidValue, "/schemaVersion"},
+		{"schemaVersion in the future", `{"schemaVersion":` + strconv.Itoa(SchemaVersion+1) + `}`, strictjson.ErrInvalidValue, "/schemaVersion"},
 
 		{"strategy direct", exec(`"strategy":"direct"`), strictjson.ErrInvalidValue, "/execution/strategy"},
 		{"unknown strategy", exec(`"strategy":"quick"`), strictjson.ErrInvalidValue, "/execution/strategy"},
@@ -269,6 +280,7 @@ func TestDecodeRejectsInvalidValues(t *testing.T) {
 		{"runtime starts with a digit", agent("planner", `"runtime":"1a"`), strictjson.ErrInvalidValue, "/agents/planner/runtime"},
 		{"runtime underscore", agent("planner", `"runtime":"claude_code"`), strictjson.ErrInvalidValue, "/agents/planner/runtime"},
 		{"blank model", agent("planner", `"model":"  "`), strictjson.ErrInvalidValue, "/agents/planner/model"},
+		{"NUL in model", agent("planner", `"model":"opus\u0000"`), strictjson.ErrInvalidValue, "/agents/planner/model"},
 
 		{"effort unknown mode", agent("planner", `"effort":{"mode":"auto"}`), strictjson.ErrInvalidValue, "/agents/planner/effort/mode"},
 		{"effort blank mode", agent("planner", `"effort":{"mode":""}`), strictjson.ErrInvalidValue, "/agents/planner/effort/mode"},
@@ -340,6 +352,10 @@ func TestDecodeRejectsEmptyStringMembers(t *testing.T) {
 		{"hostCustomization", agent("planner", `"hostCustomization":""`), strictjson.ErrInvalidValue, "/agents/planner/hostCustomization"},
 		{"strategy", exec(`"strategy":""`), strictjson.ErrInvalidValue, "/execution/strategy"},
 		{"timeout", exec(`"timeout":""`), strictjson.ErrInvalidValue, "/execution/timeout"},
+		{"turnTimeout", exec(`"turnTimeout":""`), strictjson.ErrInvalidValue, "/execution/turnTimeout"},
+		{"startupTimeout", exec(`"startupTimeout":""`), strictjson.ErrInvalidValue, "/execution/startupTimeout"},
+		{"phaseTimeout", exec(`"phaseTimeout":""`), strictjson.ErrInvalidValue, "/execution/phaseTimeout"},
+		{"cancelGracePeriod", exec(`"cancelGracePeriod":""`), strictjson.ErrInvalidValue, "/execution/cancelGracePeriod"},
 		{"independentReview", ver(`"independentReview":""`), strictjson.ErrInvalidValue, "/verification/independentReview"},
 		{"root", ws(`"root":""`), strictjson.ErrInvalidValue, "/workspace/root"},
 	} {
@@ -418,13 +434,13 @@ func TestContractTypes(t *testing.T) {
 }
 
 func TestValidateAcceptsAPartialLayerAndRejectsABadOne(t *testing.T) {
-	if err := (Config{SchemaVersion: 1}).Validate(); err != nil {
+	if err := (Config{SchemaVersion: SchemaVersion}).Validate(); err != nil {
 		t.Errorf("a layer with only the schema version is invalid: %v", err)
 	}
 	if err := (Config{}).Validate(); !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, strictjson.ErrInvalidValue) {
 		t.Errorf("a layer without a schema version: %v", err)
 	}
-	bad := Config{SchemaVersion: 1, Agents: Agents{Planner: &Agent{Model: " \t"}}}
+	bad := Config{SchemaVersion: SchemaVersion, Agents: Agents{Planner: &Agent{Model: " \t"}}}
 	err := bad.Validate()
 	var se *strictjson.Error
 	if !errors.As(err, &se) || se.Pointer != "/agents/planner/model" || !errors.Is(err, ErrInvalidConfig) {
@@ -548,6 +564,216 @@ func TestLimits(t *testing.T) {
 	if got, _ := Defaults().Limits(); got.Value(domain.LimitTimeout) != "2h0m0s" {
 		t.Errorf("canonical timeout = %q", got.Value(domain.LimitTimeout))
 	}
+}
+
+// timeoutMembers are the duration members of execution, by JSON name, with the
+// text of a valid value for each.
+var timeoutMembers = []struct{ member, valid string }{
+	{"timeout", "2h"},
+	{"turnTimeout", "45m"},
+	{"startupTimeout", "90s"},
+	{"phaseTimeout", "30m"},
+	{"cancelGracePeriod", "5s"},
+}
+
+// TestTimeoutMembersRejectInvalidValues: every duration member takes a positive
+// Go duration, and the error names the member by its JSON Pointer. An empty
+// string is rejected by Decode, because it could not be told from an absent
+// member.
+func TestTimeoutMembersRejectInvalidValues(t *testing.T) {
+	for _, m := range timeoutMembers {
+		for _, bad := range []struct{ name, value string }{
+			{"zero", "0s"},
+			{"zero without a unit", "0"},
+			{"negative", "-1h"},
+			{"negative compound", "-1h30m"},
+			{"without a unit", "5"},
+			{"not a duration", "soon"},
+			{"unknown unit", "5 minutes"},
+			{"empty string", ""},
+			{"blank", " "},
+		} {
+			t.Run(m.member+"/"+bad.name, func(t *testing.T) {
+				in := exec(`"` + m.member + `":"` + bad.value + `"`)
+				checkDecodeError(t, in, strictjson.ErrInvalidValue, "/execution/"+m.member)
+				// Validate, which a layer built in Go passes through, rejects the
+				// same values except the empty one, which means unset there.
+				if bad.value == "" {
+					return
+				}
+				var c Config
+				c.SchemaVersion = SchemaVersion
+				set(t, &c, "execution."+m.member, bad.value)
+				var se *strictjson.Error
+				err := c.Validate()
+				if !errors.As(err, &se) || se.Pointer != "/execution/"+m.member || !errors.Is(err, ErrInvalidConfig) {
+					t.Errorf("Validate = %v, want an invalid configuration error at /execution/%s", err, m.member)
+				}
+				if !strings.Contains(err.Error(), m.member) {
+					t.Errorf("the message %q does not name the member", err)
+				}
+			})
+		}
+	}
+}
+
+func TestTimeoutMembersAccept(t *testing.T) {
+	for _, m := range timeoutMembers {
+		for _, value := range []string{m.valid, "1h30m", "90s", "1.5h", "250ms", "1m30s"} {
+			t.Run(m.member+"/"+value, func(t *testing.T) {
+				cfg := mustDecode(t, exec(`"`+m.member+`":"`+value+`"`))
+				if got := leaf(t, cfg, "execution."+m.member); got != value {
+					t.Errorf("%s = %v, want %s", m.member, got, value)
+				}
+			})
+		}
+	}
+	// The members are independent: no limit has to be below or above another.
+	mustDecode(t, exec(`"timeout":"1m","turnTimeout":"2h","startupTimeout":"3h","phaseTimeout":"4h","cancelGracePeriod":"5h"`))
+}
+
+// TestDefaultsTimeouts: the provisional defaults of the Turn, startup and grace
+// limits, and no Phase limit.
+func TestDefaultsTimeouts(t *testing.T) {
+	e := Defaults().Execution
+	if e.TurnTimeout != "1h" || e.StartupTimeout != "2m" || e.CancelGracePeriod != "10s" || e.Timeout != "2h" {
+		t.Errorf("defaults = turn %q, startup %q, grace %q, run %q", e.TurnTimeout, e.StartupTimeout, e.CancelGracePeriod, e.Timeout)
+	}
+	if e.PhaseTimeout != "" {
+		t.Errorf("the default phaseTimeout is %q, want it unset", e.PhaseTimeout)
+	}
+	// The defaults are the layer under every other one.
+	eff, err := Resolve(Inputs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(eff.Execution, e) {
+		t.Errorf("an empty resolution is %+v, want the defaults %+v", eff.Execution, e)
+	}
+}
+
+// TestValidateEffectiveRequiresTimeouts: the three limits that have a default
+// must be set in an effective configuration; the Run limit and the Phase limit
+// need not be.
+func TestValidateEffectiveRequiresTimeouts(t *testing.T) {
+	for _, tt := range []struct {
+		member string
+		unset  func(*Execution)
+		need   bool
+	}{
+		{"turnTimeout", func(e *Execution) { e.TurnTimeout = "" }, true},
+		{"startupTimeout", func(e *Execution) { e.StartupTimeout = "" }, true},
+		{"cancelGracePeriod", func(e *Execution) { e.CancelGracePeriod = "" }, true},
+		{"phaseTimeout", func(e *Execution) { e.PhaseTimeout = "" }, false},
+		{"timeout", func(e *Execution) { e.Timeout = "" }, false},
+	} {
+		t.Run(tt.member, func(t *testing.T) {
+			c := Defaults()
+			c.Execution.PhaseTimeout = "20m"
+			tt.unset(&c.Execution)
+			err := c.ValidateEffective()
+			if !tt.need {
+				if err != nil {
+					t.Fatalf("an effective configuration without %s is refused: %v", tt.member, err)
+				}
+				return
+			}
+			var se *strictjson.Error
+			if !errors.As(err, &se) || !errors.Is(err, ErrInvalidConfig) || se.Pointer != "/execution/"+tt.member {
+				t.Fatalf("ValidateEffective = %v, want an invalid configuration error at /execution/%s", err, tt.member)
+			}
+		})
+	}
+}
+
+func TestTimeLimits(t *testing.T) {
+	t.Run("the defaults", func(t *testing.T) {
+		got, err := Defaults().TimeLimits()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := TimeLimits{Run: 2 * time.Hour, Turn: time.Hour, Startup: 2 * time.Minute, Grace: 10 * time.Second}
+		if got != want {
+			t.Errorf("TimeLimits = %+v, want %+v (no Phase limit)", got, want)
+		}
+	})
+	t.Run("a Phase limit and no Run limit", func(t *testing.T) {
+		c := Defaults()
+		c.Execution.Timeout = ""
+		c.Execution.PhaseTimeout = "25m"
+		c.Execution.TurnTimeout = "1h30m"
+		got, err := c.TimeLimits()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := TimeLimits{Phase: 25 * time.Minute, Turn: 90 * time.Minute, Startup: 2 * time.Minute, Grace: 10 * time.Second}
+		if got != want {
+			t.Errorf("TimeLimits = %+v, want %+v (no Run limit)", got, want)
+		}
+	})
+	t.Run("the frozen form decodes to the same limits", func(t *testing.T) {
+		c := Defaults()
+		c.Execution.PhaseTimeout = "10m"
+		data, err := strictjson.EncodeIndent(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frozen, err := Decode(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, errA := c.TimeLimits()
+		b, errB := frozen.TimeLimits()
+		if errA != nil || errB != nil || a != b {
+			t.Errorf("TimeLimits before and after the freeze: %+v (%v), %+v (%v)", a, errA, b, errB)
+		}
+	})
+	for _, tt := range []struct {
+		name    string
+		mutate  func(*Execution)
+		pointer string
+	}{
+		{"turnTimeout unset", func(e *Execution) { e.TurnTimeout = "" }, "/execution/turnTimeout"},
+		{"startupTimeout unset", func(e *Execution) { e.StartupTimeout = "" }, "/execution/startupTimeout"},
+		{"cancelGracePeriod unset", func(e *Execution) { e.CancelGracePeriod = "" }, "/execution/cancelGracePeriod"},
+		{"turnTimeout invalid", func(e *Execution) { e.TurnTimeout = "soon" }, "/execution/turnTimeout"},
+		{"startupTimeout zero", func(e *Execution) { e.StartupTimeout = "0s" }, "/execution/startupTimeout"},
+		{"cancelGracePeriod negative", func(e *Execution) { e.CancelGracePeriod = "-5s" }, "/execution/cancelGracePeriod"},
+		{"phaseTimeout invalid", func(e *Execution) { e.PhaseTimeout = "5" }, "/execution/phaseTimeout"},
+		{"timeout invalid", func(e *Execution) { e.Timeout = "-1h" }, "/execution/timeout"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := Defaults()
+			tt.mutate(&c.Execution)
+			got, err := c.TimeLimits()
+			var se *strictjson.Error
+			if !errors.Is(err, ErrInvalidConfig) || !errors.As(err, &se) || se.Pointer != tt.pointer {
+				t.Fatalf("TimeLimits = %+v, %v; want an invalid configuration error at %s", got, err, tt.pointer)
+			}
+			if got != (TimeLimits{}) {
+				t.Errorf("TimeLimits returned %+v with an error", got)
+			}
+		})
+	}
+	t.Run("the empty configuration", func(t *testing.T) {
+		if _, err := (Config{}).TimeLimits(); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("TimeLimits of the zero Config = %v", err)
+		}
+	})
+	t.Run("domain.Limits does not change", func(t *testing.T) {
+		// The new limits are not amendable (SPEC §6.3) and are not part of the
+		// limits that the Run records in ManifestFrozen.
+		c := Defaults()
+		want, err := c.Limits()
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.Execution.TurnTimeout, c.Execution.PhaseTimeout = "5m", "7m"
+		got, err := c.Limits()
+		if err != nil || got != want {
+			t.Errorf("Limits = %+v, %v after changing the Turn and Phase limits; want %+v", got, err, want)
+		}
+	})
 }
 
 func TestCloneSharesNothing(t *testing.T) {

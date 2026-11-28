@@ -376,7 +376,7 @@ Record question cancellation and invalidation as events. Bind approval to the ha
 The user continues a `Blocked` Run with `resume` after resolving the cause, for example by fixing the environment or authentication. If the cause is an exhausted limit, the user may raise that limit with an explicit policy amendment. A policy amendment:
 
 - is requested only by the user through the CLI, never by an LLM or by lower-priority configuration;
-- may change only execution limits (retry and replan limits, time limits, and per-Turn step and cost caps), not role definitions, contracts, or the workflow. Each change names the limit by its configuration key (`maxPhaseRetries`, `maxReplans`, `timeout`, `maxAgentSteps`, or `maxTurnCostUsd`) and gives the value in canonical text, with `unlimited` for a cap that is not set;
+- may change only execution limits (retry and replan limits, the Run time limit, and per-Turn step and cost caps), not role definitions, contracts, or the workflow. Each change names the limit by its configuration key (`maxPhaseRetries`, `maxReplans`, `timeout`, `maxAgentSteps`, or `maxTurnCostUsd`) and gives the value in canonical text, with `unlimited` for a cap that is not set. The Turn, startup, and Phase timeouts and the cancellation grace period (§14) are frozen with the policy and cannot be amended;
 - is accepted only while the Run is `Blocked`;
 - is appended to the journal as a `PolicyAmended` event that records the previous value, the new value, and the time. The frozen `manifest.json` and `policy.json` are not rewritten; the effective policy is derived from them plus the amendments in the journal.
 
@@ -416,16 +416,19 @@ Agent output does not contain identifiers that the engine assigns, such as the P
 ```json
 {
   "schemaVersion": 1,
-  "attemptId": "attempt-07",
-  "role": "evaluator",
+  "attemptId": "attempt-03",
+  "role": "implementer",
   "planRevision": 1,
   "phaseId": "phase-01",
-  "baseCommit": "<commit>",
-  "subject": {"attemptId": "attempt-03", "commit": "<commit>", "tree": "<tree>"}
+  "sessionId": "<uuid>",
+  "runtime": "claude-code",
+  "model": "sonnet",
+  "effort": "high",
+  "workspace": "<absolute path of the working directory>"
 }
 ```
 
-`subject` is present for Evaluator Attempts and identifies the Implementer Attempt and the candidate commit under review. The binding is stored at `attempts/<attempt-id>/attempt.json` (§12) and is the mechanism behind invariant 4: an output is accepted only if its Attempt's binding matches the current Plan Revision and the Phase's current Attempt. References that the agent chooses, such as `dependsOn`, `criterionId`, the `phaseId` of a Coordinator decision, and a recommended option, remain in the output and are validated.
+The binding of M1a records the Attempt, its role, the Plan Revision and the Phase where the role works for one, the session ID assigned before launch, the runtime, the model and effort that were requested, and the working directory. Members that do not apply are absent. Later milestones add two members, each under a new schema version of the binding: `baseCommit`, the commit that the Attempt's worktree starts from (M1b), and `subject` (M3). `subject` is present for Evaluator Attempts and identifies the Implementer Attempt and the candidate commit under review, for example `{"attemptId": "attempt-03", "commit": "<commit>", "tree": "<tree>"}`. The binding is stored at `attempts/<attempt-id>/attempt.json` (§12) and is the mechanism behind invariant 4: an output is accepted only if its Attempt's binding matches the current Plan Revision and the Phase's current Attempt. References that the agent chooses, such as `dependsOn`, `criterionId`, the `phaseId` of a Coordinator decision, and a recommended option, remain in the output and are validated.
 
 ### Plan
 
@@ -699,58 +702,101 @@ Even with the same plan, integration results may vary with parallel completion o
 ## 11. Agent runtime abstraction
 
 ```go
-// Conceptual interface; exact signatures are not yet frozen.
-type AgentRuntime interface {
-    Capabilities(ctx context.Context) (Capabilities, error)
-    Start(ctx context.Context, req AgentRequest) (Execution, error)
-    Resume(ctx context.Context, sessionID string, req AgentRequest) (Execution, error)
+// The AgentRuntime contract, frozen in M1a (package internal/agent).
+// Comments are abbreviated; the package documentation states the details.
+type Runtime interface {
+    Describe(ctx context.Context) (Description, error)
+    Start(ctx context.Context, req Request) (Execution, error)
+    Resume(ctx context.Context, sessionID SessionID, req Request) (Execution, error)
 }
 
 type Execution interface {
-    Events() <-chan AgentEvent
-    Wait() (ExecutionResult, error)
-    Cancel(ctx context.Context) error // Staged: graceful interrupt, terminate, kill (§11.2)
+    Events() <-chan Event             // Best-effort observations; closed before Wait returns
+    Wait() (Result, error)            // Returns after the process is reaped and its output consumed
+    Cancel(ctx context.Context) error // Staged stop (§11.2); ctx bounds only the caller's wait
 }
 
-type AgentRequest struct {
-    Role          string
-    Model         string
-    Effort        string
-    Instructions  string
-    Workspace     string
-    Inputs        []ArtifactRef
-    OutputSchema  string
-    SessionID     string     // Assigned by the engine before launch, where supported
-    Limits        TurnLimits // Per-Turn step and cost caps, where supported (§14.2)
-    Customization string     // Host customization scope for the role (§14)
-    Env           []string   // Names of additional environment variables to pass (§14)
-    Scope         *ScopeRules // Generated permission rules under scope enforcement (§14)
-    Subagents     string     // Whether the role may delegate to host subagents (§11.1)
-    ExtraArgs     []string   // User-configured host arguments for the role (§14)
+type Description struct {
+    Name                   string       // The value of agents.<role>.runtime, such as "claude-code"
+    HostVersion            string       // Observed host version; empty when unknown
+    Capabilities           Capabilities // Optional features of the host and adapter
+    OwnedArgs              []string     // Options that the adapter owns; args must not contain them (§14)
+    OwnedEnv               []string     // Variables that the adapter sets itself; env must not name them
+    BaselineEnv            []string     // Variables passed from Bellona's environment when set
+    MaxRoleDefinitionBytes int          // Longest role definition the adapter can pass; 0 when unlimited
+    UsageForm              UsageForm    // turn or session_cumulative (§14.2)
 }
 
-type ExecutionResult struct {
-    SessionID         string
-    Outcome           string             // completed, limit_reached, output_invalid, failed, interrupted
-    Output            []byte             // Final structured output, if any
-    ExitCode          int
+type Request struct {
+    Role           Role
+    Model          string        // Empty means the host default
+    Effort         string        // Empty means the host default
+    RoleDefinition []byte        // Frozen role definition, passed where the host keeps a system prompt
+    Instructions   string        // User message of this Turn; never part of the arguments
+    Workspace      string        // Absolute working directory
+    Inputs         []ArtifactRef
+    OutputSchema   string        // JSON Schema of the final output, if the role has one
+    SessionID      SessionID     // Assigned by the engine before launch, where supported
+    Limits         TurnLimits    // Per-Turn step and cost caps, where supported (§14.2)
+    Timeouts       Timeouts      // Turn timeout, startup timeout, and cancellation grace period (§11.2)
+    Customization  Customization // Resolved host customization scope for the role (§14)
+    MayDelegate    bool          // False: remove the tools that start other agents (§11.1)
+    Env            []string      // Names of additional environment variables to pass (§14)
+    ExtraArgs      []string      // User-configured host arguments for the role (§14)
+    Stdout, Stderr io.Writer     // Sinks for the raw process output (§12)
+}
+
+type Result struct {
+    SessionID         SessionID
+    Outcome           ExecutionOutcome   // completed, limit_reached, output_invalid, failed, interrupted
+    Output            []byte             // Final structured output, if any; never accepted when Stop is set
+    ExitCode          int                // -1 when the process was killed by a signal
+    Signal            string             // Name of that signal, such as SIGKILL
+    Stop              StopCause          // cancelled, turn_timeout, startup_timeout, receipt_mismatch; empty otherwise
+    Stages            []StopStage        // interrupt, terminate, kill, cleanup, each with its time
+    Detail            string             // Short host-neutral explanation of an outcome other than completed
+    Launch            Launch             // What the adapter applied (see below)
     Receipt           *LaunchReceipt     // Configuration the host reported as applied, if any
     PermissionDenials []PermissionDenial // Calls the host refused, if reported
     Models            []string           // Models that served the Turn, if reported
-    Usage             *Usage             // Tokens and cost, if reported; may be cumulative per session
+    Usage             Usage              // Tokens, cache tokens, and cost, if reported
+    SubagentsSpawned  *int               // Subagents the host started, if reported
+    PipesHeldOpen     bool               // A descendant outside the process group held the output open (§11.2)
 }
 ```
+
+`Describe` reports the adapter's identity, the observed host version, the capabilities, and the arguments and environment variables that the adapter owns. It may run the host to learn its version, never an agent. The engine calls it when it creates a Run and before the first launch of a Run that it opened, never while it opens a Run. The capabilities are the session ID before launch, resumption, native structured output, a graceful interrupt, detection of startup, a launch receipt, reporting of refused calls, reporting of usage, the per-Turn step cap, the per-Turn cost cap, the isolated customization scope, removal of the tools that start other agents, read-only subagents, and path-scoped permission rules. `Launch` records what the adapter applied: the resolved working directory, the session ID, the names of the environment variables it passed, the tools it removed, the customization scope, and whether each per-Turn cap was applied.
+
+The role definition reaches the runtime in `RoleDefinition`, separately from `Instructions`. Everything that varies between Turns, such as the Phase, the inputs, and the working directory, is in `Instructions`, the user message (Prompt layout, below).
+
+The runtime enforces the Turn and startup timeouts of the request. The engine enforces the Phase and Run time limits by calling `Cancel` (§11.2). The first stop cause wins, and a later one is ignored. A process that ended on its own before any stop began has no stop cause, even when a timer fires afterwards. The context passed to `Start` bounds the execution: cancelling it stops the execution like `Cancel`. The context passed to `Cancel` bounds only the caller's wait: the stop goes on when it ends, and it begins even when that context is already done.
+
+`Events` carries best-effort observations for the agent event log (§12, §15.1); the engine decides nothing from them. The event kinds are frozen in `internal/agent`: `launched`, `session_started`, `api_retry`, `rate_limit`, `tool_use`, `result`, `stop_stage`, `exited`, `record_discarded`, and `host_record`.
 
 The agent's final message is its output channel. The adapter captures it from the harness's output stream, using host-native structured output where the host supports it, and the engine validates it and writes the stored artifact. Agents do not write artifact files, so no output location has to be reserved inside a worktree or made writable outside it.
 
 Derive the outcome from the host's result, never from the exit code alone: a host can exit successfully after refusing the calls that the task needed.
 
-Everything beyond the session, outcome, output, and exit code is optional, and so is every capability: a session ID assigned before launch, native structured output, a launch receipt, per-Turn step and cost caps, a graceful interrupt, a customization scope, reporting of refused calls, path-scoped permission rules, removal of the tools that start other agents, and read-only subagents. The core must work when a capability is absent. A role setting that requires an absent capability fails configuration validation at Run start instead of being silently ignored.
+Everything beyond the session, outcome, output, and exit code is optional, and so is every capability: a session ID assigned before launch, native structured output, a launch receipt, per-Turn step and cost caps, a graceful interrupt, detection of startup, a customization scope, reporting of refused calls and of usage, path-scoped permission rules, removal of the tools that start other agents, and read-only subagents. The core must work when a capability is absent. A role setting that requires an absent capability fails configuration validation at Run start instead of being silently ignored. The engine checks the settings of every role at Run start through the runtime's description, so the configuration needs no knowledge of adapters.
 
-- **Launch receipt.** When the host reports the configuration it applied at session start, the adapter stores it with the Attempt: model, working directory, session ID, host version, permission mode, available tools, loaded extensions, sandbox state, and credential source, but never the credential. A receipt that contradicts a value the adapter itself set, namely the working directory, the session ID, the permission mode under scope enforcement (§14), or the absence of a tool that the adapter removed (§11.1), fails the Attempt as `MissingEnvironment`. Values that come from the user's host settings or from `args`, such as tools and permission mode, are recorded but not compared, because the adapter does not interpret `args`. The receipt matters because a host may ignore invalid settings without reporting an error.
-- **Refused calls.** Always record the calls that the host refused. A refusal is evidence, not an error: an agent may complete its task another way, and refusals are expected for a role whose tools are restricted. Use refusals to classify a failure only when the Attempt did not produce acceptable output. If a refused call was needed for the task, that failure is `MissingEnvironment`. A refusal caused by a rule that Bellona generated for scope enforcement is different: it means the plan's scope is too narrow, not that the environment is missing. The Implementer reports `needs_replan`, the engine passes the refused paths recorded for the Attempt to the Planner, and recovery follows the scope-amendment path (§6).
-- **Environment.** The adapter builds the environment of the agent process explicitly instead of inheriting Bellona's. It passes a baseline needed to run the host, such as the home directory, the search path, and the locale, plus the variables named in `agents.<role>.env`. Record the names in the manifest, never the values. Host variables can override the model, the effort level, or the credentials of a run, so an inherited environment would make the requested values unreliable.
+- **Launch receipt.** When the host reports the configuration it applied at session start, the adapter stores it with the Attempt: model, working directory, session ID, host version, permission mode, available tools, loaded extensions, sandbox state, and credential source, but never the credential. A receipt that contradicts a value the adapter itself set, namely the working directory, the session ID, the permission mode under scope enforcement (§14), or the absence of a tool that the adapter removed (§11.1), fails the Attempt as `MissingEnvironment`. The adapter checks the receipt as soon as the host reports it and stops a contradicting execution in stages (§11.2), so that an agent does not go on working in the wrong place; the engine classifies the Attempt with the same check. Values that come from the user's host settings or from `args`, such as tools and permission mode, are recorded but not compared, because the adapter does not interpret `args`. The receipt matters because a host may ignore invalid settings without reporting an error.
+- **Refused calls.** Always record the calls that the host refused. A refusal is evidence, not an error: an agent may complete its task another way, and refusals are expected for a role whose tools are restricted. Use refusals to classify a failure only when the Attempt did not produce acceptable output. If a refused call was needed for the task, that failure is `MissingEnvironment`. A refusal caused by a rule that Bellona generated for scope enforcement is different: it means the plan's scope is too narrow, not that the environment is missing. The Implementer reports `needs_replan`, the engine passes the refused paths recorded for the Attempt to the Planner, and recovery follows the scope-amendment path (§6). The Turn record keeps the tool name and the call identifier of each refusal; the input of the call stays only in the raw log.
+- **Environment.** The adapter builds the environment of the agent process explicitly instead of inheriting Bellona's. It passes a baseline needed to run the host, such as the home directory, the search path, and the locale, plus the variables named in `agents.<role>.env`. Record the names in the manifest, never the values. Host variables can override the model, the effort level, or the credentials of a run, so an inherited environment would make the requested values unreliable. A variable that the adapter sets itself, such as the host's own wait limit (§11.2), cannot be named in `agents.<role>.env`.
 - **Prompt layout.** The role definition SHOULD be identical across the Attempts of a role in a Run, and everything that varies, such as the Phase, the inputs, and the working directory, SHOULD go in the user message. A host that caches prompts can then reuse the role definition across Attempts and worktrees. Reuse across worktrees was observed with one model (§11.3); record cache usage for every Attempt, so that it can be confirmed for the models in use.
+
+The engine ends an Attempt from the result of its execution by the first rule that applies:
+
+1. The runtime failed to start the execution or could not determine how it ended, or it reported an outcome or a stop cause that the contract does not know: `Unknown` (§12.1). A launch can partly happen, so a failed start is not a certain non-launch.
+2. The launch receipt contradicts the launch, the session ID that the host reported in its result differs from the one assigned at launch, or the adapter stopped the execution for that reason: `Failed` with `MissingEnvironment`.
+3. The Turn timeout stopped the execution: `TimedOut`.
+4. The execution was cancelled, also by a Phase or Run time limit: `Cancelled`.
+5. The startup timeout stopped the execution: `Failed`, without an error class.
+6. The host reported `completed`: the output is validated against the role's contract. Valid output finishes the Attempt (`Finished`); invalid output fails it with `InvalidAgentOutput`.
+7. A per-Turn cap was reached: `Failed` with `TurnLimitReached` (§14.1).
+8. The host's own structured-output retries failed: `Failed` with `InvalidAgentOutput`.
+9. Otherwise: `Failed`, with `MissingEnvironment` when the host reported refused calls and without an error class when it did not.
+
+Output of a Turn that ends under rules 2 to 5 is never accepted, even when it is valid; it stays in the Turn's logs, and the Turn record notes that it was discarded. A refused call never fails an Attempt that produced valid output. Error classes beyond these are finalized in M3 (§14.1).
 
 | Runtime | Initial integration | Possible future integration |
 | --- | --- | --- |
@@ -765,7 +811,7 @@ MVP input requests are processed after the agent Turn and process finish. Persis
 
 ### 11.1 Process, session and turn lifecycle
 
-In the MVP, Bellona launches independent CLI sessions directly rather than delegating to native subagents. Wait for normal agent termination and verify results before proceeding. For the Implementer and the Coordinator, disallow native subagent delegation as a role contract and enforce it within host capabilities, but do not enforce it through a custom sandbox. Where the host lets the adapter remove the tools that start other agents, the adapter removes them for every role that may not delegate: always for the Implementer and the Coordinator, and for the Planner and the Evaluator unless `subagents` is `readOnly`. The removal takes precedence over a tool list in `args`. It is meant only to restrict, but a host can react to it by exposing another tool, so the adapter checks the resulting tool list in the launch receipt (§11). Where the host cannot remove the tools, the Run records that the contract is not enforced. Where the host reports subagent use, record it.
+In the MVP, Bellona launches independent CLI sessions directly rather than delegating to native subagents. Wait for normal agent termination and verify results before proceeding. For the Implementer and the Coordinator, disallow native subagent delegation as a role contract and enforce it within host capabilities, but do not enforce it through a custom sandbox. Where the host lets the adapter remove the tools that start other agents, the adapter removes them for every role that may not delegate: always for the Implementer and the Coordinator, and for the Planner and the Evaluator unless `subagents` is `readOnly`. The rule covers every tool that starts an agent or hands work to one that is already running, and not tools that only list agents or schedule later prompts for the same session; for Claude Code these are `Task`, `Workflow`, `RemoteTrigger`, and `SendMessage` (§11.3). The removal takes precedence over a tool list in `args`. It is meant only to restrict, but a host can react to it by exposing another tool, so the adapter checks the resulting tool list in the launch receipt (§11). Where the host cannot remove the tools, the Run records that the contract is not enforced. Where the host reports subagent use, record it.
 
 The Planner and the Evaluator may use the host's subagents for read-only investigation when `agents.<role>.subagents` is `readOnly`; the default is `none`. Subagents are not Attempts. They run inside the Attempt's slot, the Attempt's output is still the role's own final message, and their usage counts toward the Attempt's usage and caps. Bellona does not schedule them, so they add load beyond `maxConcurrency`, draw on the same quota, and can lengthen the wait after the final answer (§11.2). Their read-only behaviour is checked by the worktree comparison (§4), as for the role itself. A role that delegates needs the host's delegation tool, so a tool allow-list in `args` must include it. Configuration validation rejects `subagents: readOnly` for the Implementer and the Coordinator.
 
@@ -781,47 +827,52 @@ Three session rules apply to every adapter. Resume only by explicit session ID, 
 | Turn timeout | Time limit for one external execution. | MVP |
 | Phase timeout | Cumulative active execution time including attempts and repairs for a Phase. | MVP |
 | Run timeout | Cumulative active execution time for the Run; track input-wait time separately by default. | MVP |
-| Cancellation grace period | Time allowed between attempting graceful termination and forced termination. | MVP |
+| Cancellation grace period | Time allowed at each waiting stage of a staged stop: after the graceful interrupt, and after the termination signal before forced termination. | MVP |
 | Idle timeout / heartbeat | Detect gaps in events without assuming silence during inference is a failure. | P1 |
 
-Active execution time for a Phase or a Run is the wall-clock time during which at least one agent or verification process supervised by Bellona is running for it. Time spent by processes running in parallel is not added together. The engine records start and end times in events. For an Attempt interrupted by a crash, the interval whose end was not recorded is charged up to the earlier of the reconciliation time and the Turn timeout.
+Active execution time for a Phase or a Run is the wall-clock time during which at least one agent or verification process supervised by Bellona is running for it. An Attempt is charged from its launch intent (`AttemptScheduled`) until its end is recorded: the deadline of a Phase or Run limit is measured when the launch intent is committed, so charging from the same point leaves the used time at or above the limit after a cut, however long the launch took. Time spent by processes running in parallel is not added together. The engine records start and end times in events. For an Attempt interrupted by a crash, the interval whose end was not recorded is charged up to the earlier of the reconciliation time and the Turn timeout.
 
-Cancellation is staged. First use the adapter's graceful interrupt, where the host has one, so that the host can end the Turn and record its state. Then send a termination signal to the process group, and force termination after the grace period. The same stages apply when a Turn times out. An Attempt that is cancelled or times out ends as `Cancelled` or `TimedOut` even if the host produced a result during the graceful interrupt; that output is kept for inspection and is not accepted.
+The limits are configured with `execution.startupTimeout`, `turnTimeout`, `phaseTimeout`, `timeout` (the Run), and `cancelGracePeriod` (§14). The runtime enforces the startup and Turn timeouts. The engine enforces the Phase and Run timeouts: before every launch it compares the active time used with the limit and refuses a launch for which the limit is exhausted, and it gives each launched Attempt a deadline, the smaller of the remaining Phase and Run time.
 
-A host may keep its process alive after the final answer to wait for background work that the agent started. The Turn timeout bounds this wait, and the adapter sets the host's own wait limit explicitly where one exists. The slot stays reserved until the process is reaped (§10).
+Cancellation is staged. First use the adapter's graceful interrupt, where the host has one, so that the host can end the Turn and record its state. Then send a termination signal to the process group, and force termination after the grace period. The grace period applies at each of the two waiting stages, between the graceful interrupt and the termination signal and between the termination signal and the forced termination, so the signals of a stop span at most about twice the grace period, and the bounded waits after the forced termination (below) can add to the time until the process is reaped; without a graceful interrupt the stop begins with the termination signal. The same stages apply when a Turn times out and when the deadline of a Phase or Run limit expires. The first stop cause wins. An Attempt that is cancelled or times out ends as `Cancelled` or `TimedOut` even if the host produced a result during the graceful interrupt; that output is kept for inspection and is not accepted. An Attempt cut by a Phase or Run limit ends as `Cancelled`, and its Turn record names the limit. An Attempt whose host does not start within the startup timeout ends as `Failed`. Each stop records its stages and their times in the Turn record.
 
-Use `context.Context` and `os/signal`. On Linux, use dedicated process groups and reap the process with `Wait`. Do not identify surviving processes by PID alone. Reconcile process creation time and owned execution identifiers; do not terminate processes whose identity is uncertain. Complete cleanup of descendants that escape the process group is not guaranteed. Consume stdout and stderr concurrently to avoid deadlocks caused by stalled output or oversized records.
+A host may keep its process alive after the final answer to wait for background work that the agent started. The Turn timeout bounds this wait, and the adapter sets the host's own wait limit explicitly where one exists. If the Turn timeout expires during this wait, the Attempt ends as `TimedOut`, and the final answer is kept for inspection and not accepted, as output produced during the graceful interrupt is. The slot stays reserved until the process is reaped (§10).
+
+When the Run time is exhausted, the engine launches no further Attempt. Once no Attempt is running or of uncertain outcome, it suspends the Run as `Blocked`, because a Run-wide limit is reached (§6). Until M3 adds the recovery of such a Phase, an exhausted Phase time only refuses new launches for that Phase: the Phase keeps its state, and independent Phases continue.
+
+Use `context.Context` and `os/signal`. On Linux, use dedicated process groups and reap the process with `Wait`. Do not identify surviving processes by PID alone. Reconcile process creation time and owned execution identifiers; do not terminate processes whose identity is uncertain. When the leader exits, kill what remains of its process group before reaping the leader, so that the group ID cannot be reused in between, and record a `cleanup` stage when a member was still alive. This happens when the leader ended on its own and left processes behind, and also under load after a forced termination, when a member is still dying as the leader's exit is observed; the stages then end with `kill` and `cleanup`. Complete cleanup of descendants that escape the process group is not guaranteed. Such a descendant can hold the output pipes open: the wait for the end of the output is bounded by the grace period, and the Turn record notes that the pipes were held open (`pipesHeldOpen`). Consume stdout and stderr concurrently to avoid deadlocks caused by stalled output or oversized records.
 
 ### 11.3 Claude Code adapter notes (informative)
 
-These notes record what was observed and read when this specification was revised (Claude Code 2.1.332, 2026-11-27 and 2026-11-28). They are inputs for the M0 capability probe, not requirements. Verify each of them again at integration time.
+These notes record what was observed and read when this specification was revised (Claude Code 2.1.332, 2026-11-27 and 2026-11-28). They are not requirements. They were the inputs of the M0 capability probe, and the M1a adapter follows them (see the end of this section). Verify each of them again when the host changes.
 
-As the project's current working assumption, the Claude Code adapter uses a subscription login. API-key authentication is not considered for now, so `--bare` is not used, and `--safe-mode` is the candidate for `hostCustomization: isolated` (see the open questions).
+As the project's current working assumption, the Claude Code adapter uses a subscription login. API-key authentication is not considered for now, so `--bare` is not used. `--safe-mode` implements `hostCustomization: isolated` (decided 2026-11-28; one question about it remains open, see below).
 
 The Agent SDK overview recommends this form of integration for other languages: "To drive the same agent loop from a language other than Python or TypeScript, run the CLI as a subprocess with the `-p` flag and `--output-format json`."
 
-Evidence levels: **observed** means seen in non-interactive runs on one machine, with a small model, with a clean environment, and in most runs with customizations disabled. Most runs used a scratch repository inside the scratch area of a Claude session, which the host treats specially (see Instruction files). The runs of 2026-11-28 on instruction files and `--safe-mode` used a repository and a linked worktree under the XDG state directory, where Bellona creates its worktrees. **help** means stated by the CLI's help text. **tools** means read from the tool descriptions that the same CLI version gives the model. **docs** means quoted from code.claude.com.
+Evidence levels: **observed** means seen in non-interactive runs on one machine, with a small model, with a clean environment, and in most runs with customizations disabled. Most runs used a scratch repository inside the scratch area of a Claude session, which the host treats specially (see Instruction files). The runs of 2026-11-28 on instruction files and `--safe-mode` used a repository and a linked worktree under the XDG state directory, where Bellona creates its worktrees. One further run on 2026-11-28 went through the M1a adapter, with a small model, a subscription login, a temporary Git repository, the default customization scope (`inherit`), and `--permission-mode acceptEdits` in `args`; the table calls it the adapter run. **help** means stated by the CLI's help text. **tools** means read from the tool descriptions that the same CLI version gives the model. **docs** means quoted from code.claude.com.
 
 | Topic | Finding | Evidence |
 | --- | --- | --- |
 | Prompt | Non-interactive mode reads the prompt from standard input. An option that takes several values absorbs a prompt argument that follows it. | observed |
-| Adapter-owned arguments | Among others: `-p`, `--output-format`, `--input-format`, `--json-schema`, `--session-id`, `--resume`, `--continue`, `--fork-session`, `--no-session-persistence`, `--model`, `--effort`, `--max-turns`, `--max-budget-usd`, and the options that implement the customization scope. Under scope enforcement, also `--permission-mode`, `--allowedTools`, and `--disallowedTools`. | help; `--max-turns` is in the docs and accepted by the CLI but absent from its help |
+| Adapter-owned arguments | The M1a adapter owns `-p`, `--print`, `--output-format`, `--input-format`, `--json-schema`, `--session-id`, `-r`, `--resume`, `-c`, `--continue`, `--fork-session`, `--no-session-persistence`, `--model`, `--effort`, `--max-turns`, `--max-budget-usd`, `--verbose`, `--append-system-prompt`, and the customization options `--safe-mode` and `--bare`. It does not own `--disallowedTools`: it uses it to remove the delegation tools, and a user may remove more tools with it. Under scope enforcement, also `--permission-mode`, `--allowedTools`, and `--disallowedTools`. | help; `--max-turns` is in the docs and accepted by the CLI but absent from its help |
 | Session ID | `--session-id <uuid>` sets the ID, and the result reports the same ID. | observed |
 | Resume | `--resume <id>` worked from a sibling worktree and from an unrelated directory. Two processes resuming one session can lose messages. Interrupted tool calls are not rerun. Transcripts are kept for 30 days by default (`cleanupPeriodDays`). | observed; docs |
 | System prompt on resume | The system prompt is recorded on the first request and reused on resume, even when a later launch passes different text. This recording is off by default under `--bare`. | help |
 | Result | The JSON result carries `subtype`, `is_error`, `terminal_reason`, `permission_denials`, `structured_output`, `total_cost_usd`, `usage`, `modelUsage`, and `num_turns`. A run that ended in an API error reported `subtype: success` together with `is_error: true` and `terminal_reason: api_error`, and exited with code 1, so `is_error` and `terminal_reason` have to be read as well as `subtype`. | observed |
 | Refused calls | With no permission handler, a call that needs approval is refused and the run continues. The process exits with code 0 and `subtype: success`, and `permission_denials` lists the refused calls. | observed |
 | Structured output | `--json-schema` returns the object in `structured_output`, also when built-in tools are restricted with `--tools`. The host retries invalid output itself and ends with `error_max_structured_output_retries`. A schema with `anyOf` or `oneOf` at the top level was rejected by the API with error 400. A single object with a `status` field that distinguishes the cases worked, and so did `anyOf` or `oneOf` nested in a property of that object. | observed; docs (Agent SDK) |
-| Cost | `total_cost_usd` and `modelUsage` accumulate across resumes of one session. | observed |
+| Cost | `total_cost_usd` and `modelUsage` accumulate across resumes of one session. In the adapter run, `modelUsage` reported input, output, cache creation, and cache read tokens, and `total_cost_usd` was present; cache creation and cache read were each about 24,000 tokens. | observed |
 | Cost cap | `--max-budget-usd` stops a run on the host's own cost estimate, and spend can pass the cap. | docs |
 | Caps reached | `--max-turns` ended a run with `subtype: error_max_turns` and `terminal_reason: max_turns`, and `--max-budget-usd` with `error_max_budget_usd` and `budget_exhausted`. Both set `is_error: true` and exit code 1. | observed |
 | Tool restriction | `--tools "Read,Grep,Glob"` removes the other built-in tools. `--disallowedTools "Edit,Write"` does not prevent writes: with `acceptEdits`, a shell redirection created a file. `--permission-mode dontAsk` refuses calls that would prompt and still runs calls matched by `--allowedTools`. Under `dontAsk`, read-only shell commands (`git status`, `git diff`, `git log`, `ls`, `cat`, `pwd`) ran without an allow rule. | observed |
 | Scope rules | With `--permission-mode dontAsk`, `--allowedTools "Edit(src/**)"` allowed a write under `src/` and refused one elsewhere, and the rule also governed the Write tool. A `--disallowedTools "Edit(src/protected/**)"` rule overrode the allow rule. User settings were not loaded in these runs. A `permissions.allow` entry in the worktree's tracked `.claude/settings.json` did not widen these rules: the host ignored it with a warning, because the workspace was not trusted. | observed |
-| Subagents | The delegation tool is listed as `Task`. The parent's rules applied to a general-purpose subagent: a command matched by `--allowedTools` ran, another was refused, and the refusal appeared in the parent's `permission_denials`. An Explore subagent had only read tools. `--disallowedTools Task` removed the tool, and no subagent was started. Repeated `--disallowedTools` options were merged, and `--disallowedTools Task` removed the tool even when a `--tools` list named it. Removing `Task` made `WebFetch` appear in the tool list as a direct tool. Other tools reach other agents: `Workflow` orchestrates subagents, `RemoteTrigger` creates and runs scheduled tasks in the cloud, and `SendMessage` delivers messages to agents that are already running, including other Claude sessions on the same machine, which `ListAgents` lists. `CronCreate` and `ScheduleWakeup` schedule later prompts for the same session and start no other agent. Removing any of `Workflow`, `RemoteTrigger`, `CronCreate`, `ScheduleWakeup`, or `SendMessage` removed only that tool. `subagent_stats.spawned` matched the number of subagents in four runs. Subagent spend counts toward `--max-budget-usd`. | observed; tools; docs |
+| Subagents | The delegation tool is listed as `Task`. The parent's rules applied to a general-purpose subagent: a command matched by `--allowedTools` ran, another was refused, and the refusal appeared in the parent's `permission_denials`. An Explore subagent had only read tools. `--disallowedTools Task` removed the tool, and no subagent was started. Repeated `--disallowedTools` options were merged, and `--disallowedTools Task` removed the tool even when a `--tools` list named it. Removing `Task` made `WebFetch` appear in the tool list as a direct tool. Other tools reach other agents: `Workflow` orchestrates subagents, `RemoteTrigger` creates and runs scheduled tasks in the cloud, and `SendMessage` delivers messages to agents that are already running, including other Claude sessions on the same machine, which `ListAgents` lists. `CronCreate` and `ScheduleWakeup` schedule later prompts for the same session and start no other agent. Removing any of `Workflow`, `RemoteTrigger`, `CronCreate`, `ScheduleWakeup`, or `SendMessage` removed only that tool. `subagent_stats.spawned` matched the number of subagents in four runs. Subagent spend counts toward `--max-budget-usd`. In the adapter run, with `Task`, `Workflow`, `RemoteTrigger`, and `SendMessage` removed, the launch receipt listed none of them and still listed `WebFetch`, `ListAgents`, `CronCreate`, and `ScheduleWakeup`. | observed; tools; docs |
 | Prompt cache | A role definition of about 13,000 tokens, passed with `--append-system-prompt`, was written to the cache in one fresh worktree and read from it in another: cache creation fell from about 18,700 to about 5,300 tokens. A second, different definition gave the same pair of values and was not served from the cache of the first. The runs were a few seconds apart. `--exclude-dynamic-system-prompt-sections` made no difference in an earlier probe. | observed |
 | Restricted mode | `--restricted` removes the tools that run commands and ignores user, project, and local settings files. | help |
 | Permission prompts | `--permission-prompts host` routes prompts to an SDK host or to `--permission-prompt-tool`; `none` denies them. | help |
-| Launch receipt | With `--output-format stream-json --verbose`, the first event (`system` / `init`) reports `model`, `cwd`, `session_id`, `permissionMode`, `tools`, `plugins`, `mcp_servers`, `sandbox_enabled`, `claude_code_version`, and `apiKeySource`. It did not report the effort level, also when `--effort` was passed. A debug log did not contain it either. An unknown `--effort` value produced a warning on standard error and the default effort, with exit code 0. `--effort max` with a small model produced no warning or error. | observed |
+| Launch receipt | With `--output-format stream-json --verbose`, the first event (`system` / `init`) reports `model`, `cwd`, `session_id`, `permissionMode`, `tools`, `plugins`, `mcp_servers`, `sandbox_enabled`, `claude_code_version`, and `apiKeySource`. It did not report the effort level, also when `--effort` was passed. A debug log did not contain it either. An unknown `--effort` value produced a warning on standard error and the default effort, with exit code 0. `--effort max` with a small model produced no warning or error. In the adapter run, `cwd` was the working directory, `session_id` the ID passed with `--session-id`, `permissionMode` the mode given in `args`, `model` the full model ID, and `apiKeySource` `none` under the subscription login. `mcp_servers` entries are objects with `name`, `status`, and `source`; under `inherit`, servers that the user's account provides were connected, and a server of an installed plugin reported `failed`. `plugins` entries have a `name`. The event also carries `slash_commands`. The tool list of that run, which passed `--json-schema`, also contained a `StructuredOutput` tool. The shape of a plugin entry beyond `name` and the value of `sandbox_enabled` were not observed. | observed |
+| Rate-limit events | Every run emitted `rate_limit_event` records of the form `{type, rate_limit_info: {status, resetsAt, rateLimitType, overageStatus, overageDisabledReason, isUsingOverage, unifiedWindows: {five_hour: {utilization, resetsAt, status}, seven_day: {...}}}, uuid, session_id}`. In the adapter run, `status` was `allowed` and `rateLimitType` was `five_hour`. A rejection was not provoked. | observed |
 | Silent settings failure | In `-p` mode, settings files that fail validation are ignored without an error. An inline `--settings` value that is not valid JSON was read as a file path and stopped the run with "Settings file not found". | help; observed |
 | Customization | Without `--bare`, a `-p` run executes the hooks in the project's settings and connects the servers in its `.mcp.json` without a trust prompt. `--bare` skips hooks, plugin sync, auto memory, and instruction-file discovery, and for Anthropic authentication it reads only an API key. The docs say `--bare` "will become the default for `-p` in a future release". `--safe-mode` disables customizations and keeps normal authentication. Observed: `--safe-mode` left no MCP server connected, kept the permission rules given on the command line, and did not run a PreToolUse hook passed with `--settings`; without `--safe-mode` the same hook blocked the call. `--setting-sources project` alone left the user's MCP servers connected. With a subscription login, a `--bare` run ended with "Not logged in". In a linked worktree, `--safe-mode` stopped the loading of `CLAUDE.md`, auto memory, and the skills of the user and of installed plugins; the skills built into the host were still offered. The launch receipt still listed most installed plugins under `--safe-mode`, so its plugin list does not show which plugins are active. The help states that the hooks of managed plugins still apply. Without `--safe-mode`, the `SessionStart` hooks of installed plugins ran in a `-p` run. | docs; help; observed |
 | Auto memory | Auto memory is "Per repository, shared across worktrees". In a default `-p` run an agent that was asked to save a note wrote a memory file, which was stored under the project directory of the main repository, and a run in another worktree of that repository recalled it without tools. Whether an agent saves notes unasked was not observed. With `--safe-mode` the note was not recalled, and a new one could not be saved. The launch receipt of a session in a linked worktree gave the main repository's project directory as its auto memory path (`memory_paths.auto`). | docs; observed |
@@ -832,15 +883,31 @@ Evidence levels: **observed** means seen in non-interactive runs on one machine,
 | Instruction files | In a repository and in a linked worktree under the XDG state directory, a default `-p` run loaded the `CLAUDE.md` of its working tree, although the directory had never been trusted. With `--safe-mode` it did not. Inside the scratch area of a Claude session, the host did not load `CLAUDE.md` in any mode. | observed |
 | API errors | With the API unreachable (connection refused), the host retried 10 times with exponential backoff, from about 0.6 seconds to a cap of about 30 to 40 seconds, about 175 seconds in all. Each retry appeared as a `system` / `api_retry` event with `attempt`, `max_retries`, `retry_delay_ms`, and `error_status`. The run then ended with exit code 1, `is_error: true`, and `terminal_reason: api_error`. Rate-limit and server errors were not provoked. | observed |
 
-The M0 probe answered the questions about which tools reach other agents, nested unions with `--json-schema`, whether the host retries a failed connection itself, and whether instruction files load in a Bellona worktree (see the table). The remaining questions are not verified. Each names the milestone that needs the answer:
+The M0 probe answered the questions about which tools reach other agents, nested unions with `--json-schema`, whether the host retries a failed connection itself, and whether instruction files load in a Bellona worktree (see the table). The decisions of 2026-11-28 settled the questions that M1a needed:
 
-- M1a: Do these observations hold for the models that the roles use? They were made with a small model.
-- M1a: Does `--safe-mode` fully implement `hostCustomization: isolated`? It stopped instruction files, auto memory, the skills of the user and of installed plugins, MCP servers, and a hook passed with `--settings`. Whether the hooks of installed plugins that are not managed still run was not measured.
-- M1a: Does the rule of §11.1 cover `SendMessage`? It starts no agent, but it hands work to agents that are already running.
+- Models: M1a makes no probes with larger models, which would spend quota. The adapter parses records of the CLI, which do not depend on the model, and the adapter run matched the shapes that its tests assume. The questions that do depend on the model move to M2 (below).
+- Customization: `--safe-mode` implements `hostCustomization: isolated`. It stopped instruction files, auto memory, the skills of the user and of installed plugins, MCP servers, and a hook passed with `--settings`.
+- `SendMessage`: the rule of §11.1 covers it, because it hands work to agents that are already running, although it starts none. The adapter removes `Task`, `Workflow`, `RemoteTrigger`, and `SendMessage` from every role that may not delegate. It keeps `ListAgents`, `CronCreate`, and `ScheduleWakeup`, which start no agent and hand off no work.
+
+The remaining questions are not verified. Each names the milestone that needs the answer:
+
+- M2: Do the observations that depend on the model, such as prompt-cache reuse across worktrees, hold for the models that the roles use? They were made with a small model.
 - M2: Is an unsupported effort level lowered? Neither an unknown value nor `--effort max` with a small model failed, and the host does not report the level it applied, so the adapter can record only the requested level.
-- M3: How do rate-limit and server errors surface, and does the host retry them? A `rate_limit_event` with `status: allowed` and a reset time appeared in the event stream of every run. It was only observed and was not found in the docs. A rejection was not provoked, because that would use up the quota.
+- M3: Do the hooks of installed plugins that are not managed still run under `--safe-mode`? This was not measured. Isolation is the default of the Evaluator, which arrives in M3. A probe means installing a throwaway plugin, so it needs the user's consent.
+- M3: How do rate-limit and server errors surface, and does the host retry them? A `rate_limit_event` with `status: allowed` appeared in the event stream of every run (see the table). It was only observed and was not found in the docs. A rejection was not provoked, because that would use up the quota.
 - After M4, with scope enforcement: Do user-level permission rules widen the scope rules that the adapter generates? Only a tracked project file was tested. Testing user rules means changing the user's own settings.
 - Not needed for the MVP: What does the built-in sandbox do in a linked worktree? Bellona never adds sandbox arguments, and the sandbox's prerequisites were not installed.
+
+The M1a adapter (`internal/runtime/claudecode`) applies these notes as follows:
+
+- **Launch.** For every Turn it starts `claude -p --output-format stream-json --verbose`, with the prompt on standard input. Each of these follows only when it is set: `--session-id`, `--model`, `--effort`, `--max-turns`, `--max-budget-usd`, `--json-schema` with the output schema, and `--append-system-prompt` with the role definition. Then come `--safe-mode` for `isolated`, `--disallowedTools Task,Workflow,RemoteTrigger,SendMessage` for a role that may not delegate, and the role's `args` last. It adds no permission-granting and no sandbox argument. The caller names the executable by an absolute path; the adapter never searches `PATH`. `Describe` runs the executable with `--version` only.
+- **Environment.** It passes, when they are set: `HOME`, `PATH`, `SHELL`, `USER`, `LOGNAME`, the locale and time-zone variables (`LANG`, `LANGUAGE`, `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, `TZ`), `TMPDIR`, the XDG base directories, `CLAUDE_CONFIG_DIR`, the certificate variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`), and the proxy variables in both cases. It sets `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` to the Turn timeout. It does not inherit the `ANTHROPIC_*` and `CLAUDE_CODE_*` variables, which can override the model, the effort, or the credentials; a role that needs one names it in `env`.
+- **Limits.** A role definition is one argument, so it can have at most 131,071 bytes (Linux `MAX_ARG_STRLEN` without the terminating NUL) and no NUL byte; a role definition that breaks either rule fails validation at Run start. A record of standard output longer than 16 MiB is discarded and reported, and a Turn whose result could not be read fails with a detail that names the limit.
+- **Receipt.** The first `system` / `init` record is the launch receipt: `model`, `cwd`, `session_id`, `claude_code_version`, `permissionMode`, `apiKeySource` as the credential source, `tools`, the names of `plugins` as extensions, `mcp_servers` with name and status, and `sandbox_enabled`.
+- **Outcome.** `subtype: success` without `is_error` is `completed`. `success` with `is_error: true` is `failed`. `error_max_turns` and `error_max_budget_usd` are `limit_reached`, and `error_max_structured_output_retries` is `output_invalid`. Any other subtype, and a process without a result, is `failed`. A Turn that the adapter stopped is `interrupted`.
+- **Usage.** The token counts are summed over the entries of `modelUsage`, and the cost is `total_cost_usd`. Both are cumulative per session, so the adapter reports the form `session_cumulative`. A value that the host does not report stays absent.
+- **Stopping.** The graceful interrupt is SIGINT to the `claude` process. The startup timeout ends when the `init` record arrives.
+- **Resume.** Not supported until M2.
 
 The Agent SDK overview (https://code.claude.com/docs/en/agent-sdk/overview) states: "Unless previously approved, Anthropic does not allow third party developers to offer claude.ai login or rate limits for their products, including agents built on the Claude Agent SDK." Whether this bears on Bellona, which runs the user's own CLI, has not been determined (§21).
 
@@ -871,30 +938,34 @@ $XDG_STATE_HOME/bellona/
         │       ├── attempt.json
         │       ├── turns/
         │       │   └── 0001/
-        │       │       └── output.json
+        │       │       ├── output.json
+        │       │       ├── turn.json
+        │       │       ├── stdout.log
+        │       │       ├── stderr.log
+        │       │       └── events.jsonl
         │       └── evidence/
         ├── worktrees/
         └── logs/
 ```
 
-Each Attempt has its own directory, including Evaluator Attempts, so a review is never stored beside the result it reviews. `attempt.json` is the engine-written Attempt binding (§8). `turns/<n>/output.json` is the validated output of one Turn: a result, review, plan candidate, decision, or question request. `worktrees/` is the default location of the Run's Git worktrees (§13).
+Each Attempt has its own directory, including Evaluator Attempts, so a review is never stored beside the result it reviews. `attempt.json` is the engine-written Attempt binding (§8), finalized with the launch intent. `turns/<n>/output.json` is the validated output of one Turn: a result, review, plan candidate, decision, or question request; it exists only when the output was accepted. `turns/<n>/turn.json` is the Turn record: what was requested (model, effort, workspace, customization scope, the names of the environment variables, the per-Turn caps and whether each was applied, the tools removed, the timeouts), the host's outcome, the stop cause, the cancel cause, and the stages of a stop, the exit status, the launch receipt and any contradiction with the launch, the refused calls, the models, the usage, the number of subagents, whether output was discarded, and the size of each log. `worktrees/` is the default location of the Run's Git worktrees (§13). `logs/` holds what the engine preserves for recovery, such as an incomplete trailing journal record.
 
-Agents never write into the Run directory. The adapter captures agent output from the process's output stream (§11), and only the engine writes stored artifacts; raw, unvalidated output is kept in logs. In the MVP, this separation does not constitute access control.
+Agents never write into the Run directory. The adapter captures agent output from the process's output stream (§11), and only the engine writes stored artifacts; raw, unvalidated output is kept in the logs of the Turn. `stdout.log` and `stderr.log` hold the raw output of the host process, and `events.jsonl` holds the agent events (§15.1), one JSON object per line with the time, the Run ID, the Attempt ID, the session ID, the Turn, the kind, and the data; this file is distinct from the Run's journal of the same name. The three log files are reserved paths and never artifacts: the engine's control loop creates them before the launch, the runtime writes the raw output and the engine's worker writes the agent events through the writers that the loop hands out, and nothing reads them back to reconstruct state. Each is capped in size; the bytes beyond the cap are counted in the Turn record, not stored. In the MVP, this separation does not constitute access control.
 
 ### Event journal and state projection
 
 The append-only `events.jsonl` is the authoritative source for Run state; `state.json` is a snapshot reconstructible from events. A full general-purpose event-sourcing framework is unnecessary; record only events needed for the Run lifecycle.
 
 ```jsonl
-{"schemaVersion":1,"seq":1,"type":"RunCreated","runId":"run-01","payload":{"task":{"path":"task.json","size":312,"sha256":"<digest>"}}}
-{"schemaVersion":1,"seq":2,"type":"ManifestFrozen","runId":"run-01","payload":{"manifest":{"path":"manifest.json","size":1490,"sha256":"<digest>"}}}
-{"schemaVersion":1,"seq":9,"type":"PlanAccepted","runId":"run-01","payload":{"revision":1}}
-{"schemaVersion":1,"seq":10,"type":"AttemptScheduled","runId":"run-01","payload":{"attemptId":"attempt-01","role":"implementer","revision":1,"phaseId":"phase-01"}}
-{"schemaVersion":1,"seq":11,"type":"AttemptStarted","runId":"run-01","payload":{"attemptId":"attempt-01"}}
-{"schemaVersion":1,"seq":17,"type":"PhaseAccepted","runId":"run-01","payload":{"revision":1,"phaseId":"phase-01","attemptId":"attempt-01"}}
+{"schemaVersion":2,"seq":1,"type":"RunCreated","runId":"run-01","payload":{"task":{"path":"task.json","size":312,"sha256":"<digest>"}}}
+{"schemaVersion":2,"seq":2,"type":"ManifestFrozen","runId":"run-01","payload":{"manifest":{"path":"manifest.json","size":1490,"sha256":"<digest>"}}}
+{"schemaVersion":2,"seq":9,"type":"PlanAccepted","runId":"run-01","payload":{"revision":1}}
+{"schemaVersion":2,"seq":10,"type":"AttemptScheduled","runId":"run-01","payload":{"attemptId":"attempt-01","role":"implementer","revision":1,"phaseId":"phase-01","sessionId":"<uuid>","binding":{"path":"attempts/attempt-01/attempt.json","size":214,"sha256":"<digest>"}}}
+{"schemaVersion":2,"seq":11,"type":"AttemptStarted","runId":"run-01","payload":{"attemptId":"attempt-01"}}
+{"schemaVersion":2,"seq":17,"type":"PhaseAccepted","runId":"run-01","payload":{"revision":1,"phaseId":"phase-01","attemptId":"attempt-01"}}
 ```
 
-Actual events include timestamps, target revisions, evidence references, and other fields required by each event type. The preceding example is simplified: it leaves out the events between those shown, the `time` member, and some payload members. Every event has the envelope members `schemaVersion`, `seq` (1 for the first event of a Run, then increasing by one), `type`, `runId`, `time` (UTC), and `payload`. The event types and their payloads are defined in the engine's domain package, together with the event that commits each row of the transition tables of §6; a test compares those rows with the tables in this specification.
+Actual events include timestamps, target revisions, evidence references, and other fields required by each event type. The preceding example is simplified: it leaves out the events between those shown, the `time` member, and some payload members. Every event has the envelope members `schemaVersion`, `seq` (1 for the first event of a Run, then increasing by one), `type`, `runId`, `time` (UTC), and `payload`. The event that persists the launch intent, `AttemptScheduled`, refers to the Attempt binding and carries the session ID assigned before launch. The events that end an Attempt (`AttemptFinished`, `AttemptFailed`, `AttemptTimedOut`, and `AttemptCancelled`) refer to the Turn record and carry the usage that the host reported; the launch receipt and the refused calls stay in the Turn record, so that events stay small. The event types and their payloads are defined in the engine's domain package, together with the event that commits each row of the transition tables of §6; a test compares those rows with the tables in this specification.
 
 Manage input waiting through events as well. Persist and synchronize finalized question and answer files before appending events that reference them. The following example shows events during input waiting, omitting sequence numbers and similar fields.
 
@@ -947,7 +1018,7 @@ Domain Events contain small data needed for state transitions and artifact refer
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "seq": 42,
   "type": "PlanAccepted",
   "runId": "run-01",
@@ -991,26 +1062,50 @@ Bellona's frozen definitions do not cover what a host loads on its own: user and
 
 ```json
 {
+  "schemaVersion": 2,
   "runId": "run-01",
-  "schemaVersion": 1,
   "engineVersion": "0.1.0",
   "workflowId": "<workflow id>",
   "workflowVersion": 1,
   "workflowDigest": "sha256:<digest>",
-  "eventSchemaVersion": 1,
-  "configSchemaVersion": 1,
+  "eventSchemaVersion": 2,
+  "configSchemaVersion": 2,
   "policy": {"path": "policy.json", "size": 1830, "sha256": "<digest>"},
-  "roleDefinitions": [{"role": "planner", "definition": {"path": "definitions/roles/planner.md", "size": 2104, "sha256": "<digest>"}}],
+  "roleDefinitions": [
+    {"role": "coordinator", "definition": {"path": "definitions/roles/coordinator.md", "size": 1912, "sha256": "<digest>"}},
+    {"role": "planner", "definition": {"path": "definitions/roles/planner.md", "size": 2104, "sha256": "<digest>"}},
+    {"role": "implementer", "definition": {"path": "definitions/roles/implementer.md", "size": 2240, "sha256": "<digest>"}},
+    {"role": "evaluator", "definition": {"path": "definitions/roles/evaluator.md", "size": 2011, "sha256": "<digest>"}}
+  ],
   "roleDefinitionsDigest": "sha256:<digest>",
-  "runtimes": {"claude-code": {"version": "<observed version>"}}
+  "runtimes": [
+    {
+      "name": "claude-code",
+      "version": "<observed version>",
+      "environment": [
+        "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "CLAUDE_CONFIG_DIR", "HOME", "HTTPS_PROXY", "HTTP_PROXY",
+        "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LOGNAME", "NIX_SSL_CERT_FILE", "NO_PROXY",
+        "PATH", "SHELL", "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR", "TZ", "USER", "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "XDG_STATE_HOME", "http_proxy", "https_proxy", "no_proxy"
+      ]
+    }
+  ],
+  "agents": [
+    {"role": "coordinator", "runtime": "claude-code", "hostCustomization": "inherit", "isolationUnavailable": false, "delegationEnforced": true, "stepCap": true, "costCap": true},
+    {"role": "planner", "runtime": "claude-code", "hostCustomization": "inherit", "isolationUnavailable": false, "delegationEnforced": true, "stepCap": true, "costCap": true},
+    {"role": "implementer", "runtime": "claude-code", "hostCustomization": "inherit", "isolationUnavailable": false, "delegationEnforced": true, "stepCap": true, "costCap": true},
+    {"role": "evaluator", "runtime": "claude-code", "hostCustomization": "isolated", "isolationUnavailable": false, "delegationEnforced": true, "stepCap": true, "costCap": true}
+  ]
 }
 ```
 
-Plan Revision represents plan changes within a Run and is distinct from Schema Version and Workflow Version. If the engine or event contracts are incompatible on resume, migrate only through an explicit migration procedure; otherwise refuse resumption. A Run is compatible when the manifest schema version, the workflow ID, version, and digest, the event schema version, and the configuration schema version recorded in its manifest all equal those of the engine. The engine version is recorded but not compared. There is no migration procedure yet, so every incompatible Run is refused. `runtimes` joins the manifest with the first adapter (M1a). Record Runtime updates and changes in model availability, and do not silently apply configuration changes. The only configuration change applied to an existing Run is a user policy amendment recorded in the journal (§6.3). Complete reproduction of external model responses and environments is not guaranteed.
+`runtimes` lists the runtimes of the Run, sorted by name: the name that `agents.<role>.runtime` takes, the host version that `Describe` observed when the Run was created (absent when unknown), and the names of the environment variables that the adapter passes from Bellona's environment or sets itself, never their values (§11). `agents` has one entry per role, in the order coordinator, planner, implementer, evaluator, and freezes how the role will be launched: the runtime that it resolved to, the host customization scope that will be applied, whether isolation was the role's default but the runtime cannot isolate (`isolationUnavailable`, §14), whether the tools that start other agents are removed for a role that may not delegate (`delegationEnforced`; `false` records that the contract is not enforced, §11.1), and whether the host can apply the per-Turn step and cost caps (`stepCap`, `costCap`; `false` records that a cap is not applied, §14.2). A Run that was created by an engine without a runtime has empty lists and cannot launch an agent.
+
+Plan Revision represents plan changes within a Run and is distinct from Schema Version and Workflow Version. If the engine or event contracts are incompatible on resume, migrate only through an explicit migration procedure; otherwise refuse resumption. A Run is compatible when the manifest schema version, the workflow ID, version, and digest, the event schema version, and the configuration schema version recorded in its manifest all equal those of the engine. The engine version is recorded but not compared. There is no migration procedure yet, so every incompatible Run is refused. Record Runtime updates and changes in model availability, and do not silently apply configuration changes. Opening a Run never runs the host; when the caller supplies the host versions that it observes now, Open reports every runtime whose version differs from the recorded one, without applying anything. The launch receipt in each Turn record holds the host version and the model that served that Turn, next to the requested model, so an update or a model change in the middle of a Run is recorded where it happened. The only configuration change applied to an existing Run is a user policy amendment recorded in the journal (§6.3). Complete reproduction of external model responses and environments is not guaranteed.
 
 ## 13. Workspace and trust model
 
-Use only Git worktrees for workspace separation in the initial implementation. Bellona-managed sandbox configuration, OS-level isolation, container management, and network restrictions are out of scope. Respect existing user settings for each CLI; Bellona does not edit harness configuration files, never adds sandbox arguments, and by default adds no argument that grants a permission. It removes the tools that start other agents from roles that may not delegate (§11.1), which is meant only to restrict. The one case in which it grants permissions is scope enforcement, which the user enables for the Implementer (§14). Otherwise the adapter adds only the arguments it owns: non-interactive mode, output, session, model, effort, limits, and the configured customization scope (§11). In a non-interactive run, a call that needs approval is refused unless something is configured to answer the prompt, and the MVP attaches no permission handler. The arguments a role needs in order to work without prompts are therefore explicit user configuration (§14).
+Use only Git worktrees for workspace separation in the initial implementation. Bellona-managed sandbox configuration, OS-level isolation, container management, and network restrictions are out of scope. Respect existing user settings for each CLI; Bellona does not edit harness configuration files, never adds sandbox arguments, and by default adds no argument that grants a permission. It removes the tools that start other agents from roles that may not delegate (§11.1), which is meant only to restrict. The one case in which it grants permissions is scope enforcement, which the user enables for the Implementer (§14). Otherwise the adapter adds only the arguments it owns: non-interactive mode, the output format and schema, session, model, effort, limits, the role definition, and the configured customization scope (§11). In a non-interactive run, a call that needs approval is refused unless something is configured to answer the prompt, and the MVP attaches no permission handler. The arguments a role needs in order to work without prompts are therefore explicit user configuration (§14).
 
 - Record repository state and the base commit at Run start. Do not overwrite or discard existing uncommitted changes. By default, the MVP rejects a dirty working tree.
 - Prepare a Bellona-managed integration worktree per Run and independent worktrees per concurrently executed Phase. Integration ref updates and internal commits follow §10.2. Applying changes to the user's working tree is an explicit operation.
@@ -1034,7 +1129,7 @@ Treat models, execution limits, and logical operation restrictions as user-manag
 
 ```json
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "agents": {
     "coordinator": {
       "runtime": "claude-code",
@@ -1056,7 +1151,7 @@ Treat models, execution limits, and logical operation restrictions as user-manag
         "decidedBy": "planner",
         "allowed": ["low", "medium", "high"]
       },
-      "args": ["<host arguments that permit edits in the worktree>"]
+      "args": ["--host-option-that-permits-edits-in-the-worktree"]
     },
     "evaluator": {
       "runtime": "claude-code",
@@ -1077,7 +1172,11 @@ Treat models, execution limits, and logical operation restrictions as user-manag
     "maxReplans": 2,
     "maxAgentSteps": 200,
     "maxTurnCostUsd": 5,
-    "timeout": "2h"
+    "timeout": "2h",
+    "turnTimeout": "30m",
+    "startupTimeout": "2m",
+    "phaseTimeout": "1h",
+    "cancelGracePeriod": "10s"
   },
   "commands": {
     "deps": {"argv": ["go", "mod", "download"]},
@@ -1098,9 +1197,13 @@ Treat models, execution limits, and logical operation restrictions as user-manag
 
 The example is proposed Bellona configuration, not a Claude Code or Codex configuration file. Model names, effort values, timeouts, retry counts, caps, concurrency of three, `args` values, and commands are examples, not formal defaults. The MVP requires actual parallel operation with concurrency of at least two.
 
+`agents.<role>.runtime` names the adapter that launches the role. Until a second adapter exists (M5), an engine has one runtime: a role without the setting uses it, and a role that names another runtime, such as `codex` in the example, fails validation at Run start. The manifest freezes the resolution for every role (§12.4). Where the host's executable is installed is a setting of the adapter that the caller passes in, not part of this configuration.
+
+`execution.timeout` is the Run time limit. `execution.phaseTimeout` is the Phase time limit; without it, a Phase has no time limit of its own. `execution.turnTimeout` is the Turn timeout, `execution.startupTimeout` the startup timeout, and `execution.cancelGracePeriod` the grace period of each waiting stage of a staged stop (§11.2). The values are Go durations such as `90s`, `30m`, or `2h`. The four timeouts are restrictions under the precedence rule below, and the grace period follows the plain precedence order. Only `timeout` can be changed by a policy amendment (§6.3); the others are frozen with the policy.
+
 `commands` defines named commands as argument arrays, not shell strings. `verificationRefs` in a plan, `verification.requiredChecks`, and `workspace.setup` refer to these names. Define commands in trusted project configuration; they are frozen in the manifest at Run start.
 
-`agents.<role>.args` lists extra command-line arguments for the harness for that role. Each adapter declares the arguments it owns, and configuration validation at Run start rejects `args` that contain one of them. The adapter decides the argument order and passes the prompt separately from `args`, so an option that takes several values cannot absorb the prompt. The arguments are frozen in the manifest. Verify the actual argument names for each host at integration time (§11).
+`agents.<role>.args` lists extra command-line arguments for the harness for that role. Each adapter declares the arguments it owns, and configuration validation at Run start rejects `args` that contain one of them. It also rejects `args` that do not begin with an option, one or two hyphens followed by a letter, or that contain a NUL byte: a value at the start of `args` could be taken as the value of the adapter's last option, and the operating system cannot pass a NUL byte in an argument. The adapter decides the argument order and passes the prompt separately from `args`, so an option that takes several values cannot absorb the prompt. The arguments are frozen in the manifest. Verify the actual argument names for each host at integration time (§11).
 
 By default, Bellona adds no argument that grants a permission. It removes the tools that start other agents from roles that may not delegate (§11.1), never adds sandbox arguments, and has no permissive default. The user decides, per role, what the harness may do without prompting:
 
@@ -1123,7 +1226,7 @@ In this mode the adapter owns the role's permission mode and permission-rule arg
 
 Host enforcement reduces wasted Attempts; it is not a boundary. A permitted command, such as a test runner, can still write anywhere, and with `hostCustomization: inherit` the user's own host rules may widen what is allowed. The engine's inspection after the Turn remains the authority. An Implementer that needs a file outside its scope reports `needs_replan`, and the Planner receives the refused paths (§11).
 
-`agents.<role>.subagents` states whether the Planner or the Evaluator may delegate read-only investigation to host subagents (§11.1). `agents.<role>.env` names additional environment variables to pass to the agent process (§11). `execution.maxAgentSteps` and `execution.maxTurnCostUsd` cap one Turn where the host supports it (§14.2). `verification.protectedPaths` protects existing tests and check configuration (§9). `execution.requirePlanApproval`, `true` by default, decides whether a valid plan waits for the user's approval (§6); skipping approval according to risk is deferred until a risk criterion exists. In non-interactive mode, a Run that waits for approval persists its state and exits as a Run that waits for input does (§6.1), and `approve` continues it.
+`agents.<role>.subagents` states whether the Planner or the Evaluator may delegate read-only investigation to host subagents (§11.1). `agents.<role>.env` names additional environment variables to pass to the agent process (§11); it cannot name a variable that the adapter sets itself. `execution.maxAgentSteps` and `execution.maxTurnCostUsd` cap one Turn where the host supports it (§14.2). `verification.protectedPaths` protects existing tests and check configuration (§9). `execution.requirePlanApproval`, `true` by default, decides whether a valid plan waits for the user's approval (§6); skipping approval according to risk is deferred until a risk criterion exists. In non-interactive mode, a Run that waits for approval persists its state and exits as a Run that waits for input does (§6.1), and `approve` continues it.
 
 Configuration precedence is explicit CLI settings, user settings, trusted project settings, and built-in defaults, in that order. Lower-priority settings and LLM proposals must not weaken operation restrictions or budget ceilings. An explicit CLI setting is the user's decision for the Run and applies as given. For a field that sets a restriction or a budget ceiling, the user settings and the trusted project settings cannot loosen each other: the stricter of the values they set applies. Stricter means the lower count, cap, concurrency, or timeout; `true` for required plan approval and for a clean repository; the stronger `independentReview`; the union of `requiredChecks` and of `protectedPaths`; and `none` for `subagents`. A built-in default applies only to a field that no layer sets. Every other field follows the precedence order. A strategy's minimum, such as the review of Strict (§10), applies after the merge. After Run start, execution limits change only through a user policy amendment (§6.3).
 
@@ -1196,7 +1299,7 @@ Consider MCP, external APIs, a TUI, and real-time dashboards after the core stab
 
 ### 15.1 Observability and optional daemon
 
-`status` and `inspect` read state snapshots or committed events. `events` and `usage` commands MAY be added. Distinguish Domain Events (state reconstruction), Agent Events (host observations), Process Logs (stdout/stderr and similar), Decision Records (effort and recovery rationale), and Evidence (verification results). Correlate them by Run ID, Attempt ID, and Session ID. Logs SHOULD NOT duplicate confidential data. Manage detailed log retention separately from data required for state reconstruction.
+`status` and `inspect` read state snapshots or committed events. `events` and `usage` commands MAY be added. Distinguish Domain Events (state reconstruction), Agent Events (host observations), Process Logs (stdout/stderr and similar), Decision Records (effort and recovery rationale), and Evidence (verification results). Correlate them by Run ID, Attempt ID, and Session ID. Domain events are in the Run's journal; agent events and process logs are in the logs of each Turn (§12). Logs SHOULD NOT duplicate confidential data. Manage detailed log retention separately from data required for state reconstruction.
 
 Bellona is daemon-optional. The MVP foreground CLI starts when a Run begins and exits on completion or suspension. Non-interactive Runs waiting for input also exit after persistence. Keep the Core Engine independent of CLI input/output and persistent execution modes so future entry points such as `serve`, `submit`, and `attach` can be added. Continuous monitoring, cross-Run scheduling, and automatic recovery are not initial requirements.
 
@@ -1204,26 +1307,29 @@ Bellona is daemon-optional. The MVP foreground CLI starts when a Run begins and 
 
 ```text
 bellona/
-├── cmd/bellona/              # CLI entry point (M0: the version command only)
+├── cmd/bellona/              # CLI entry point (the version command until M1b)
 ├── internal/
 │   ├── strictjson/           # Strict JSON decoding for every contract
 │   ├── domain/               # IDs, states, roles, events, payloads, limits
 │   ├── fsm/                  # Run, Phase, and Attempt transition tables as data
 │   ├── projection/           # Pure reducer, snapshot shape, replay
-│   ├── storage/              # Run directory, lock, artifacts, journal, snapshot
+│   ├── storage/              # Run directory, lock, artifacts, journal, snapshot, Turn logs
 │   ├── config/               # bellona.json decoding and layer merge
 │   ├── manifest/             # Run manifest and compatibility
-│   ├── artifact/             # Typed artifact contracts
-│   ├── agent/                # AgentRuntime contract (provisional until M1a)
+│   ├── artifact/             # Typed artifact contracts, Attempt binding, Turn record
+│   ├── agent/                # AgentRuntime contract (frozen in M1a)
 │   ├── runtime/
 │   │   ├── fake/             # Deterministic runtime for tests
-│   │   ├── claudecode/       # (M1a)
+│   │   ├── process/          # Process groups, staged stop, reaping, output draining
+│   │   ├── claudecode/       # Claude Code adapter
 │   │   └── codex/            # (M5)
-│   ├── engine/               # Single-writer control loop, Run creation and resume
+│   ├── engine/               # Single-writer control loop, Run creation and resume, launch and limits
 │   ├── evals/                # Evaluation task and result formats
 │   ├── version/
 │   ├── archtest/             # Dependency direction, purity, and other architecture tests
 │   ├── testutil/gitrepo/     # Temporary Git repositories for tests
+│   ├── testutil/fakeclock/   # Deterministic clock for timer tests
+│   ├── testutil/claudestub/  # Stub of the Claude Code CLI that tests run instead of the real one
 │   ├── scheduler/            # (later) DAG, ready queue, bounded dispatch, resource coordination
 │   ├── policy/               # (later) Model, effort, budget and capability checks
 │   ├── recovery/             # (later) Reconciliation and retry decisions
@@ -1241,7 +1347,7 @@ bellona/
 └── README.md
 ```
 
-The tree shows the packages that M0 created and, marked with a milestone or "later", the ones that later milestones are expected to add. `internal/archtest` fixes the direction of the dependencies between packages, and AGENTS.md describes it.
+The tree shows the packages that M0 and M1a created and, marked with a milestone or "later", the ones that later milestones are expected to add. `internal/archtest` fixes the direction of the dependencies between packages, and AGENTS.md describes it.
 
 Role definitions, plan schemas, and verification tests in the existing `implementing-in-phases` skill in `shutx-net/skills` can serve as migration inputs. However, move enforcement of state transitions and verification from the former parent agent into Go. Use the existing Python validation scripts as reference implementations and preferably port core validation to Go.
 
@@ -1291,7 +1397,7 @@ Consider third-party libraries individually only when actual requirements arise 
 
 Appendix A assigns each requirement to one of these milestones. The first practical MVP covers M0–M4. It is not complete until M4 delivers parallel DAG execution and integration. Run manifests, persisted Attempt launch intent, persistence ordering, error classification and retry limits, process termination, and reconciliation are mandatory MVP requirements. Complete the manifest freeze, events/reducer, and locking in M0; process management in M1a, where Runtime information and the launch receipt join the Run record; fixed input contracts in M1b; questions, answers, and revision checks in M2; and post-crash reconciliation and error-specific recovery in M3. The first adapter is Claude Code; design the adapter interface to be vendor-independent. Begin evaluation infrastructure and logical state-gate testing in the first milestone. Worktree lifecycle management begins with the workspace pipeline in M1b.
 
-M1 is divided in two. M1a covers launching and supervising one agent and recording its result; it needs no Bellona-managed worktree, plan, or verification. M1b depends on M1a and adds worktrees, verification, integration, and concurrency. In M1b the plan is hand-written and enters as the Planner's output through the fake runtime, so the Run passes through `Planning` and `PlanValidation`, and no transition is added. M1b runs without plan approval, which arrives with the approval commands in M2.
+M1 is divided in two. M1a covers launching and supervising one agent and recording its result; it needs no Bellona-managed worktree, plan, or verification. Its tests drive a Run to `Executing` through the engine's internal commit path, standing in for the planning that later milestones add, and launch an Implementer Attempt in a working directory that the caller gives; no transition is added for this. M1b depends on M1a and adds worktrees, verification, integration, and concurrency. In M1b the plan is hand-written and enters as the Planner's output through the fake runtime, so the Run passes through `Planning` and `PlanValidation`, and no transition is added. M1b runs without plan approval, which arrives with the approval commands in M2.
 
 Resuming the Planner session and passing check commands to the Implementer are default behaviour and belong to M2. Host scope enforcement and read-only subagents are optional, off by default, and not required for the MVP; schedule them after M4.
 
@@ -1362,15 +1468,15 @@ These specifications inform the design; they do not imply that Bellona has equiv
 
 ## 21. Open design decisions
 
-The following decisions should be finalized when implementation begins. The host capability items affect the AgentRuntime contract and the configuration schema, so settle them with the M0 capability probe before those are frozen. The other items do not require a change to the initial architecture.
+The following decisions should be finalized when implementation begins. The host capability items that the AgentRuntime contract and the configuration schema depended on were settled by the M0 capability probe and the decisions of M1a, which froze the contract; the host items that remain do not change it. The other items do not require a change to the initial architecture.
 
-- Formal typed fields of the artifacts that later milestones introduce, such as plans, reviews, decisions, and questions, and the scope of any JSON Schema descriptors. M0 fixed the contracts of events, the snapshot, the manifest, and the configuration.
+- Formal typed fields of the artifacts that later milestones introduce, such as plans, reviews, decisions, and questions, and the scope of any JSON Schema descriptors. M0 fixed the contracts of events, the snapshot, the manifest, and the configuration, and M1a extended them and added the Attempt binding and the Turn record.
 - Exact CLI operations for preserving and deleting worktrees.
 - The capabilities of Codex. It has not been probed as Claude Code was (§11.3).
 - Migration procedures. The compatibility rule is fixed (§12.4), and no migration exists yet.
-- Whether `--safe-mode` fully implements `hostCustomization: isolated` for Claude Code (§11.3).
-- Formal error codes, and confirmation of the provisional defaults and limits set in M0: strategy `phased`, `maxConcurrency` 2, `maxPhaseRetries` 3, `maxReplans` 2, `timeout` 2 hours, plan approval required, `independentReview: final`, a clean repository required, and no per-Turn step or cost cap; at most 64 KiB per event, 1 KiB per text value in an event, 16 MiB per artifact, and 64 MiB for the snapshot.
-- Where the user and project configuration files live, and how a project becomes trusted (§14). The M0 engine receives configuration layers that are already decoded; the CLI needs the answer in M1b.
+- Whether the hooks of installed plugins that are not managed still run under `--safe-mode`, which implements `hostCustomization: isolated` for Claude Code (§11.3).
+- Formal error codes, and confirmation of the provisional defaults and limits set in M0 and M1a: strategy `phased`, `maxConcurrency` 2, `maxPhaseRetries` 3, `maxReplans` 2, `timeout` 2 hours, `turnTimeout` 1 hour, `startupTimeout` 2 minutes, no `phaseTimeout`, `cancelGracePeriod` 10 seconds, plan approval required, `independentReview: final`, a clean repository required, and no per-Turn step or cost cap; at most 64 KiB per event, 1 KiB per text value in an event, 16 MiB per artifact, 64 MiB for the snapshot, 16 MiB per record of a host's output, and 64 MiB per Turn log file.
+- Where the user and project configuration files live, and how a project becomes trusted (§14). The engine receives configuration layers that are already decoded; the CLI needs the answer in M1b.
 - Formal configuration contracts for shared-resource IDs, and naming and retention of internal integration refs. The basic integration procedure follows §10.2.
 - Authentication and licensing terms of each host when Bellona is distributed (§11.3). As the project's current working assumption, Bellona uses a subscription login and does not consider API-key authentication.
 - Whether to wait for a short reset time after a rate-limit rejection instead of suspending the Run, once the host is known to report the reset time reliably.

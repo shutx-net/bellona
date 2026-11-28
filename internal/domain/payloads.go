@@ -14,7 +14,10 @@ import (
 //
 // Later milestones add fields to these payloads, for example the effort and
 // model of AttemptScheduled (M2) and the base commit and baseline evidence of
-// RunPrepared (M1b). M0 defines only what it can fill.
+// RunPrepared (M1b). M0 defined only what it could fill. M1a added the Attempt
+// binding of AttemptScheduled and the Turn record and usage of the four
+// completion events (AttemptFinished, AttemptFailed, AttemptTimedOut and
+// AttemptCancelled) under EventSchemaVersion 2, and added no event type.
 //
 // The names UserInputRequested and UserInputReceived of the example in SPEC
 // §12 are reserved for M2 and are not defined here.
@@ -297,16 +300,21 @@ func (p PolicyAmended) Validate() error {
 // An Evaluator has both (a phase review) or neither (the final evaluation of
 // the Run). A Planner and a Coordinator have no Phase and an optional
 // revision. A zero revision is absent.
+//
+// Binding refers to the Attempt binding (SPEC §8) that the engine finalizes in
+// the same commit, so that the binding is persisted with the launch intent
+// (R-REC-01). Its path is AttemptBindingPath(AttemptID).
 type AttemptScheduled struct {
-	AttemptID AttemptID `json:"attemptId"`
-	Role      Role      `json:"role"`
-	Revision  int       `json:"revision,omitzero"`
-	PhaseID   PhaseID   `json:"phaseId,omitzero"`
-	SessionID SessionID `json:"sessionId,omitzero"`
+	AttemptID AttemptID   `json:"attemptId"`
+	Role      Role        `json:"role"`
+	Revision  int         `json:"revision,omitzero"`
+	PhaseID   PhaseID     `json:"phaseId,omitzero"`
+	SessionID SessionID   `json:"sessionId,omitzero"`
+	Binding   ArtifactRef `json:"binding"`
 }
 
-func (AttemptScheduled) EventType() EventType        { return EventAttemptScheduled }
-func (AttemptScheduled) ArtifactRefs() []ArtifactRef { return nil }
+func (AttemptScheduled) EventType() EventType          { return EventAttemptScheduled }
+func (p AttemptScheduled) ArtifactRefs() []ArtifactRef { return refs(p.Binding) }
 func (p AttemptScheduled) Validate() error {
 	if err := requireID("/attemptId", p.AttemptID); err != nil {
 		return err
@@ -337,7 +345,7 @@ func (p AttemptScheduled) Validate() error {
 			return invalidField("/phaseId", "a %s Attempt belongs to no Phase", p.Role)
 		}
 	}
-	return nil
+	return checkFixedPath("/binding", p.Binding, AttemptBindingPath(p.AttemptID))
 }
 
 // ---------------------------------------------------------------------------
@@ -915,35 +923,59 @@ func (p AttemptAbandoned) Validate() error {
 	return nil
 }
 
+// checkCompletion validates the members that the four completion events share:
+// the Turn record, which when present is the Turn record of a Turn of this
+// Attempt, and the usage.
+func checkCompletion(id AttemptID, turn ArtifactRef, usage Usage) error {
+	if !turn.IsZero() {
+		if err := checkRef("/turn", turn); err != nil {
+			return err
+		}
+		if _, ok := ParseTurnRecordPath(id, turn.Path); !ok {
+			return invalidField("/turn/path", "%q is not the path of a Turn record of attempt %s", turn.Path, id)
+		}
+	}
+	return nested("/usage", usage.Validate())
+}
+
 // AttemptFinished commits Running to Finished (attempt-03): valid output was
 // received and the process was reaped. The output is the validated output
-// artifact.
+// artifact. Turn is the Turn record of the Turn that ended, and Usage is what
+// the host reported for it; both are optional. An unreported usage member is
+// absent, and one that the host reported as 0 stays present.
 type AttemptFinished struct {
 	AttemptID AttemptID   `json:"attemptId"`
 	Output    ArtifactRef `json:"output"`
+	Turn      ArtifactRef `json:"turn,omitzero"`
+	Usage     Usage       `json:"usage,omitzero"`
 }
 
 func (AttemptFinished) EventType() EventType          { return EventAttemptFinished }
-func (p AttemptFinished) ArtifactRefs() []ArtifactRef { return refs(p.Output) }
+func (p AttemptFinished) ArtifactRefs() []ArtifactRef { return refs(p.Output, p.Turn) }
 func (p AttemptFinished) Validate() error {
 	if err := requireID("/attemptId", p.AttemptID); err != nil {
 		return err
 	}
-	return checkRef("/output", p.Output)
+	if err := checkRef("/output", p.Output); err != nil {
+		return err
+	}
+	return checkCompletion(p.AttemptID, p.Turn, p.Usage)
 }
 
 // AttemptFailed commits Running to Failed (attempt-04). The outcome is the
 // host's outcome and is not completed. The error class is optional because
-// classification arrives in M3.
+// classification arrives in M3. Turn and Usage are as in AttemptFinished.
 type AttemptFailed struct {
 	AttemptID  AttemptID        `json:"attemptId"`
 	Outcome    ExecutionOutcome `json:"outcome"`
 	ErrorClass ErrorClass       `json:"errorClass,omitzero"`
 	Detail     string           `json:"detail,omitzero"`
+	Turn       ArtifactRef      `json:"turn,omitzero"`
+	Usage      Usage            `json:"usage,omitzero"`
 }
 
-func (AttemptFailed) EventType() EventType        { return EventAttemptFailed }
-func (AttemptFailed) ArtifactRefs() []ArtifactRef { return nil }
+func (AttemptFailed) EventType() EventType          { return EventAttemptFailed }
+func (p AttemptFailed) ArtifactRefs() []ArtifactRef { return refs(p.Turn) }
 func (p AttemptFailed) Validate() error {
 	if err := requireID("/attemptId", p.AttemptID); err != nil {
 		return err
@@ -956,27 +988,45 @@ func (p AttemptFailed) Validate() error {
 	case p.ErrorClass != "" && !p.ErrorClass.Valid():
 		return invalidField("/errorClass", "%q is not an error class", string(p.ErrorClass))
 	}
-	return checkText("/detail", p.Detail)
+	if err := checkText("/detail", p.Detail); err != nil {
+		return err
+	}
+	return checkCompletion(p.AttemptID, p.Turn, p.Usage)
 }
 
 // AttemptTimedOut commits Running to TimedOut (attempt-05): the Turn timeout.
+// Turn and Usage are as in AttemptFinished.
 type AttemptTimedOut struct {
-	AttemptID AttemptID `json:"attemptId"`
+	AttemptID AttemptID   `json:"attemptId"`
+	Turn      ArtifactRef `json:"turn,omitzero"`
+	Usage     Usage       `json:"usage,omitzero"`
 }
 
-func (AttemptTimedOut) EventType() EventType        { return EventAttemptTimedOut }
-func (AttemptTimedOut) ArtifactRefs() []ArtifactRef { return nil }
-func (p AttemptTimedOut) Validate() error           { return requireID("/attemptId", p.AttemptID) }
+func (AttemptTimedOut) EventType() EventType          { return EventAttemptTimedOut }
+func (p AttemptTimedOut) ArtifactRefs() []ArtifactRef { return refs(p.Turn) }
+func (p AttemptTimedOut) Validate() error {
+	if err := requireID("/attemptId", p.AttemptID); err != nil {
+		return err
+	}
+	return checkCompletion(p.AttemptID, p.Turn, p.Usage)
+}
 
 // AttemptCancelled commits Running to Cancelled (attempt-06): the Attempt was
-// cancelled and its process reaped.
+// cancelled and its process reaped. Turn and Usage are as in AttemptFinished.
 type AttemptCancelled struct {
-	AttemptID AttemptID `json:"attemptId"`
+	AttemptID AttemptID   `json:"attemptId"`
+	Turn      ArtifactRef `json:"turn,omitzero"`
+	Usage     Usage       `json:"usage,omitzero"`
 }
 
-func (AttemptCancelled) EventType() EventType        { return EventAttemptCancelled }
-func (AttemptCancelled) ArtifactRefs() []ArtifactRef { return nil }
-func (p AttemptCancelled) Validate() error           { return requireID("/attemptId", p.AttemptID) }
+func (AttemptCancelled) EventType() EventType          { return EventAttemptCancelled }
+func (p AttemptCancelled) ArtifactRefs() []ArtifactRef { return refs(p.Turn) }
+func (p AttemptCancelled) Validate() error {
+	if err := requireID("/attemptId", p.AttemptID); err != nil {
+		return err
+	}
+	return checkCompletion(p.AttemptID, p.Turn, p.Usage)
+}
 
 // AttemptAwaitingInput commits Running to WaitingForUser (attempt-07): a
 // validated question request, identified by the request ID.

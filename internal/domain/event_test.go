@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -39,6 +40,10 @@ func sampleRef(t testing.TB, p string) ArtifactRef {
 	return r
 }
 
+// sampleBinding returns a valid reference to the Attempt binding of
+// sampleAttempt.
+func sampleBinding(t testing.TB) ArtifactRef { return sampleRef(t, AttemptBindingPath(sampleAttempt)) }
+
 // payloadSample is a valid payload with the artifact references that it must
 // report. Phase 3 and later phases copy this table to build their fixtures.
 type payloadSample struct {
@@ -61,6 +66,9 @@ func samplePayloads(t testing.TB) []payloadSample {
 	decision := ref(AttemptOutputPath(sampleAttempt2, 1))
 	output := ref(AttemptOutputPath(sampleAttempt, 1))
 	reconciled := ref(AttemptOutputPath(sampleAttempt2, 2))
+	binding := ref(AttemptBindingPath(sampleAttempt))
+	turn1 := ref(TurnRecordPath(sampleAttempt, 1))
+	turn2 := ref(TurnRecordPath(sampleAttempt, 2))
 
 	return []payloadSample{
 		{RunCreated{Task: task}, []ArtifactRef{task}},
@@ -73,7 +81,7 @@ func samplePayloads(t testing.TB) []payloadSample {
 			{Limit: LimitMaxReplans, Previous: "1", New: "3"},
 			{Limit: LimitTimeout, Previous: "unlimited", New: "2h0m0s"},
 		}}, nil},
-		{AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1, PhaseID: samplePhase, SessionID: sampleSession}, nil},
+		{AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1, PhaseID: samplePhase, SessionID: sampleSession, Binding: binding}, []ArtifactRef{binding}},
 
 		{RunPrepared{}, nil},
 		{StrategySelected{Decision: decision}, []ArtifactRef{decision}},
@@ -111,16 +119,35 @@ func samplePayloads(t testing.TB) []payloadSample {
 
 		{AttemptStarted{AttemptID: sampleAttempt, SessionID: sampleSession}, nil},
 		{AttemptAbandoned{AttemptID: sampleAttempt, Reason: AbandonReasonLaunchNotOccurred}, nil},
-		{AttemptFinished{AttemptID: sampleAttempt, Output: output}, []ArtifactRef{output}},
-		{AttemptFailed{AttemptID: sampleAttempt, Outcome: OutcomeFailed, ErrorClass: ErrorClassTransientError, Detail: "the host exited with status 1"}, nil},
-		{AttemptTimedOut{AttemptID: sampleAttempt}, nil},
-		{AttemptCancelled{AttemptID: sampleAttempt}, nil},
+		{AttemptFinished{AttemptID: sampleAttempt, Output: output, Turn: turn1, Usage: sampleUsage()}, []ArtifactRef{output, turn1}},
+		{AttemptFailed{AttemptID: sampleAttempt, Outcome: OutcomeFailed, ErrorClass: ErrorClassTransientError, Detail: "the host exited with status 1", Turn: turn2}, []ArtifactRef{turn2}},
+		{AttemptTimedOut{AttemptID: sampleAttempt, Turn: turn1, Usage: sampleUsage()}, []ArtifactRef{turn1}},
+		{AttemptCancelled{AttemptID: sampleAttempt, Usage: Usage{CostUSD: ptrTo(0.0), Form: UsageFormTurn}}, nil},
 		{AttemptAwaitingInput{AttemptID: sampleAttempt, RequestID: sampleRequest}, nil},
 		{AttemptResumed{AttemptID: sampleAttempt}, nil},
 		{AttemptOutcomeUnknown{AttemptID: sampleAttempt}, nil},
 		{AttemptReconciled{AttemptID: sampleAttempt2, To: AttemptStateFinished, Output: reconciled}, []ArtifactRef{reconciled}},
 	}
 }
+
+// ptrTo returns a pointer to a copy of v.
+func ptrTo[T any](v T) *T { return &v }
+
+// sampleUsage returns a valid usage in the session_cumulative form. The cache
+// read count is a reported 0, and the cache creation count is not reported.
+func sampleUsage() Usage {
+	return Usage{
+		InputTokens:          ptrTo(int64(1200)),
+		OutputTokens:         ptrTo(int64(340)),
+		CacheReadInputTokens: ptrTo(int64(0)),
+		CostUSD:              ptrTo(0.0123),
+		Form:                 UsageFormSessionCumulative,
+	}
+}
+
+// versionMember returns the schemaVersion member of a record of the given
+// version, as it appears in the wire form.
+func versionMember(version int) string { return `"schemaVersion":` + strconv.Itoa(version) }
 
 // sampleEvent wraps a payload in an event with fixed envelope values.
 func sampleEvent(p Payload) Event {
@@ -295,7 +322,7 @@ func TestEventRoundTrip(t *testing.T) {
 			if len(rec) > MaxEventSize {
 				t.Errorf("the record has %d bytes", len(rec))
 			}
-			prefix := `{"schemaVersion":1,"seq":7,"type":"` + string(e.Type) + `","runId":"run-0123456789abcdef","time":"2026-11-28T00:00:00.123456789Z","payload":`
+			prefix := `{` + versionMember(EventSchemaVersion) + `,"seq":7,"type":"` + string(e.Type) + `","runId":"run-0123456789abcdef","time":"2026-11-28T00:00:00.123456789Z","payload":`
 			if !strings.HasPrefix(string(rec), prefix) || !strings.HasSuffix(string(rec), "}") {
 				t.Errorf("the record does not have the documented wire form:\n%s", rec)
 			}
@@ -349,9 +376,12 @@ func TestEventTimeKeepsNanosecondsAndIsUTC(t *testing.T) {
 func TestDecodeEventRejects(t *testing.T) {
 	base := sampleEvent(AttemptFinished{AttemptID: sampleAttempt, Output: sampleRef(t, AttemptOutputPath(sampleAttempt, 1))})
 	rec := mustEncode(t, base)
-	const (
+	var (
 		attemptMember = `"attemptId":"attempt-00000000000000a1"`
 		timeMember    = `"time":"2026-11-28T00:00:00.123456789Z"`
+		current       = versionMember(EventSchemaVersion)
+		newer         = versionMember(EventSchemaVersion + 1)
+		zero          = versionMember(0)
 	)
 	sha := func() string {
 		i := strings.Index(rec, `"sha256":"`)
@@ -365,7 +395,7 @@ func TestDecodeEventRejects(t *testing.T) {
 		not    []error
 		ptr    string // expected JSON Pointer, when non-empty
 	}{
-		{"unknown envelope member", edit(t, rec, `{"schemaVersion":1,`, `{"schemaVersion":1,"extra":1,`),
+		{"unknown envelope member", edit(t, rec, `{`+current+`,`, `{`+current+`,"extra":1,`),
 			[]error{ErrInvalidEvent, strictjson.ErrUnknownMember}, nil, "/extra"},
 		{"unknown payload member", edit(t, rec, attemptMember, attemptMember+`,"extra":true`),
 			[]error{ErrInvalidEvent, strictjson.ErrUnknownMember}, nil, "/payload/extra"},
@@ -401,19 +431,19 @@ func TestDecodeEventRejects(t *testing.T) {
 			[]error{ErrInvalidEvent, ErrUnknownEventType}, nil, ""},
 		{"empty event type", edit(t, rec, `"type":"AttemptFinished"`, `"type":""`),
 			[]error{ErrInvalidEvent, ErrUnknownEventType}, nil, ""},
-		{"schema version 2", edit(t, rec, `"schemaVersion":1`, `"schemaVersion":2`),
+		{"a newer schema version", edit(t, rec, current, newer),
 			[]error{ErrUnsupportedEventSchema}, []error{ErrInvalidEvent}, ""},
-		{"schema version 0", edit(t, rec, `"schemaVersion":1`, `"schemaVersion":0`),
+		{"schema version 0", edit(t, rec, current, zero),
 			[]error{ErrUnsupportedEventSchema}, []error{ErrInvalidEvent}, ""},
-		{"schema version 2 with an unknown member", edit(t, rec, `"schemaVersion":1,`, `"schemaVersion":2,"newMember":{"a":[1]},`),
+		{"a newer schema version with an unknown member", edit(t, rec, current+`,`, newer+`,"newMember":{"a":[1]},`),
 			[]error{ErrUnsupportedEventSchema}, []error{ErrInvalidEvent, strictjson.ErrUnknownMember}, ""},
-		{"schema version 2 with an unknown type and payload", edit(t, edit(t, rec, `"schemaVersion":1`, `"schemaVersion":2`), `"type":"AttemptFinished"`, `"type":"Future"`),
+		{"schema version 2 with an unknown type and payload", edit(t, edit(t, rec, current, newer), `"type":"AttemptFinished"`, `"type":"Future"`),
 			[]error{ErrUnsupportedEventSchema}, []error{ErrInvalidEvent, ErrUnknownEventType}, ""},
-		{"missing schema version", edit(t, rec, `"schemaVersion":1,`, ""),
+		{"missing schema version", edit(t, rec, current+`,`, ""),
 			[]error{ErrInvalidEvent, strictjson.ErrMissingMember}, []error{ErrUnsupportedEventSchema}, "/schemaVersion"},
-		{"null schema version", edit(t, rec, `"schemaVersion":1`, `"schemaVersion":null`),
+		{"null schema version", edit(t, rec, current, `"schemaVersion":null`),
 			[]error{ErrInvalidEvent, strictjson.ErrNull}, []error{ErrUnsupportedEventSchema}, "/schemaVersion"},
-		{"schema version as a string", edit(t, rec, `"schemaVersion":1`, `"schemaVersion":"1"`),
+		{"schema version as a string", edit(t, rec, current, `"schemaVersion":"`+strconv.Itoa(EventSchemaVersion)+`"`),
 			[]error{ErrInvalidEvent, strictjson.ErrInvalidValue}, []error{ErrUnsupportedEventSchema}, ""},
 		{"seq 0", edit(t, rec, `"seq":7`, `"seq":0`),
 			[]error{ErrInvalidEvent}, nil, ""},
@@ -545,7 +575,7 @@ func TestEncodeEventRejects(t *testing.T) {
 		is     []error
 	}{
 		{"schema version 0", func(e *Event) { e.SchemaVersion = 0 }, []error{ErrInvalidEvent}},
-		{"schema version 2", func(e *Event) { e.SchemaVersion = 2 }, []error{ErrInvalidEvent}},
+		{"a newer schema version", func(e *Event) { e.SchemaVersion = EventSchemaVersion + 1 }, []error{ErrInvalidEvent}},
 		{"seq 0", func(e *Event) { e.Seq = 0 }, []error{ErrInvalidEvent}},
 		{"empty run ID", func(e *Event) { e.RunID = "" }, []error{ErrInvalidEvent, ErrInvalidID}},
 		{"invalid run ID", func(e *Event) { e.RunID = "run-xyz" }, []error{ErrInvalidEvent, ErrInvalidID}},
@@ -655,16 +685,20 @@ func TestPayloadRules(t *testing.T) {
 		{"PolicyAmended with a negative value", PolicyAmended{Changes: []LimitChange{{LimitMaxReplans, "1", "-1"}}}, "/changes/0/new"},
 		{"PolicyAmended with zero for an optional limit", PolicyAmended{Changes: []LimitChange{{LimitMaxAgentSteps, "5", "0"}}}, "/changes/0/new"},
 
-		{"AttemptScheduled implementer without a phase", AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1}, ""},
-		{"AttemptScheduled implementer without a revision", AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, PhaseID: samplePhase}, ""},
-		{"AttemptScheduled planner with a phase", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, PhaseID: samplePhase}, "/phaseId"},
-		{"AttemptScheduled coordinator with a phase", AttemptScheduled{AttemptID: sampleAttempt, Role: RoleCoordinator, Revision: 1, PhaseID: samplePhase}, "/phaseId"},
-		{"AttemptScheduled evaluator with a phase only", AttemptScheduled{AttemptID: sampleAttempt, Role: RoleEvaluator, PhaseID: samplePhase}, ""},
-		{"AttemptScheduled evaluator with a revision only", AttemptScheduled{AttemptID: sampleAttempt, Role: RoleEvaluator, Revision: 1}, ""},
-		{"AttemptScheduled with an unknown role", AttemptScheduled{AttemptID: sampleAttempt, Role: "judge"}, "/role"},
-		{"AttemptScheduled with a negative revision", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Revision: -1}, "/revision"},
-		{"AttemptScheduled with an invalid session", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, SessionID: "bad session"}, "/sessionId"},
-		{"AttemptScheduled without an attempt", AttemptScheduled{Role: RolePlanner}, "/attemptId"},
+		{"AttemptScheduled implementer without a phase", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1}, ""},
+		{"AttemptScheduled implementer without a revision", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleImplementer, PhaseID: samplePhase}, ""},
+		{"AttemptScheduled planner with a phase", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, PhaseID: samplePhase}, "/phaseId"},
+		{"AttemptScheduled coordinator with a phase", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleCoordinator, Revision: 1, PhaseID: samplePhase}, "/phaseId"},
+		{"AttemptScheduled evaluator with a phase only", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, PhaseID: samplePhase}, ""},
+		{"AttemptScheduled evaluator with a revision only", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, Revision: 1}, ""},
+		{"AttemptScheduled with an unknown role", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: "judge"}, "/role"},
+		{"AttemptScheduled with a negative revision", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, Revision: -1}, "/revision"},
+		{"AttemptScheduled with an invalid session", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, SessionID: "bad session"}, "/sessionId"},
+		{"AttemptScheduled without an attempt", AttemptScheduled{Binding: sampleBinding(t), Role: RolePlanner}, "/attemptId"},
+		{"AttemptScheduled without a binding", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner}, "/binding"},
+		{"AttemptScheduled with an invalid binding", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: ArtifactRef{Path: AttemptBindingPath(sampleAttempt), Size: -1}}, "/binding"},
+		{"AttemptScheduled with the binding of another Attempt", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: ref(AttemptBindingPath(sampleAttempt2))}, "/binding/path"},
+		{"AttemptScheduled with a Turn record as its binding", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: ref(TurnRecordPath(sampleAttempt, 1))}, "/binding/path"},
 
 		{"PlanGenerated without an artifact", PlanGenerated{AttemptID: sampleAttempt}, "/artifact"},
 		{"PlanValidationFailed with an empty summary", PlanValidationFailed{}, "/summary"},
@@ -787,10 +821,10 @@ func TestPayloadRulesAcceptEdgeCases(t *testing.T) {
 		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonNoProgress, ResumeState: RunStateWaitingForUser},
 		RunResumed{To: RunStateRecoveryRequired},
 		PhaseSuspended{Revision: 1, PhaseID: samplePhase, To: PhaseStateRecoveryRequired, ResumeState: PhaseStateIntegrating},
-		AttemptScheduled{AttemptID: sampleAttempt, Role: RoleEvaluator},
-		AttemptScheduled{AttemptID: sampleAttempt, Role: RoleEvaluator, Revision: 2, PhaseID: samplePhase},
-		AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner},
-		AttemptScheduled{AttemptID: sampleAttempt, Role: RoleCoordinator, Revision: 3},
+		AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator},
+		AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, Revision: 2, PhaseID: samplePhase},
+		AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner},
+		AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleCoordinator, Revision: 3},
 		AttemptFailed{AttemptID: sampleAttempt, Outcome: OutcomeInterrupted},
 		AttemptReconciled{AttemptID: sampleAttempt, To: AttemptStateAbandoned},
 		PhaseReconciled{Revision: 1, PhaseID: samplePhase, To: PhaseStateAccepted},
@@ -1042,10 +1076,16 @@ func TestEnumerations(t *testing.T) {
 		enumOf("AbandonReason", AbandonReasons(), AbandonReason.Valid, AbandonReason.MarshalText),
 		enumOf("ExecutionOutcome", ExecutionOutcomes(), ExecutionOutcome.Valid, ExecutionOutcome.MarshalText),
 		enumOf("ErrorClass", ErrorClasses(), ErrorClass.Valid, ErrorClass.MarshalText),
+		enumOf("UsageForm", UsageForms(), UsageForm.Valid, UsageForm.MarshalText),
+		enumOf("Customization", Customizations(), Customization.Valid, Customization.MarshalText),
+		enumOf("StopCause", StopCauses(), StopCause.Valid, StopCause.MarshalText),
+		enumOf("StopAction", StopActions(), StopAction.Valid, StopAction.MarshalText),
+		enumOf("ReceiptField", ReceiptFields(), ReceiptField.Valid, ReceiptField.MarshalText),
 	}
 	wantCounts := map[string]int{
 		"SuspendReason": 8, "ReplanCause": 3, "CancelReason": 2, "PhaseRecoveryCause": 9,
 		"AbandonReason": 2, "ExecutionOutcome": 5, "ErrorClass": 16,
+		"UsageForm": 2, "Customization": 2, "StopCause": 4, "StopAction": 4, "ReceiptField": 4,
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1151,5 +1191,232 @@ func TestEnumerationSemantics(t *testing.T) {
 		if !wire[name] {
 			t.Errorf("error class %s is missing", name)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// M1a: the Attempt binding, the Turn record and the usage
+// ---------------------------------------------------------------------------
+
+// completionKinds builds each of the four completion events from a Turn
+// reference and a usage.
+var completionKinds = []struct {
+	name  string
+	build func(turn ArtifactRef, usage Usage) Payload
+}{
+	{"AttemptFinished", func(turn ArtifactRef, usage Usage) Payload {
+		return AttemptFinished{AttemptID: sampleAttempt, Output: ArtifactRef{Path: AttemptOutputPath(sampleAttempt, 1), Size: 1, SHA256: strings.Repeat("a", 64)}, Turn: turn, Usage: usage}
+	}},
+	{"AttemptFailed", func(turn ArtifactRef, usage Usage) Payload {
+		return AttemptFailed{AttemptID: sampleAttempt, Outcome: OutcomeFailed, Turn: turn, Usage: usage}
+	}},
+	{"AttemptTimedOut", func(turn ArtifactRef, usage Usage) Payload {
+		return AttemptTimedOut{AttemptID: sampleAttempt, Turn: turn, Usage: usage}
+	}},
+	{"AttemptCancelled", func(turn ArtifactRef, usage Usage) Payload {
+		return AttemptCancelled{AttemptID: sampleAttempt, Turn: turn, Usage: usage}
+	}},
+}
+
+func TestCompletionTurnRules(t *testing.T) {
+	ref := func(p string) ArtifactRef { return sampleRef(t, p) }
+	tests := []struct {
+		name string
+		turn ArtifactRef
+		ptr  string // empty when the Turn reference is valid
+	}{
+		{"the first Turn", ref(TurnRecordPath(sampleAttempt, 1)), ""},
+		{"the last Turn", ref(TurnRecordPath(sampleAttempt, 9999)), ""},
+		{"a Turn record of another Attempt", ref(TurnRecordPath(sampleAttempt2, 1)), "/turn/path"},
+		{"turn 0", ref("attempts/" + string(sampleAttempt) + "/turns/0000/turn.json"), "/turn/path"},
+		{"turn 10000", ref("attempts/" + string(sampleAttempt) + "/turns/10000/turn.json"), "/turn/path"},
+		{"an unpadded Turn number", ref("attempts/" + string(sampleAttempt) + "/turns/1/turn.json"), "/turn/path"},
+		{"a Turn number with leading zeros", ref("attempts/" + string(sampleAttempt) + "/turns/00001/turn.json"), "/turn/path"},
+		{"the output of a Turn", ref(AttemptOutputPath(sampleAttempt, 1)), "/turn/path"},
+		{"the binding", ref(AttemptBindingPath(sampleAttempt)), "/turn/path"},
+		{"a Turn log", ref(TurnLogPath(sampleAttempt, 1, LogStdout)), "/turn/path"},
+		{"a reference that does not validate", ArtifactRef{Path: TurnRecordPath(sampleAttempt, 1), Size: -1}, "/turn"},
+		{"a negative size", ArtifactRef{Path: TurnRecordPath(sampleAttempt, 1), Size: -1, SHA256: strings.Repeat("a", 64)}, "/turn"},
+	}
+	for _, kind := range completionKinds {
+		for _, tc := range tests {
+			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
+				p := kind.build(tc.turn, Usage{})
+				err := p.Validate()
+				if tc.ptr == "" {
+					if err != nil {
+						t.Fatalf("Validate: %v", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("Validate accepted %#v", p)
+				}
+				wantIs(t, err, strictjson.ErrInvalidValue)
+				if got, ok := pointerOf(err); !ok || got != tc.ptr {
+					t.Errorf("JSON Pointer %q (found %v), want %q; error: %v", got, ok, tc.ptr, err)
+				}
+				if _, encErr := EncodeEvent(sampleEvent(p)); !errors.Is(encErr, ErrInvalidEvent) {
+					t.Errorf("EncodeEvent error %v does not match ErrInvalidEvent", encErr)
+				}
+			})
+		}
+	}
+	// An absent Turn is valid and reports no reference.
+	for _, kind := range completionKinds {
+		p := kind.build(ArtifactRef{}, Usage{})
+		if err := p.Validate(); err != nil {
+			t.Errorf("%s without a Turn: %v", kind.name, err)
+		}
+	}
+}
+
+func TestCompletionUsageRules(t *testing.T) {
+	negative := ptrTo(int64(-1))
+	nan, inf := ptrTo(nanValue()), ptrTo(infValue())
+	negCost, negZero := ptrTo(-0.5), ptrTo(math.Copysign(0, -1))
+	tests := []struct {
+		name  string
+		usage Usage
+		ptr   string // empty when the usage is valid
+	}{
+		{"nothing reported", Usage{}, ""},
+		{"every member", Usage{InputTokens: ptrTo(int64(1)), OutputTokens: ptrTo(int64(2)), CacheCreationInputTokens: ptrTo(int64(3)), CacheReadInputTokens: ptrTo(int64(4)), CostUSD: ptrTo(0.5), Form: UsageFormTurn}, ""},
+		{"reported zeros", Usage{InputTokens: ptrTo(int64(0)), CostUSD: ptrTo(0.0), Form: UsageFormSessionCumulative}, ""},
+		{"a negative input count", Usage{InputTokens: negative, Form: UsageFormTurn}, "/usage/inputTokens"},
+		{"a negative output count", Usage{OutputTokens: negative, Form: UsageFormTurn}, "/usage/outputTokens"},
+		{"a negative cache creation count", Usage{CacheCreationInputTokens: negative, Form: UsageFormTurn}, "/usage/cacheCreationInputTokens"},
+		{"a negative cache read count", Usage{CacheReadInputTokens: negative, Form: UsageFormTurn}, "/usage/cacheReadInputTokens"},
+		{"a NaN cost", Usage{CostUSD: nan, Form: UsageFormTurn}, "/usage/costUsd"},
+		{"an infinite cost", Usage{CostUSD: inf, Form: UsageFormTurn}, "/usage/costUsd"},
+		{"a negative cost", Usage{CostUSD: negCost, Form: UsageFormTurn}, "/usage/costUsd"},
+		{"a negative zero cost", Usage{CostUSD: negZero, Form: UsageFormTurn}, "/usage/costUsd"},
+		{"values without a form", Usage{InputTokens: ptrTo(int64(1))}, "/usage/form"},
+		{"a cost without a form", Usage{CostUSD: ptrTo(1.0)}, "/usage/form"},
+		{"a form without values", Usage{Form: UsageFormTurn}, "/usage/form"},
+		{"an unknown form", Usage{InputTokens: ptrTo(int64(1)), Form: "weekly"}, "/usage/form"},
+		{"an unknown form without values", Usage{Form: "weekly"}, "/usage/form"},
+	}
+	for _, kind := range completionKinds {
+		for _, tc := range tests {
+			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
+				p := kind.build(ArtifactRef{}, tc.usage)
+				err := p.Validate()
+				if tc.ptr == "" {
+					if err != nil {
+						t.Fatalf("Validate: %v", err)
+					}
+					return
+				}
+				if err == nil {
+					t.Fatalf("Validate accepted %#v", p)
+				}
+				wantIs(t, err, strictjson.ErrInvalidValue)
+				if got, ok := pointerOf(err); !ok || got != tc.ptr {
+					t.Errorf("JSON Pointer %q (found %v), want %q; error: %v", got, ok, tc.ptr, err)
+				}
+				if _, encErr := EncodeEvent(sampleEvent(p)); !errors.Is(encErr, ErrInvalidEvent) {
+					t.Errorf("EncodeEvent error %v does not match ErrInvalidEvent", encErr)
+				}
+			})
+		}
+	}
+}
+
+func TestCompletionUsageKeepsAReportedZero(t *testing.T) {
+	// R-BUD-03: a usage member that the host reported as 0 is present after a
+	// round trip, an unreported member is absent, and nothing is null.
+	for _, kind := range completionKinds {
+		t.Run(kind.name, func(t *testing.T) {
+			usage := Usage{CacheReadInputTokens: ptrTo(int64(0)), CostUSD: ptrTo(0.0), Form: UsageFormTurn}
+			rec := mustEncode(t, sampleEvent(kind.build(ArtifactRef{}, usage)))
+			for _, want := range []string{`"usage":{`, `"cacheReadInputTokens":0`, `"costUsd":0`, `"form":"turn"`} {
+				if !strings.Contains(rec, want) {
+					t.Errorf("the record lacks %s: %s", want, rec)
+				}
+			}
+			for _, absent := range []string{"inputTokens", "outputTokens", "cacheCreationInputTokens", "null"} {
+				if strings.Contains(rec, absent) {
+					t.Errorf("the record has %s, which was not reported: %s", absent, rec)
+				}
+			}
+			got, err := DecodeEvent([]byte(rec))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Payload, kind.build(ArtifactRef{}, usage)) {
+				t.Errorf("payload %#v does not round-trip", got.Payload)
+			}
+			// The usage member is absent altogether when nothing was reported.
+			bare := mustEncode(t, sampleEvent(kind.build(ArtifactRef{}, Usage{})))
+			if strings.Contains(bare, "usage") || strings.Contains(bare, `"turn"`) {
+				t.Errorf("an unreported usage or an absent Turn is encoded: %s", bare)
+			}
+			// No new member decodes from null.
+			withUsage := mustEncode(t, sampleEvent(kind.build(ArtifactRef{}, usage)))
+			for _, null := range []struct{ old, replacement, ptr string }{
+				{`"usage":{`, `"usage":null,"x":{`, "/payload/usage"},
+				{`"cacheReadInputTokens":0`, `"cacheReadInputTokens":null`, "/payload/usage/cacheReadInputTokens"},
+				{`"costUsd":0`, `"costUsd":null`, "/payload/usage/costUsd"},
+				{`"form":"turn"`, `"form":null`, "/payload/usage/form"},
+			} {
+				_, err := DecodeEvent([]byte(edit(t, withUsage, null.old, null.replacement)))
+				wantIs(t, err, ErrInvalidEvent, strictjson.ErrNull)
+				if got, ok := pointerOf(err); !ok || got != null.ptr {
+					t.Errorf("null at %s: JSON Pointer %q (found %v); error: %v", null.ptr, got, ok, err)
+				}
+			}
+		})
+	}
+	// A Turn reference decodes under its member name and not from null.
+	withTurn := mustEncode(t, sampleEvent(AttemptTimedOut{AttemptID: sampleAttempt, Turn: sampleRef(t, TurnRecordPath(sampleAttempt, 3))}))
+	if !strings.Contains(withTurn, `"turn":{"path":"attempts/attempt-00000000000000a1/turns/0003/turn.json"`) {
+		t.Errorf("the Turn reference is not encoded under turn: %s", withTurn)
+	}
+	_, err := DecodeEvent([]byte(edit(t, withTurn, `"turn":{`, `"turn":null,"x":{`)))
+	wantIs(t, err, ErrInvalidEvent, strictjson.ErrNull)
+	// The binding is required and cannot be null.
+	scheduled := mustEncode(t, sampleEvent(AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: sampleBinding(t)}))
+	_, err = DecodeEvent([]byte(edit(t, scheduled, `"binding":{`, `"binding":null,"x":{`)))
+	wantIs(t, err, ErrInvalidEvent, strictjson.ErrNull)
+	start := strings.Index(scheduled, `,"binding":`)
+	_, err = DecodeEvent([]byte(scheduled[:start] + `}}`))
+	wantIs(t, err, ErrInvalidEvent, strictjson.ErrMissingMember)
+	if got, ok := pointerOf(err); !ok || got != "/payload/binding" {
+		t.Errorf("a missing binding: JSON Pointer %q (found %v); error: %v", got, ok, err)
+	}
+}
+
+func TestCompletionArtifactRefsInFieldOrder(t *testing.T) {
+	output := sampleRef(t, AttemptOutputPath(sampleAttempt, 1))
+	turn := sampleRef(t, TurnRecordPath(sampleAttempt, 1))
+	both := AttemptFinished{AttemptID: sampleAttempt, Output: output, Turn: turn}
+	if got := both.ArtifactRefs(); !slices.Equal(got, []ArtifactRef{output, turn}) {
+		t.Errorf("AttemptFinished.ArtifactRefs() = %v, want the output and then the Turn record", got)
+	}
+	if got := (AttemptFinished{AttemptID: sampleAttempt, Output: output}).ArtifactRefs(); !slices.Equal(got, []ArtifactRef{output}) {
+		t.Errorf("AttemptFinished without a Turn: %v", got)
+	}
+	for _, p := range []Payload{
+		AttemptFailed{AttemptID: sampleAttempt, Outcome: OutcomeFailed, Turn: turn},
+		AttemptTimedOut{AttemptID: sampleAttempt, Turn: turn},
+		AttemptCancelled{AttemptID: sampleAttempt, Turn: turn},
+	} {
+		if got := p.ArtifactRefs(); !slices.Equal(got, []ArtifactRef{turn}) {
+			t.Errorf("%s.ArtifactRefs() = %v, want the Turn record", p.EventType(), got)
+		}
+	}
+	for _, p := range []Payload{
+		AttemptFailed{AttemptID: sampleAttempt, Outcome: OutcomeFailed},
+		AttemptTimedOut{AttemptID: sampleAttempt},
+		AttemptCancelled{AttemptID: sampleAttempt},
+	} {
+		if got := p.ArtifactRefs(); got != nil {
+			t.Errorf("%s without a Turn reports %v", p.EventType(), got)
+		}
+	}
+	binding := sampleBinding(t)
+	if got := (AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: binding}).ArtifactRefs(); !slices.Equal(got, []ArtifactRef{binding}) {
+		t.Errorf("AttemptScheduled.ArtifactRefs() = %v, want the binding", got)
 	}
 }

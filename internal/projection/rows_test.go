@@ -318,7 +318,7 @@ func phaseEdgePrefix(t *testing.T, edge fsm.Edge, resume string) (*run, domain.P
 		return reachPhase(t, from), domain.PhaseReady{Revision: 1, PhaseID: phase1}
 	case domain.EventAttemptScheduled:
 		r := reachPhase(t, from)
-		return r, domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1}
+		return r, withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1})
 	case domain.EventPhaseVerificationStarted:
 		r := reachPhase(t, from)
 		id := r.lastAttempt()
@@ -420,7 +420,7 @@ func exercisePhaseEdge(t *testing.T, edge fsm.Edge, resume string) {
 		}
 		a := attemptOf(t, after, p.AttemptID)
 		wantAttempt := Attempt{ID: p.AttemptID, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1,
-			State: domain.AttemptStateScheduled, ScheduledAt: ev.Time, UpdatedAt: ev.Time}
+			Binding: p.Binding, State: domain.AttemptStateScheduled, ScheduledAt: ev.Time, UpdatedAt: ev.Time}
 		if a != wantAttempt {
 			t.Errorf("created %+v, want %+v", a, wantAttempt)
 		}
@@ -760,7 +760,7 @@ func TestRowsUnlistedTransitionsAreRejected(t *testing.T) {
 			unknown := attemptID(90)
 			implicit := []domain.Payload{
 				domain.PhaseReady{Revision: 1, PhaseID: phase1},
-				domain.AttemptScheduled{AttemptID: attemptID(91), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1},
+				withBinding(domain.AttemptScheduled{AttemptID: attemptID(91), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1}),
 				domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: unknown},
 				domain.PhaseEvaluationStarted{Revision: 1, PhaseID: phase1},
 				domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase1},

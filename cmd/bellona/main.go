@@ -1,8 +1,10 @@
-// Command bellona is the command-line entry point of Bellona. In M0 it has one
-// subcommand, version, which prints the versions that a Run manifest records.
-// The run, status, resume and further subcommands arrive with M1b and later;
-// the core packages under internal/ do no terminal I/O (R-CLI-04), so the
-// commands are thin callers of the engine.
+// Command bellona is the command-line entry point of Bellona. Until M1b it has
+// one subcommand, version, which prints the versions that a Run manifest
+// records: M1a added the agent runtime and the Claude Code adapter to the
+// engine, but no command that runs an agent. The run subcommand arrives with the
+// workspace pipeline of M1b, and status, resume and the others with the
+// milestones after it; the core packages under internal/ do no terminal I/O
+// (R-CLI-04), so the commands are thin callers of the engine.
 package main
 
 import (

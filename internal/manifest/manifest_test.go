@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -149,8 +150,15 @@ func TestBuildRecordsTheContracts(t *testing.T) {
 	m := f.Manifest
 	files := fileMap(f)
 
-	if m.SchemaVersion != 1 || m.RunID != testRunID || m.EngineVersion != version.Engine {
+	if m.SchemaVersion != SchemaVersion || m.RunID != testRunID || m.EngineVersion != version.Engine {
 		t.Errorf("manifest header = %+v", m)
+	}
+	if SchemaVersion != 2 {
+		t.Errorf("SchemaVersion = %d, want 2 (M1a added runtimes and agents)", SchemaVersion)
+	}
+	// Without runtime records the two lists are empty, never absent.
+	if m.Runtimes == nil || len(m.Runtimes) != 0 || m.Agents == nil || len(m.Agents) != 0 {
+		t.Errorf("runtimes = %#v, agents = %#v; want empty lists", m.Runtimes, m.Agents)
 	}
 	if m.WorkflowID != fsm.WorkflowID || m.WorkflowVersion != fsm.WorkflowVersion || m.WorkflowDigest != "sha256:"+fsm.Digest() {
 		t.Errorf("workflow = %q %d %q", m.WorkflowID, m.WorkflowVersion, m.WorkflowDigest)
@@ -270,7 +278,7 @@ func TestBuildRecordsGivenVersionsVerbatim(t *testing.T) {
 	in := input(t)
 	in.EngineVersion = "9.9.9-test"
 	v := Current()
-	v.EventSchema = 2
+	v.EventSchema = domain.EventSchemaVersion + 1
 	v.WorkflowVersion = 7
 	v.WorkflowDigest = "sha256:" + strings.Repeat("ab", 32)
 	v.ConfigSchema = 5
@@ -313,7 +321,7 @@ func TestBuildRejects(t *testing.T) {
 		{"empty Run ID", func(in *BuildInput) { in.RunID = "" }, domain.ErrInvalidID},
 		{"malformed Run ID", func(in *BuildInput) { in.RunID = "run-xyz" }, domain.ErrInvalidID},
 		{"zero configuration", func(in *BuildInput) { in.Effective = config.Config{} }, config.ErrInvalidConfig},
-		{"layer, not effective", func(in *BuildInput) { in.Effective = config.Config{SchemaVersion: 1} }, config.ErrInvalidConfig},
+		{"layer, not effective", func(in *BuildInput) { in.Effective = config.Config{SchemaVersion: config.SchemaVersion} }, config.ErrInvalidConfig},
 		{"undefined command", func(in *BuildInput) { in.Effective.Verification.RequiredChecks = []string{"missing"} }, config.ErrInvalidConfig},
 		{"no definitions", func(in *BuildInput) { in.Roles = nil }, domain.ErrInvalidRoleDefinition},
 		{"three definitions", func(in *BuildInput) { in.Roles = in.Roles[:3] }, domain.ErrInvalidRoleDefinition},
@@ -386,6 +394,7 @@ func TestDecodeRoundTripAndStrictRejections(t *testing.T) {
 	members := []string{
 		"schemaVersion", "runId", "engineVersion", "workflowId", "workflowVersion", "workflowDigest",
 		"eventSchemaVersion", "configSchemaVersion", "policy", "roleDefinitions", "roleDefinitionsDigest",
+		"runtimes", "agents",
 	}
 	type tc struct {
 		name    string
@@ -408,7 +417,7 @@ func TestDecodeRoundTripAndStrictRejections(t *testing.T) {
 		tc{"not an object", []byte(`[]`), strictjson.ErrInvalidValue, ""},
 		tc{"trailing value", append(slices.Clone(valid), valid...), strictjson.ErrTrailingData, ""},
 		tc{"trailing garbage", append(slices.Clone(valid), 'x'), strictjson.ErrTrailingData, ""},
-		tc{"another schema version with a trailing value", append(edit(t, valid, func(m map[string]any) { m["schemaVersion"] = 2 }), '{', '}'), strictjson.ErrTrailingData, ""},
+		tc{"another schema version with a trailing value", append(edit(t, valid, func(m map[string]any) { m["schemaVersion"] = SchemaVersion + 1 }), '{', '}'), strictjson.ErrTrailingData, ""},
 		tc{"unknown member", edit(t, valid, func(m map[string]any) { m["extra"] = 1 }), strictjson.ErrUnknownMember, "/extra"},
 		tc{"unknown nested member", edit(t, valid, func(m map[string]any) { m["policy"].(map[string]any)["extra"] = 1 }), strictjson.ErrUnknownMember, "/policy/extra"},
 		tc{"unknown reference member", edit(t, valid, func(m map[string]any) {
@@ -456,10 +465,11 @@ func pointerOf(err error) string {
 func TestDecodeReportsAnotherSchemaVersionAsIncompatible(t *testing.T) {
 	valid := manifestBytes(t)
 	for name, data := range map[string][]byte{
-		"version 2":                edit(t, valid, func(m map[string]any) { m["schemaVersion"] = 2 }),
+		"the next version":         edit(t, valid, func(m map[string]any) { m["schemaVersion"] = SchemaVersion + 1 }),
+		"the version before":       edit(t, valid, func(m map[string]any) { m["schemaVersion"] = SchemaVersion - 1 }),
 		"version 0":                edit(t, valid, func(m map[string]any) { m["schemaVersion"] = 0 }),
 		"negative version":         edit(t, valid, func(m map[string]any) { m["schemaVersion"] = -4 }),
-		"members of another shape": []byte(`{"schemaVersion":3,"runId":"run-0123456789abcdef","somethingNew":{"x":[1,2]}}`),
+		"members of another shape": []byte(fmt.Sprintf(`{"schemaVersion":%d,"runId":"run-0123456789abcdef","somethingNew":{"x":[1,2]}}`, SchemaVersion+1)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := Decode(data)
@@ -470,7 +480,7 @@ func TestDecodeReportsAnotherSchemaVersionAsIncompatible(t *testing.T) {
 			if errors.Is(err, ErrInvalidManifest) {
 				t.Errorf("an incompatibility must not match ErrInvalidManifest: %v", err)
 			}
-			if len(ie.Mismatches) != 1 || ie.Mismatches[0].Field != "schemaVersion" || ie.Mismatches[0].Supported != "1" {
+			if len(ie.Mismatches) != 1 || ie.Mismatches[0].Field != "schemaVersion" || ie.Mismatches[0].Supported != strconv.Itoa(SchemaVersion) {
 				t.Errorf("mismatches = %+v", ie.Mismatches)
 			}
 			if !reflect.DeepEqual(got, Manifest{}) {
@@ -481,20 +491,24 @@ func TestDecodeReportsAnotherSchemaVersionAsIncompatible(t *testing.T) {
 	// A Run built with another manifest schema version is incompatible, too.
 	in := input(t)
 	in.Versions = Current()
-	in.Versions.ManifestSchema = 2
+	in.Versions.ManifestSchema = SchemaVersion + 1
 	f := build(t, in)
 	_, err := Decode(f.Files[len(f.Files)-1].Data)
 	var ie *IncompatibleError
-	if !errors.As(err, &ie) || ie.Mismatches[0].Recorded != "2" {
-		t.Errorf("Decode of a schemaVersion 2 manifest = %v", err)
+	if !errors.As(err, &ie) || ie.Mismatches[0].Recorded != strconv.Itoa(SchemaVersion+1) {
+		t.Errorf("Decode of the next schema version = %v", err)
 	}
 	if err := CheckCompatible(f.Manifest, Current()); !errors.Is(err, ErrIncompatible) {
-		t.Errorf("CheckCompatible of a schemaVersion 2 manifest = %v", err)
+		t.Errorf("CheckCompatible of the next schema version = %v", err)
 	}
 }
 
+// clone returns a copy of m that shares no list with it, the environment
+// lists of the runtime records included.
 func clone(m Manifest) Manifest {
 	m.RoleDefinitions = slices.Clone(m.RoleDefinitions)
+	m.Runtimes = copyRuntimes(m.Runtimes)
+	m.Agents = slices.Clone(m.Agents)
 	return m
 }
 
@@ -558,8 +572,8 @@ func TestValidateRejects(t *testing.T) {
 			}
 			// The same defect is reported by Decode of the encoded form.
 			if data, encErr := strictjson.Encode(m); encErr == nil && tt.name != "no role definitions" {
-				// A schema version other than 1 is an incompatibility, not a
-				// malformed manifest.
+				// A schema version other than the supported one is an
+				// incompatibility, not a malformed manifest.
 				if _, err := Decode(data); !errors.Is(err, ErrInvalidManifest) && !(tt.pointer == "/schemaVersion" && errors.Is(err, ErrIncompatible)) {
 					t.Errorf("Decode of the invalid manifest = %v", err)
 				}
@@ -602,7 +616,7 @@ func TestCheckCompatible(t *testing.T) {
 		recorded string
 		change   func(*Versions)
 	}{
-		{"schemaVersion", "1", func(v *Versions) { v.ManifestSchema = 2 }},
+		{"schemaVersion", strconv.Itoa(SchemaVersion), func(v *Versions) { v.ManifestSchema++ }},
 		{"workflowId", fsm.WorkflowID, func(v *Versions) { v.WorkflowID = "other" }},
 		{"workflowVersion", strconv.Itoa(fsm.WorkflowVersion), func(v *Versions) { v.WorkflowVersion++ }},
 		{"workflowDigest", "sha256:" + fsm.Digest(), func(v *Versions) { v.WorkflowDigest = "sha256:" + strings.Repeat("0", 64) }},
@@ -648,7 +662,7 @@ func TestCheckCompatible(t *testing.T) {
 				t.Errorf("message does not list %s: %v", c.field, err)
 			}
 		}
-		if got := ie.Mismatches[0]; got.Supported != "5" || got.Recorded != "1" {
+		if got := ie.Mismatches[0]; got.Supported != "5" || got.Recorded != strconv.Itoa(SchemaVersion) {
 			t.Errorf("first mismatch = %+v", got)
 		}
 	})
@@ -787,7 +801,7 @@ func TestCompare(t *testing.T) {
 }
 
 func TestContractTypes(t *testing.T) {
-	for _, v := range []any{Manifest{}, RoleDefinitionRef{}} {
+	for _, v := range []any{Manifest{}, RoleDefinitionRef{}, RuntimeRecord{}, AgentRecord{}} {
 		typ := reflect.TypeOf(v)
 		t.Run(typ.Name(), func(t *testing.T) {
 			if err := strictjson.CheckContractType(typ); err != nil {
@@ -811,4 +825,387 @@ func TestChangesAny(t *testing.T) {
 			t.Errorf("%+v.Any() = %v", tt.c, got)
 		}
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Runtime and agent records (M1a)
+// ---------------------------------------------------------------------------
+
+// runtimeRecords returns two records in the order of their names: a runtime
+// with a version and environment names, and one with neither.
+func runtimeRecords() []RuntimeRecord {
+	return []RuntimeRecord{
+		{Name: "claude-code", Version: "2.1.150 (Claude Code)", Environment: []string{"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "HOME", "LANG", "PATH"}},
+		{Name: "codex", Environment: []string{}},
+	}
+}
+
+// agentRecords returns one record per role, with settings that differ between
+// the roles.
+func agentRecords() []AgentRecord {
+	roles := domain.Roles()
+	out := make([]AgentRecord, len(roles))
+	for i, r := range roles {
+		out[i] = AgentRecord{
+			Role: r, Runtime: "claude-code", HostCustomization: domain.CustomizationInherit,
+			DelegationEnforced: i%2 == 0, StepCap: true, CostCap: i != 1,
+		}
+	}
+	out[3].HostCustomization = domain.CustomizationIsolated
+	out[2].Runtime = "codex"
+	out[2].IsolationUnavailable = true
+	return out
+}
+
+// recordedInput is input with runtime and agent records.
+func recordedInput(t *testing.T) BuildInput {
+	t.Helper()
+	in := input(t)
+	in.Runtimes = runtimeRecords()
+	in.Agents = agentRecords()
+	return in
+}
+
+func TestBuildRecordsRuntimesAndAgents(t *testing.T) {
+	f := build(t, recordedInput(t))
+	if !reflect.DeepEqual(f.Manifest.Runtimes, runtimeRecords()) || !reflect.DeepEqual(f.Manifest.Agents, agentRecords()) {
+		t.Errorf("the manifest records %+v and %+v", f.Manifest.Runtimes, f.Manifest.Agents)
+	}
+	// manifest.json is the encoding of the manifest and decodes to it again,
+	// empty environment lists and the absent version of the second runtime included.
+	data := f.Files[len(f.Files)-1].Data
+	m, err := Decode(data)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !reflect.DeepEqual(m, f.Manifest) {
+		t.Errorf("the decoded manifest differs:\n%+v\n%+v", m, f.Manifest)
+	}
+	again, err := strictjson.EncodeIndent(m)
+	if err != nil || !bytes.Equal(again, data) {
+		t.Errorf("manifest.json does not survive a decode and encode (%v)", err)
+	}
+	for _, want := range []string{`"runtimes": [`, `"agents": [`, `"environment": []`, `"hostCustomization": "isolated"`, `"isolationUnavailable": true`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("manifest.json does not contain %s:\n%s", want, data)
+		}
+	}
+	if strings.Contains(string(data), `"version": ""`) {
+		t.Errorf("an absent version is written as an empty string:\n%s", data)
+	}
+	// The other files do not depend on the records.
+	plain := build(t, input(t))
+	for i := range plain.Files[:len(plain.Files)-1] {
+		if !bytes.Equal(plain.Files[i].Data, f.Files[i].Data) {
+			t.Errorf("file %s changed with the records", plain.Files[i].Path)
+		}
+	}
+}
+
+func TestBuildCopiesRuntimeAndAgentRecords(t *testing.T) {
+	in := recordedInput(t)
+	f := build(t, in)
+	want := build(t, recordedInput(t))
+
+	// Changing the input afterwards does not change the result.
+	in.Runtimes[0].Name = "changed"
+	in.Runtimes[0].Environment[0] = "CHANGED"
+	in.Agents[0].Runtime = "changed"
+	in.Agents[1].CostCap = true
+	if !reflect.DeepEqual(f, want) {
+		t.Error("the result changed with the input")
+	}
+
+	// Changing the result does not change the input.
+	in = recordedInput(t)
+	f = build(t, in)
+	f.Manifest.Runtimes[0].Environment[0] = "CHANGED"
+	f.Manifest.Runtimes[1].Name = "changed"
+	f.Manifest.Agents[0].Runtime = "changed"
+	if !reflect.DeepEqual(in.Runtimes, runtimeRecords()) || !reflect.DeepEqual(in.Agents, agentRecords()) {
+		t.Error("the records of the input changed with the result")
+	}
+	if again := build(t, in); !reflect.DeepEqual(again, want) {
+		t.Error("a later build is affected by changes to an earlier result")
+	}
+
+	// An absent list, and a record with an absent environment, are empty lists.
+	in = input(t)
+	in.Runtimes = []RuntimeRecord{{Name: "claude-code"}}
+	f = build(t, in)
+	if f.Manifest.Runtimes[0].Environment == nil || f.Manifest.Agents == nil || len(f.Manifest.Agents) != 0 {
+		t.Errorf("runtimes = %#v, agents = %#v; want empty lists, not nil", f.Manifest.Runtimes, f.Manifest.Agents)
+	}
+	m, err := Decode(f.Files[len(f.Files)-1].Data)
+	if err != nil || !reflect.DeepEqual(m, f.Manifest) {
+		t.Errorf("the manifest does not decode to itself: %v\n%+v\n%+v", err, m, f.Manifest)
+	}
+}
+
+func TestBuildRejectsInvalidRuntimeAndAgentRecords(t *testing.T) {
+	for name, mutate := range map[string]func(*BuildInput){
+		"unsorted runtimes": func(in *BuildInput) { in.Runtimes[0], in.Runtimes[1] = in.Runtimes[1], in.Runtimes[0] },
+		"an agent naming an unlisted runtime": func(in *BuildInput) {
+			in.Agents[0].Runtime = "elsewhere"
+		},
+		"three agents":              func(in *BuildInput) { in.Agents = in.Agents[:3] },
+		"agents in the wrong order": func(in *BuildInput) { in.Agents[0], in.Agents[1] = in.Agents[1], in.Agents[0] },
+		"agents without runtimes":   func(in *BuildInput) { in.Runtimes = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := recordedInput(t)
+			mutate(&in)
+			got, err := Build(in)
+			if !errors.Is(err, ErrInvalidManifest) || !errors.Is(err, strictjson.ErrInvalidValue) {
+				t.Fatalf("Build error = %v, want an invalid manifest error", err)
+			}
+			if got.Files != nil || got.Manifest.RunID != "" {
+				t.Errorf("Build returned %+v with an error", got)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsRuntimeAndAgentRecords(t *testing.T) {
+	base := build(t, recordedInput(t)).Manifest
+	longVersion := strings.Repeat("v", maxHostVersionBytes+1)
+	names := make([]string, maxEnvironmentNames+1)
+	for i := range names {
+		names[i] = fmt.Sprintf("V%05d", i) // sorted, unique and valid, but too many
+	}
+	tests := []struct {
+		name    string
+		mutate  func(*Manifest)
+		pointer string
+	}{
+		{"runtimes out of order", func(m *Manifest) { m.Runtimes[0], m.Runtimes[1] = m.Runtimes[1], m.Runtimes[0] }, "/runtimes/1/name"},
+		{"duplicate runtime", func(m *Manifest) { m.Runtimes[1].Name = m.Runtimes[0].Name }, "/runtimes/1/name"},
+		{"runtime name empty", func(m *Manifest) { m.Runtimes[0].Name = "" }, "/runtimes/0/name"},
+		{"runtime name upper case", func(m *Manifest) { m.Runtimes[0].Name = "Claude" }, "/runtimes/0/name"},
+		{"runtime name starts with a digit", func(m *Manifest) { m.Runtimes[1].Name = "9codex" }, "/runtimes/1/name"},
+		{"runtime name with an underscore", func(m *Manifest) { m.Runtimes[1].Name = "co_dex" }, "/runtimes/1/name"},
+		{"runtime name too long", func(m *Manifest) { m.Runtimes[1].Name = "z" + strings.Repeat("a", maxRuntimeNameBytes) }, "/runtimes/1/name"},
+		{"version too long", func(m *Manifest) { m.Runtimes[0].Version = longVersion }, "/runtimes/0/version"},
+		{"version with a newline", func(m *Manifest) { m.Runtimes[0].Version = "2.1\n3" }, "/runtimes/0/version"},
+		{"version with DEL", func(m *Manifest) { m.Runtimes[1].Version = "2.1\x7f" }, "/runtimes/1/version"},
+		{"version not UTF-8", func(m *Manifest) { m.Runtimes[1].Version = "\xff" }, "/runtimes/1/version"},
+		{"environment out of order", func(m *Manifest) {
+			m.Runtimes[0].Environment[0], m.Runtimes[0].Environment[1] = "HOME", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+		}, "/runtimes/0/environment/1"},
+		{"duplicate environment name", func(m *Manifest) { m.Runtimes[0].Environment[3] = "LANG" }, "/runtimes/0/environment/3"},
+		{"environment name with a dash", func(m *Manifest) { m.Runtimes[0].Environment[3] = "PA-TH" }, "/runtimes/0/environment/3"},
+		{"environment name starts with a digit", func(m *Manifest) { m.Runtimes[1].Environment = []string{"1A"} }, "/runtimes/1/environment/0"},
+		{"environment name empty", func(m *Manifest) { m.Runtimes[1].Environment = []string{""} }, "/runtimes/1/environment/0"},
+		{"environment name holds a value", func(m *Manifest) { m.Runtimes[1].Environment = []string{"HOME=/home/user"} }, "/runtimes/1/environment/0"},
+		{"environment name too long", func(m *Manifest) {
+			m.Runtimes[1].Environment = []string{"A" + strings.Repeat("B", maxEnvironmentNameBytes)}
+		}, "/runtimes/1/environment/0"},
+		{"too many environment names", func(m *Manifest) { m.Runtimes[1].Environment = names }, "/runtimes/1/environment"},
+
+		{"three agents", func(m *Manifest) { m.Agents = m.Agents[:3] }, "/agents"},
+		{"five agents", func(m *Manifest) { m.Agents = append(m.Agents, m.Agents[0]) }, "/agents"},
+		{"agents in the wrong order", func(m *Manifest) { m.Agents[0], m.Agents[1] = m.Agents[1], m.Agents[0] }, "/agents/0/role"},
+		{"duplicate role", func(m *Manifest) { m.Agents[3].Role = domain.RoleCoordinator }, "/agents/3/role"},
+		{"unknown role", func(m *Manifest) { m.Agents[1].Role = "reviewer" }, "/agents/1/role"},
+		{"agent runtime unlisted", func(m *Manifest) { m.Agents[1].Runtime = "elsewhere" }, "/agents/1/runtime"},
+		{"agent runtime empty", func(m *Manifest) { m.Agents[0].Runtime = "" }, "/agents/0/runtime"},
+		{"agent runtime of another case", func(m *Manifest) { m.Agents[0].Runtime = "Claude-Code" }, "/agents/0/runtime"},
+		{"empty customization", func(m *Manifest) { m.Agents[0].HostCustomization = "" }, "/agents/0/hostCustomization"},
+		{"invalid customization", func(m *Manifest) { m.Agents[2].HostCustomization = "none" }, "/agents/2/hostCustomization"},
+		{"agents without runtimes", func(m *Manifest) { m.Runtimes = []RuntimeRecord{} }, "/agents/0/runtime"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := clone(base)
+			tt.mutate(&m)
+			err := m.Validate()
+			if !errors.Is(err, ErrInvalidManifest) || !errors.Is(err, strictjson.ErrInvalidValue) {
+				t.Fatalf("Validate = %v, want an invalid manifest error", err)
+			}
+			if got := pointerOf(err); got != tt.pointer {
+				t.Errorf("pointer = %q, want %q (%v)", got, tt.pointer, err)
+			}
+		})
+	}
+	if err := clone(base).Validate(); err != nil {
+		t.Errorf("the unchanged manifest is invalid: %v", err)
+	}
+}
+
+func TestValidateAcceptsRuntimeAndAgentRecords(t *testing.T) {
+	base := build(t, recordedInput(t)).Manifest
+	tests := []struct {
+		name   string
+		mutate func(*Manifest)
+	}{
+		{"no runtimes and no agents", func(m *Manifest) { m.Runtimes, m.Agents = []RuntimeRecord{}, []AgentRecord{} }},
+		{"nil lists", func(m *Manifest) { m.Runtimes, m.Agents = nil, nil }},
+		{"runtimes without agents", func(m *Manifest) { m.Agents = nil }},
+		{"a runtime that no agent uses", func(m *Manifest) {
+			for i := range m.Agents {
+				m.Agents[i].Runtime = "claude-code"
+			}
+		}},
+		{"a runtime with an empty environment and no version", func(m *Manifest) { m.Runtimes = []RuntimeRecord{{Name: "x", Environment: []string{}}}; m.Agents = nil }},
+		{"a nil environment", func(m *Manifest) { m.Runtimes[1].Environment = nil }},
+		{"the longest runtime name", func(m *Manifest) {
+			m.Runtimes[1].Name = "z" + strings.Repeat("a", maxRuntimeNameBytes-1)
+			m.Agents[2].Runtime = m.Runtimes[1].Name
+		}},
+		{"the longest version", func(m *Manifest) { m.Runtimes[0].Version = strings.Repeat("v", maxHostVersionBytes) }},
+		{"a version with a space and non-ASCII text", func(m *Manifest) { m.Runtimes[0].Version = "2.1.150 (Claude Code) \u00e9" }},
+		{"environment names with digits and underscores", func(m *Manifest) { m.Runtimes[1].Environment = []string{"A1", "A_1", "_X"} }},
+		{"every combination of the flags", func(m *Manifest) {
+			for i := range m.Agents {
+				m.Agents[i].IsolationUnavailable = i&1 != 0
+				m.Agents[i].DelegationEnforced = i&2 != 0
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := clone(base)
+			tt.mutate(&m)
+			if err := m.Validate(); err != nil {
+				t.Errorf("Validate = %v", err)
+			}
+		})
+	}
+}
+
+func TestDecodeRuntimeAndAgentMembersStrictly(t *testing.T) {
+	valid := build(t, recordedInput(t)).Files
+	data := valid[len(valid)-1].Data
+	if _, err := Decode(data); err != nil {
+		t.Fatalf("Decode of a valid manifest with records: %v", err)
+	}
+	runtimeAt := func(m map[string]any, i int) map[string]any { return m["runtimes"].([]any)[i].(map[string]any) }
+	agentAt := func(m map[string]any, i int) map[string]any { return m["agents"].([]any)[i].(map[string]any) }
+	type tc struct {
+		name    string
+		data    []byte
+		want    error
+		pointer string
+	}
+	tests := []tc{
+		{"missing name", edit(t, data, func(m map[string]any) { delete(runtimeAt(m, 0), "name") }), strictjson.ErrMissingMember, "/runtimes/0/name"},
+		{"missing environment", edit(t, data, func(m map[string]any) { delete(runtimeAt(m, 1), "environment") }), strictjson.ErrMissingMember, "/runtimes/1/environment"},
+		{"null environment", withNull(edit(t, data, func(m map[string]any) { runtimeAt(m, 0)["environment"] = nullMark })), strictjson.ErrNull, "/runtimes/0/environment"},
+		{"null version", withNull(edit(t, data, func(m map[string]any) { runtimeAt(m, 0)["version"] = nullMark })), strictjson.ErrNull, "/runtimes/0/version"},
+		{"version as a number", edit(t, data, func(m map[string]any) { runtimeAt(m, 0)["version"] = 2 }), strictjson.ErrInvalidValue, "/runtimes/0/version"},
+		{"environment as a string", edit(t, data, func(m map[string]any) { runtimeAt(m, 0)["environment"] = "HOME" }), strictjson.ErrInvalidValue, "/runtimes/0/environment"},
+		{"environment name as a number", edit(t, data, func(m map[string]any) { runtimeAt(m, 0)["environment"] = []any{1} }), strictjson.ErrInvalidValue, "/runtimes/0/environment/0"},
+		{"unknown runtime member", edit(t, data, func(m map[string]any) { runtimeAt(m, 0)["path"] = "/usr/bin/claude" }), strictjson.ErrUnknownMember, "/runtimes/0/path"},
+		{"runtimes as an object", edit(t, data, func(m map[string]any) { m["runtimes"] = map[string]any{} }), strictjson.ErrInvalidValue, "/runtimes"},
+		{"agents as an object", edit(t, data, func(m map[string]any) { m["agents"] = map[string]any{} }), strictjson.ErrInvalidValue, "/agents"},
+		{"unknown agent member", edit(t, data, func(m map[string]any) { agentAt(m, 0)["extra"] = true }), strictjson.ErrUnknownMember, "/agents/0/extra"},
+		{"unknown role", edit(t, data, func(m map[string]any) { agentAt(m, 0)["role"] = "reviewer" }), strictjson.ErrInvalidValue, "/agents/0/role"},
+		{"unknown customization", edit(t, data, func(m map[string]any) { agentAt(m, 2)["hostCustomization"] = "none" }), strictjson.ErrInvalidValue, "/agents/2/hostCustomization"},
+		{"null customization", withNull(edit(t, data, func(m map[string]any) { agentAt(m, 2)["hostCustomization"] = nullMark })), strictjson.ErrNull, "/agents/2/hostCustomization"},
+		{"duplicate agent member", []byte(strings.Replace(string(data), `"stepCap":`, `"stepCap":true,"stepCap":`, 1)), strictjson.ErrDuplicateMember, "/agents/0/stepCap"},
+	}
+	for _, member := range []string{"role", "runtime", "hostCustomization", "isolationUnavailable", "delegationEnforced", "stepCap", "costCap"} {
+		tests = append(tests,
+			tc{"missing agent " + member, edit(t, data, func(m map[string]any) { delete(agentAt(m, 1), member) }), strictjson.ErrMissingMember, "/agents/1/" + member},
+			tc{"null agent " + member, withNull(edit(t, data, func(m map[string]any) { agentAt(m, 1)[member] = nullMark })), strictjson.ErrNull, "/agents/1/" + member},
+		)
+		if member != "role" && member != "runtime" && member != "hostCustomization" {
+			tests = append(tests, tc{"agent " + member + " as a string", edit(t, data, func(m map[string]any) { agentAt(m, 1)[member] = "true" }), strictjson.ErrInvalidValue, "/agents/1/" + member})
+		}
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Decode(tt.data)
+			if !errors.Is(err, tt.want) || !errors.Is(err, ErrInvalidManifest) {
+				t.Fatalf("Decode error = %v, want %v and ErrInvalidManifest", err, tt.want)
+			}
+			if p := pointerOf(err); p != tt.pointer {
+				t.Errorf("pointer = %q, want %q (%v)", p, tt.pointer, err)
+			}
+			if !reflect.DeepEqual(got, Manifest{}) {
+				t.Errorf("Decode returned a non-zero value with an error: %+v", got)
+			}
+		})
+	}
+
+	// A semantic violation of a decoded record is reported by Validate through Decode.
+	_, err := Decode(edit(t, data, func(m map[string]any) { agentAt(m, 0)["runtime"] = "elsewhere" }))
+	if !errors.Is(err, ErrInvalidManifest) || pointerOf(err) != "/agents/0/runtime" {
+		t.Errorf("Decode of an agent that names an unlisted runtime = %v", err)
+	}
+	// A manifest of the version before has no runtimes and agents; it is an incompatibility, not a decode error.
+	_, err = Decode(edit(t, data, func(m map[string]any) {
+		delete(m, "runtimes")
+		delete(m, "agents")
+		m["schemaVersion"] = SchemaVersion - 1
+	}))
+	if !errors.Is(err, ErrIncompatible) || errors.Is(err, ErrInvalidManifest) {
+		t.Errorf("Decode of a manifest of the previous schema version = %v, want an incompatibility", err)
+	}
+}
+
+func TestCompareRuntimes(t *testing.T) {
+	m := build(t, recordedInput(t)).Manifest
+	recorded := map[string]string{"claude-code": "2.1.150 (Claude Code)", "codex": ""}
+	tests := []struct {
+		name    string
+		current map[string]string
+		want    []RuntimeChange
+	}{
+		{"nil", nil, nil},
+		{"empty", map[string]string{}, nil},
+		{"unchanged", recorded, nil},
+		{"only one runtime observed", map[string]string{"claude-code": "2.1.150 (Claude Code)"}, nil},
+		{"changed", map[string]string{"claude-code": "2.2.0 (Claude Code)", "codex": ""},
+			[]RuntimeChange{{Runtime: "claude-code", Recorded: "2.1.150 (Claude Code)", Current: "2.2.0 (Claude Code)"}}},
+		{"a version appears where none was recorded", map[string]string{"codex": "0.9"},
+			[]RuntimeChange{{Runtime: "codex", Recorded: "", Current: "0.9"}}},
+		{"a recorded version is no longer reported", map[string]string{"claude-code": ""},
+			[]RuntimeChange{{Runtime: "claude-code", Recorded: "2.1.150 (Claude Code)", Current: ""}}},
+		{"not recorded", map[string]string{"zeta": "1.0", "alpha": "2.0"},
+			[]RuntimeChange{{Runtime: "alpha", Current: "2.0"}, {Runtime: "zeta", Current: "1.0"}}},
+		{"not recorded and observed without a version", map[string]string{"alpha": ""},
+			[]RuntimeChange{{Runtime: "alpha"}}},
+		{"sorted by name", map[string]string{"zeta": "1", "codex": "1", "claude-code": "1", "alpha": "1"},
+			[]RuntimeChange{
+				{Runtime: "alpha", Current: "1"},
+				{Runtime: "claude-code", Recorded: "2.1.150 (Claude Code)", Current: "1"},
+				{Runtime: "codex", Current: "1"},
+				{Runtime: "zeta", Current: "1"},
+			}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before := maps.Clone(tt.current)
+			if got := CompareRuntimes(m, tt.current); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("CompareRuntimes = %+v, want %+v", got, tt.want)
+			}
+			if !maps.Equal(before, tt.current) {
+				t.Error("CompareRuntimes changed its argument")
+			}
+		})
+	}
+	t.Run("a manifest without runtimes", func(t *testing.T) {
+		empty := build(t, input(t)).Manifest
+		if got := CompareRuntimes(empty, nil); got != nil {
+			t.Errorf("CompareRuntimes with nothing observed = %+v", got)
+		}
+		want := []RuntimeChange{{Runtime: "claude-code", Recorded: "", Current: "2.1.150"}}
+		if got := CompareRuntimes(empty, map[string]string{"claude-code": "2.1.150"}); !reflect.DeepEqual(got, want) {
+			t.Errorf("CompareRuntimes = %+v, want %+v", got, want)
+		}
+	})
+	t.Run("the manifest is not changed", func(t *testing.T) {
+		before := clone(m)
+		CompareRuntimes(m, map[string]string{"claude-code": "9"})
+		if !reflect.DeepEqual(before, m) {
+			t.Error("CompareRuntimes changed the manifest")
+		}
+	})
+	t.Run("two calls agree", func(t *testing.T) {
+		cur := map[string]string{"b": "1", "a": "2", "claude-code": "3"}
+		if !reflect.DeepEqual(CompareRuntimes(m, cur), CompareRuntimes(m, cur)) {
+			t.Error("two calls differ")
+		}
+	})
 }

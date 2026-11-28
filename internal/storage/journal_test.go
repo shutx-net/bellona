@@ -473,14 +473,16 @@ func TestJournalCorruptMiddleWithTornTail(t *testing.T) {
 
 func TestJournalUnsupportedSchemaIsIncompatibleNotCorrupt(t *testing.T) {
 	r1, r2 := testRecord(t, 1), testRecord(t, 2)
-	newer := bytes.Replace(r2, []byte(`"schemaVersion":1`), []byte(`"schemaVersion":2`), 1)
+	current := fmt.Sprintf(`"schemaVersion":%d`, domain.EventSchemaVersion)
+	later := fmt.Sprintf(`"schemaVersion":%d`, domain.EventSchemaVersion+1)
+	newer := bytes.Replace(r2, []byte(current), []byte(later), 1)
 	if bytes.Equal(newer, r2) {
-		t.Fatal("the test record does not carry schemaVersion 1 as expected")
+		t.Fatalf("the test record does not carry %s as expected", current)
 	}
 	for name, raw := range map[string][]byte{
 		"last record":     journalBytes(r1, newer),
 		"middle record":   journalBytes(r1, newer, testRecord(t, 3)),
-		"unparseable too": journalBytes(r1, []byte(`{"schemaVersion":2,"whatever":true}`)),
+		"unparseable too": journalBytes(r1, []byte(`{`+later+`,"whatever":true}`)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, dir := journalWith(t, raw)

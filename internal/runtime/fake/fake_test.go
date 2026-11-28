@@ -1,6 +1,7 @@
 package fake_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,6 +20,11 @@ import (
 const safety = 10 * time.Second
 
 var _ agent.Runtime = (*fake.Runtime)(nil)
+
+// desc is the description of a fake runtime with the given capabilities.
+func desc(caps agent.Capabilities) agent.Description {
+	return agent.Description{Name: "fake", HostVersion: "1.0.0", Capabilities: caps}
+}
 
 // scripted returns a script that gives the same Behavior to every call.
 func scripted(b fake.Behavior) func(fake.Call) fake.Behavior {
@@ -95,16 +101,51 @@ func assertResult(t *testing.T, got, want agent.Result) {
 	}
 }
 
-func TestCapabilities(t *testing.T) {
-	want := agent.Capabilities{SessionIDBeforeLaunch: true, StructuredOutput: true}
-	got, err := fake.New(want, nil).Capabilities(t.Context())
-	if err != nil || got != want {
-		t.Fatalf("Capabilities = %+v, %v; want %+v, nil", got, err, want)
+func TestDescribe(t *testing.T) {
+	want := agent.Description{
+		Name:         "fake",
+		HostVersion:  "2.3.4",
+		Capabilities: agent.Capabilities{SessionIDBeforeLaunch: true, StructuredOutput: true},
+		OwnedArgs:    []string{"--a", "-b"},
+		OwnedEnv:     []string{"OWNED"},
+		BaselineEnv:  []string{"HOME"},
+		UsageForm:    domain.UsageFormTurn,
+
+		MaxRoleDefinitionBytes: 77,
+	}
+	rt := fake.New(want, nil)
+	if rt.Describes() != 0 {
+		t.Fatalf("Describes = %d before any call, want 0", rt.Describes())
+	}
+	for i := 1; i <= 3; i++ {
+		got, err := rt.Describe(t.Context())
+		if err != nil || !slices.Equal(got.OwnedArgs, want.OwnedArgs) || !slices.Equal(got.OwnedEnv, want.OwnedEnv) ||
+			!slices.Equal(got.BaselineEnv, want.BaselineEnv) || got.Name != want.Name || got.HostVersion != want.HostVersion ||
+			got.Capabilities != want.Capabilities || got.UsageForm != want.UsageForm ||
+			got.MaxRoleDefinitionBytes != want.MaxRoleDefinitionBytes {
+			t.Fatalf("Describe = %+v, %v; want %+v, nil", got, err, want)
+		}
+		if rt.Describes() != i {
+			t.Errorf("Describes = %d after %d calls", rt.Describes(), i)
+		}
+		got.OwnedArgs[0] = "--changed" // a caller edits what it got
+	}
+	again, _ := rt.Describe(t.Context())
+	if again.OwnedArgs[0] != "--a" {
+		t.Errorf("Describe shares its lists with the caller: %v", again.OwnedArgs)
+	}
+	want.OwnedArgs[0] = "--edited" // the test edits what it gave to New
+	again, _ = rt.Describe(t.Context())
+	if again.OwnedArgs[0] != "--a" {
+		t.Errorf("New keeps the caller's list: %v", again.OwnedArgs)
+	}
+	if rt.Starts() != 0 || rt.Resumes() != 0 {
+		t.Error("Describe counted as a launch")
 	}
 }
 
 func TestNilScriptCompletes(t *testing.T) {
-	rt := fake.New(agent.Capabilities{}, nil)
+	rt := fake.New(desc(agent.Capabilities{}), nil)
 	ex := start(t, rt, agent.Request{Role: domain.RoleImplementer})
 	assertResult(t, wait(t, ex), agent.Result{SessionID: "fake-1", Outcome: domain.OutcomeCompleted})
 	if rt.Starts() != 1 || rt.Resumes() != 0 || rt.Active() != 0 {
@@ -118,7 +159,7 @@ func TestScriptedSuccessWithOutputAndEvents(t *testing.T) {
 		{Kind: "turn.started", Time: at, Data: []byte(`{"n":1}`)},
 		{Kind: "turn.ended", Time: at.Add(time.Second)},
 	}
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
 		Output:   []byte(`{"status":"done"}`),
 		ExitCode: 0,
 		Events:   events,
@@ -145,7 +186,7 @@ func TestScriptedSuccessWithOutputAndEvents(t *testing.T) {
 func TestStartErr(t *testing.T) {
 	boom := errors.New("boom")
 	started := make(chan fake.Call, 1)
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{StartErr: boom, Started: started}))
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{StartErr: boom, Started: started}))
 	ex, err := rt.Start(t.Context(), agent.Request{Role: domain.RoleImplementer})
 	if !errors.Is(err, boom) {
 		t.Fatalf("Start error = %v, want boom", err)
@@ -170,7 +211,7 @@ func TestStartErr(t *testing.T) {
 
 func TestWaitErrComesWithTheScriptedResult(t *testing.T) {
 	lost := errors.New("process lost")
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
 		Outcome: domain.OutcomeFailed, ExitCode: 3, Output: []byte("partial"), WaitErr: lost,
 	}))
 	ex := start(t, rt, agent.Request{})
@@ -202,7 +243,7 @@ func TestOutcomes(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{Outcome: tc.in, ExitCode: tc.exit}))
+			rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{Outcome: tc.in, ExitCode: tc.exit}))
 			res := wait(t, start(t, rt, agent.Request{}))
 			if res.Outcome != tc.want || res.ExitCode != tc.exit {
 				t.Errorf("outcome, exit code = %q, %d; want %q, %d", res.Outcome, res.ExitCode, tc.want, tc.exit)
@@ -231,7 +272,7 @@ func TestSessionIDRules(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := fake.New(tc.caps, nil)
+			rt := fake.New(desc(tc.caps), nil)
 			req := agent.Request{Role: domain.RoleImplementer, SessionID: tc.reqSession}
 			var ex agent.Execution
 			var err error
@@ -255,7 +296,7 @@ func TestSessionIDRules(t *testing.T) {
 }
 
 func TestCallsAreNumberedAcrossStartAndResume(t *testing.T) {
-	rt := fake.New(agent.Capabilities{Resume: true}, nil)
+	rt := fake.New(desc(agent.Capabilities{Resume: true}), nil)
 	inputs := []domain.ArtifactRef{{Path: "artifacts/a.json", Size: 2, SHA256: "0000000000000000000000000000000000000000000000000000000000000000"}}
 	reqs := []agent.Request{
 		{Role: domain.RolePlanner, Model: "m1", Effort: "low", Instructions: "plan", Workspace: "/w/1", OutputSchema: "{}"},
@@ -291,7 +332,7 @@ func TestCallsAreNumberedAcrossStartAndResume(t *testing.T) {
 }
 
 func TestRecordsAreCopies(t *testing.T) {
-	rt := fake.New(agent.Capabilities{}, nil)
+	rt := fake.New(desc(agent.Capabilities{}), nil)
 	ref := domain.ArtifactRef{Path: "artifacts/a.json", Size: 1, SHA256: "0000000000000000000000000000000000000000000000000000000000000000"}
 	inputs := []domain.ArtifactRef{ref}
 	wait(t, start(t, rt, agent.Request{Inputs: inputs}))
@@ -314,7 +355,7 @@ func TestOutputAndEventsAreNotSharedBetweenExecutions(t *testing.T) {
 		Output: []byte("abc"),
 		Events: []agent.Event{{Kind: "k", Data: []byte("xyz")}},
 	}
-	rt := fake.New(agent.Capabilities{}, scripted(shared))
+	rt := fake.New(desc(agent.Capabilities{}), scripted(shared))
 	first := start(t, rt, agent.Request{})
 	second := start(t, rt, agent.Request{})
 
@@ -335,7 +376,7 @@ func TestOutputAndEventsAreNotSharedBetweenExecutions(t *testing.T) {
 
 func TestStartedIsSignalledWithTheCall(t *testing.T) {
 	started := make(chan fake.Call, 1)
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{Started: started}))
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{Started: started}))
 	ex := start(t, rt, agent.Request{Role: domain.RoleEvaluator, Model: "m"})
 	got := receive(t, started, "Started")
 	if got.Seq != 1 || got.Resume || got.SessionID != "fake-1" || got.Request.Role != domain.RoleEvaluator || got.Request.Model != "m" {
@@ -349,7 +390,7 @@ func TestStartedIsSignalledWithTheCall(t *testing.T) {
 
 func TestScriptSeesTheCall(t *testing.T) {
 	var seen []fake.Call
-	rt := fake.New(agent.Capabilities{Resume: true}, func(c fake.Call) fake.Behavior {
+	rt := fake.New(desc(agent.Capabilities{Resume: true}), func(c fake.Call) fake.Behavior {
 		seen = append(seen, c)
 		if c.Resume {
 			return fake.Behavior{Outcome: domain.OutcomeLimitReached}
@@ -373,7 +414,7 @@ func TestScriptSeesTheCall(t *testing.T) {
 
 func TestCancelInterrupts(t *testing.T) {
 	gate := make(chan struct{}) // never opened
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
 		Gate: gate, Output: []byte("ignored"), ExitCode: 0, WaitErr: errors.New("ignored"),
 	}))
 	ex := start(t, rt, agent.Request{})
@@ -389,6 +430,9 @@ func TestCancelInterrupts(t *testing.T) {
 		t.Errorf("Wait error = %v, want nil", w.err)
 	}
 	assertResult(t, w.res, agent.Result{SessionID: "fake-1", Outcome: domain.OutcomeInterrupted, ExitCode: 130})
+	if w.res.Stop != domain.StopCauseCancelled {
+		t.Errorf("Stop = %q, want %q", w.res.Stop, domain.StopCauseCancelled)
+	}
 	if rt.Active() != 0 {
 		t.Errorf("Active = %d, want 0", rt.Active())
 	}
@@ -402,7 +446,7 @@ func TestCancelBeforeWaitWinsOverAnOpenGateAndNoGate(t *testing.T) {
 	close(open)
 	for name, gate := range map[string]<-chan struct{}{"no gate": nil, "open gate": open} {
 		t.Run(name, func(t *testing.T) {
-			rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{Gate: gate, Output: []byte("done")}))
+			rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{Gate: gate, Output: []byte("done")}))
 			ex := start(t, rt, agent.Request{})
 			if err := ex.Cancel(t.Context()); err != nil {
 				t.Fatal(err)
@@ -417,7 +461,7 @@ func TestCancelBeforeWaitWinsOverAnOpenGateAndNoGate(t *testing.T) {
 
 func TestContextCancellationInterrupts(t *testing.T) {
 	gate := make(chan struct{}) // never opened
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{Gate: gate}))
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{Gate: gate}))
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ex, err := rt.Start(ctx, agent.Request{})
@@ -434,7 +478,7 @@ func TestContextCancellationInterrupts(t *testing.T) {
 }
 
 func TestResumeContextCancellationInterrupts(t *testing.T) {
-	rt := fake.New(agent.Capabilities{Resume: true}, scripted(fake.Behavior{Gate: make(chan struct{})}))
+	rt := fake.New(desc(agent.Capabilities{Resume: true}), scripted(fake.Behavior{Gate: make(chan struct{})}))
 	ctx, cancel := context.WithCancel(t.Context())
 	ex, err := rt.Resume(ctx, "sess-2", agent.Request{})
 	if err != nil {
@@ -449,7 +493,7 @@ func TestResumeContextCancellationInterrupts(t *testing.T) {
 // A caller that does not receive from Started must not hang Start once its
 // context is cancelled, and the execution still exists and is interrupted.
 func TestStartDoesNotBlockForeverOnStarted(t *testing.T) {
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{Started: make(chan fake.Call)})) // nobody receives
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{Started: make(chan fake.Call)})) // nobody receives
 	ctx, cancel := context.WithCancel(t.Context())
 	type started struct {
 		ex  agent.Execution
@@ -476,7 +520,7 @@ func TestStartDoesNotBlockForeverOnStarted(t *testing.T) {
 
 func TestEventsAreClosedBeforeWaitReturns(t *testing.T) {
 	gate := make(chan struct{})
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
 		Gate:   gate,
 		Events: []agent.Event{{Kind: "a"}, {Kind: "b"}, {Kind: "c"}},
 	}))
@@ -497,7 +541,7 @@ func TestEventsAreClosedBeforeWaitReturns(t *testing.T) {
 }
 
 func TestEventsCanBeIgnoredOrDrainedEarly(t *testing.T) {
-	rt := fake.New(agent.Capabilities{}, scripted(fake.Behavior{
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
 		Gate:   make(chan struct{}), // the execution is still held
 		Events: []agent.Event{{Kind: "a"}},
 	}))
@@ -518,7 +562,7 @@ func TestEventsCanBeIgnoredOrDrainedEarly(t *testing.T) {
 }
 
 func TestWaitMayBeCalledOnce(t *testing.T) {
-	rt := fake.New(agent.Capabilities{}, nil)
+	rt := fake.New(desc(agent.Capabilities{}), nil)
 	ex := start(t, rt, agent.Request{})
 	wait(t, ex)
 	if _, err := ex.Wait(); !errors.Is(err, fake.ErrWaitCalledTwice) {
@@ -530,7 +574,7 @@ func TestWaitMayBeCalledOnce(t *testing.T) {
 }
 
 func TestActiveCountsExecutionsUntilTheirWaitReturns(t *testing.T) {
-	rt := fake.New(agent.Capabilities{}, nil)
+	rt := fake.New(desc(agent.Capabilities{}), nil)
 	a := start(t, rt, agent.Request{})
 	b := start(t, rt, agent.Request{})
 	if rt.Active() != 2 {
@@ -555,7 +599,7 @@ func TestConcurrentExecutionsHeldAtAGate(t *testing.T) {
 	gate := make(chan struct{})
 	started := make(chan fake.Call) // unbuffered: every Start waits for the test to receive
 	scriptCalls := 0                // deliberately unsynchronized
-	rt := fake.New(agent.Capabilities{SessionIDBeforeLaunch: true}, func(c fake.Call) fake.Behavior {
+	rt := fake.New(desc(agent.Capabilities{SessionIDBeforeLaunch: true}), func(c fake.Call) fake.Behavior {
 		scriptCalls++
 		return fake.Behavior{
 			Gate:    gate,
@@ -639,5 +683,376 @@ func TestConcurrentExecutionsHeldAtAGate(t *testing.T) {
 		if c.Seq != i+1 {
 			t.Errorf("calls[%d].Seq = %d, want %d", i, c.Seq, i+1)
 		}
+	}
+}
+
+// requestFor returns a request with every member that the default Launch and
+// the recorded call read.
+func requestFor() agent.Request {
+	return agent.Request{
+		Role:           domain.RoleImplementer,
+		Workspace:      "/work/tree",
+		Env:            []string{"B_VAR", "A_VAR"},
+		Customization:  domain.CustomizationIsolated,
+		Limits:         agent.TurnLimits{MaxAgentSteps: 5, MaxTurnCostUSD: 0.25},
+		MayDelegate:    false,
+		RoleDefinition: []byte("role"),
+		ExtraArgs:      []string{"--x"},
+	}
+}
+
+func TestDefaultLaunch(t *testing.T) {
+	const chosen domain.SessionID = "11111111-2222-4333-8444-555555555555"
+	all := agent.Capabilities{SessionIDBeforeLaunch: true, StepCap: true, CostCap: true, DelegationRemoval: true}
+	tests := []struct {
+		name   string
+		caps   agent.Capabilities
+		mod    func(*agent.Request)
+		resume bool
+		want   agent.Launch
+	}{
+		{
+			name: "every capability, nothing delegated",
+			caps: all,
+			want: agent.Launch{
+				Workspace: "/work/tree", SessionID: chosen, Environment: []string{"A_VAR", "B_VAR"},
+				RemovedTools: []string{"fake-delegate"}, Customization: domain.CustomizationIsolated,
+				StepCapApplied: true, CostCapApplied: true,
+			},
+		},
+		{
+			name: "the role may delegate",
+			caps: all,
+			mod:  func(r *agent.Request) { r.MayDelegate = true },
+			want: agent.Launch{
+				Workspace: "/work/tree", SessionID: chosen, Environment: []string{"A_VAR", "B_VAR"},
+				Customization: domain.CustomizationIsolated, StepCapApplied: true, CostCapApplied: true,
+			},
+		},
+		{
+			name: "no delegation removal capability",
+			caps: agent.Capabilities{SessionIDBeforeLaunch: true, StepCap: true, CostCap: true},
+			want: agent.Launch{
+				Workspace: "/work/tree", SessionID: chosen, Environment: []string{"A_VAR", "B_VAR"},
+				Customization: domain.CustomizationIsolated, StepCapApplied: true, CostCapApplied: true,
+			},
+		},
+		{
+			name: "no cap capabilities",
+			caps: agent.Capabilities{SessionIDBeforeLaunch: true, DelegationRemoval: true},
+			want: agent.Launch{
+				Workspace: "/work/tree", SessionID: chosen, Environment: []string{"A_VAR", "B_VAR"},
+				RemovedTools: []string{"fake-delegate"}, Customization: domain.CustomizationIsolated,
+			},
+		},
+		{
+			name: "only the step cap is supported",
+			caps: agent.Capabilities{StepCap: true},
+			want: agent.Launch{
+				Workspace: "/work/tree", Environment: []string{"A_VAR", "B_VAR"},
+				Customization: domain.CustomizationIsolated, StepCapApplied: true,
+			},
+		},
+		{
+			name: "no caps in the request",
+			caps: all,
+			mod:  func(r *agent.Request) { r.Limits = agent.TurnLimits{} },
+			want: agent.Launch{
+				Workspace: "/work/tree", SessionID: chosen, Environment: []string{"A_VAR", "B_VAR"},
+				RemovedTools: []string{"fake-delegate"}, Customization: domain.CustomizationIsolated,
+			},
+		},
+		{
+			name: "an empty customization is inherit, and no environment is no names",
+			caps: all,
+			mod: func(r *agent.Request) {
+				r.Customization = ""
+				r.Env = nil
+			},
+			want: agent.Launch{
+				Workspace: "/work/tree", SessionID: chosen, RemovedTools: []string{"fake-delegate"},
+				Customization: domain.CustomizationInherit, StepCapApplied: true, CostCapApplied: true,
+			},
+		},
+		{
+			name: "no session ID in the request: the host chooses",
+			caps: all,
+			mod:  func(r *agent.Request) { r.SessionID = "" },
+			want: agent.Launch{
+				Workspace: "/work/tree", Environment: []string{"A_VAR", "B_VAR"},
+				RemovedTools: []string{"fake-delegate"}, Customization: domain.CustomizationIsolated,
+				StepCapApplied: true, CostCapApplied: true,
+			},
+		},
+		{
+			name: "the capability is off: a session ID in the request is not applied",
+			caps: agent.Capabilities{StepCap: true, CostCap: true, DelegationRemoval: true},
+			want: agent.Launch{
+				Workspace: "/work/tree", Environment: []string{"A_VAR", "B_VAR"},
+				RemovedTools: []string{"fake-delegate"}, Customization: domain.CustomizationIsolated,
+				StepCapApplied: true, CostCapApplied: true,
+			},
+		},
+		{
+			name:   "resume names its session",
+			caps:   agent.Capabilities{Resume: true},
+			resume: true,
+			mod:    func(r *agent.Request) { r.SessionID = "" },
+			want: agent.Launch{
+				Workspace: "/work/tree", SessionID: "sess-old", Environment: []string{"A_VAR", "B_VAR"},
+				RemovedTools: nil, Customization: domain.CustomizationIsolated,
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := fake.New(desc(tc.caps), nil)
+			req := requestFor()
+			req.SessionID = chosen
+			if tc.mod != nil {
+				tc.mod(&req)
+			}
+			var ex agent.Execution
+			var err error
+			if tc.resume {
+				ex, err = rt.Resume(t.Context(), "sess-old", req)
+			} else {
+				ex, err = rt.Start(t.Context(), req)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := wait(t, ex).Launch
+			if got.Workspace != tc.want.Workspace || got.SessionID != tc.want.SessionID ||
+				!slices.Equal(got.Environment, tc.want.Environment) || !slices.Equal(got.RemovedTools, tc.want.RemovedTools) ||
+				got.Customization != tc.want.Customization || got.StepCapApplied != tc.want.StepCapApplied ||
+				got.CostCapApplied != tc.want.CostCapApplied {
+				t.Errorf("Launch = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScriptedLaunchReplacesTheDefault(t *testing.T) {
+	override := agent.Launch{
+		Workspace: "/elsewhere", SessionID: "s", Environment: []string{"Z"}, RemovedTools: []string{"t"},
+		Customization: domain.CustomizationInherit, StepCapApplied: true,
+	}
+	rt := fake.New(desc(agent.Capabilities{DelegationRemoval: true}), scripted(fake.Behavior{Launch: &override}))
+	res := wait(t, start(t, rt, requestFor()))
+	override.Environment[0] = "changed" // the test edits its own value afterwards
+	if res.Launch.Workspace != "/elsewhere" || res.Launch.SessionID != "s" || !slices.Equal(res.Launch.Environment, []string{"Z"}) ||
+		!slices.Equal(res.Launch.RemovedTools, []string{"t"}) || !res.Launch.StepCapApplied || res.Launch.CostCapApplied {
+		t.Errorf("Launch = %+v, want the scripted one", res.Launch)
+	}
+}
+
+func TestScriptedResultMembersArePassedThrough(t *testing.T) {
+	stage := domain.StopStage{Action: domain.StopActionInterrupt, At: time.Date(2026, 11, 28, 1, 2, 3, 0, time.UTC)}
+	receipt := domain.LaunchReceipt{Model: "m", WorkingDirectory: "/w", Tools: []string{"Read"}}
+	spawned := 2
+	cost := 0.5
+	in := int64(10)
+	b := fake.Behavior{
+		Outcome:           domain.OutcomeInterrupted,
+		Output:            []byte("partial"),
+		ExitCode:          -1,
+		Stop:              domain.StopCauseTurnTimeout,
+		Stages:            []domain.StopStage{stage},
+		Signal:            "SIGKILL",
+		Detail:            "the Turn timeout elapsed",
+		Receipt:           &receipt,
+		PermissionDenials: []domain.PermissionDenial{{Tool: "Edit", ToolUseID: "u1"}},
+		Models:            []string{"m1", "m2"},
+		Usage:             domain.Usage{InputTokens: &in, CostUSD: &cost, Form: domain.UsageFormSessionCumulative},
+		SubagentsSpawned:  &spawned,
+		PipesHeldOpen:     true,
+	}
+	rt := fake.New(desc(agent.Capabilities{}), scripted(b))
+	res := wait(t, start(t, rt, agent.Request{}))
+	if res.Outcome != domain.OutcomeInterrupted || res.Stop != domain.StopCauseTurnTimeout || res.ExitCode != -1 ||
+		res.Signal != "SIGKILL" || res.Detail != "the Turn timeout elapsed" || string(res.Output) != "partial" ||
+		!slices.Equal(res.Stages, b.Stages) || !res.PipesHeldOpen || !slices.Equal(res.Models, b.Models) ||
+		!slices.Equal(res.PermissionDenials, b.PermissionDenials) {
+		t.Errorf("result = %+v, want the scripted members unchanged", res)
+	}
+	if res.Receipt == nil || res.Receipt.Model != "m" || res.Receipt == &receipt {
+		t.Errorf("Receipt = %+v, want a copy of the scripted one", res.Receipt)
+	}
+	if res.SubagentsSpawned == nil || *res.SubagentsSpawned != 2 || res.SubagentsSpawned == &spawned {
+		t.Errorf("SubagentsSpawned = %v, want a copy of the scripted one", res.SubagentsSpawned)
+	}
+	if res.Usage.InputTokens == nil || *res.Usage.InputTokens != 10 || res.Usage.InputTokens == &in ||
+		res.Usage.CostUSD == nil || *res.Usage.CostUSD != 0.5 || res.Usage.Form != domain.UsageFormSessionCumulative {
+		t.Errorf("Usage = %+v, want a copy of the scripted one", res.Usage)
+	}
+	// The result is a copy: changing it does not change the script's Behavior.
+	res.Models[0] = "changed"
+	res.Receipt.Tools[0] = "changed"
+	*res.Usage.InputTokens = 99
+	if b.Models[0] != "m1" || receipt.Tools[0] != "Read" || in != 10 {
+		t.Errorf("the script's Behavior was modified through the result: %v %v %v", b.Models, receipt.Tools, in)
+	}
+}
+
+func TestPermissionDenialsKeepNilAndEmptyApart(t *testing.T) {
+	notReported := wait(t, start(t, fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{})), agent.Request{}))
+	reportedNone := wait(t, start(t, fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
+		PermissionDenials: []domain.PermissionDenial{},
+	})), agent.Request{}))
+	if notReported.PermissionDenials != nil {
+		t.Errorf("PermissionDenials = %#v, want nil when not reported", notReported.PermissionDenials)
+	}
+	if reportedNone.PermissionDenials == nil || len(reportedNone.PermissionDenials) != 0 {
+		t.Errorf("PermissionDenials = %#v, want an empty, non-nil list when none were refused", reportedNone.PermissionDenials)
+	}
+	if notReported.Receipt != nil || notReported.SubagentsSpawned != nil || !notReported.Usage.IsZero() {
+		t.Errorf("unscripted members are not zero: %+v", notReported)
+	}
+}
+
+func TestScriptedStopWithoutCancelIsReturnedUnchanged(t *testing.T) {
+	for _, cause := range domain.StopCauses() {
+		t.Run(string(cause), func(t *testing.T) {
+			rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
+				Outcome: domain.OutcomeInterrupted, Stop: cause, ExitCode: 143, Output: []byte("late"),
+			}))
+			res := wait(t, start(t, rt, agent.Request{}))
+			if res.Stop != cause || res.Outcome != domain.OutcomeInterrupted || res.ExitCode != 143 || string(res.Output) != "late" {
+				t.Errorf("result = %+v, want the scripted stop %q unchanged", res, cause)
+			}
+		})
+	}
+}
+
+func TestSinksReceiveTheScriptedOutputBeforeWaitReturns(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	gate := make(chan struct{})
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
+		Gate: gate, Stdout: []byte("out text\n"), Stderr: []byte("err text\n"), Output: []byte("final"),
+	}))
+	ex := start(t, rt, agent.Request{Stdout: &stdout, Stderr: &stderr})
+	pending := waitAsync(ex)
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("the sinks hold %q and %q while the execution is held", stdout.String(), stderr.String())
+	}
+	close(gate)
+	w := receive(t, pending, "Wait")
+	if w.err != nil || string(w.res.Output) != "final" {
+		t.Fatalf("Wait = %+v, %v", w.res, w.err)
+	}
+	if stdout.String() != "out text\n" || stderr.String() != "err text\n" {
+		t.Errorf("sinks hold %q and %q once Wait returned, want the scripted bytes", stdout.String(), stderr.String())
+	}
+}
+
+func TestSinksAreFilledAlsoAfterACancellationAndNilSinksDiscard(t *testing.T) {
+	var stdout bytes.Buffer
+	rt := fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{
+		Gate: make(chan struct{}), Stdout: []byte("partial"), Stderr: []byte("ignored by a nil sink"),
+	}))
+	ex := start(t, rt, agent.Request{Stdout: &stdout}) // no Stderr sink
+	if err := ex.Cancel(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	res := wait(t, ex)
+	if res.Stop != domain.StopCauseCancelled || stdout.String() != "partial" {
+		t.Errorf("Stop = %q, stdout = %q; want cancelled and the scripted bytes", res.Stop, stdout.String())
+	}
+	// No sink at all, and nothing scripted: nothing to do and nothing to fail.
+	wait(t, start(t, fake.New(desc(agent.Capabilities{}), scripted(fake.Behavior{Stdout: []byte("x")})), agent.Request{}))
+}
+
+func TestCancellationKeepsTheScriptedMembersAndReportsCancelOutput(t *testing.T) {
+	receipt := domain.LaunchReceipt{Model: "m"}
+	in := int64(3)
+	b := fake.Behavior{
+		Gate:         make(chan struct{}), // never opened
+		Output:       []byte("a final answer that never came"),
+		CancelOutput: []byte("produced while interrupted"),
+		ExitCode:     0,
+		WaitErr:      errors.New("dropped by the cancellation"),
+		Receipt:      &receipt,
+		Usage:        domain.Usage{InputTokens: &in, Form: domain.UsageFormTurn},
+		Models:       []string{"m1"},
+		Stages:       []domain.StopStage{{Action: domain.StopActionInterrupt, At: time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)}},
+	}
+	t.Run("Cancel", func(t *testing.T) {
+		rt := fake.New(desc(agent.Capabilities{}), scripted(b))
+		ex := start(t, rt, agent.Request{Workspace: "/w"})
+		pending := waitAsync(ex)
+		done, cancel := context.WithCancel(t.Context())
+		cancel()
+		if err := ex.Cancel(done); err != nil { // a cancelled context still starts the stop
+			t.Fatalf("Cancel: %v", err)
+		}
+		checkCancelled(t, receive(t, pending, "Wait after Cancel"))
+	})
+	t.Run("context", func(t *testing.T) {
+		rt := fake.New(desc(agent.Capabilities{}), scripted(b))
+		ctx, cancel := context.WithCancel(t.Context())
+		ex, err := rt.Start(ctx, agent.Request{Workspace: "/w"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pending := waitAsync(ex)
+		cancel()
+		checkCancelled(t, receive(t, pending, "Wait after the context was cancelled"))
+	})
+	t.Run("before Wait, with the gate open", func(t *testing.T) {
+		open := make(chan struct{})
+		close(open)
+		b := b
+		b.Gate = open
+		rt := fake.New(desc(agent.Capabilities{}), scripted(b))
+		ex := start(t, rt, agent.Request{Workspace: "/w"})
+		if err := ex.Cancel(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		res, err := ex.Wait()
+		checkCancelled(t, waited{res, err})
+	})
+}
+
+func checkCancelled(t *testing.T, w waited) {
+	t.Helper()
+	if w.err != nil {
+		t.Errorf("Wait error = %v, want nil", w.err)
+	}
+	r := w.res
+	if r.Stop != domain.StopCauseCancelled || r.Outcome != domain.OutcomeInterrupted || r.ExitCode != 130 {
+		t.Errorf("Stop, Outcome, ExitCode = %q, %q, %d; want cancelled, interrupted, 130", r.Stop, r.Outcome, r.ExitCode)
+	}
+	if string(r.Output) != "produced while interrupted" {
+		t.Errorf("Output = %q, want the CancelOutput", r.Output)
+	}
+	if r.Receipt == nil || r.Receipt.Model != "m" || r.Usage.InputTokens == nil || !slices.Equal(r.Models, []string{"m1"}) ||
+		len(r.Stages) != 1 || r.Launch.Workspace != "/w" {
+		t.Errorf("a cancelled result lost scripted members: %+v", r)
+	}
+}
+
+func TestRecordedRequestsAreCopiesOfEverySlice(t *testing.T) {
+	rt := fake.New(desc(agent.Capabilities{}), nil)
+	var out, errOut bytes.Buffer
+	req := requestFor()
+	req.Stdout, req.Stderr = &out, &errOut
+	wait(t, start(t, rt, req))
+
+	req.RoleDefinition[0] = 'X' // the caller reuses its slices
+	req.Env[0] = "CHANGED"
+	req.ExtraArgs[0] = "--changed"
+	got := rt.Calls()[0].Request
+	if string(got.RoleDefinition) != "role" || got.Env[0] != "B_VAR" || got.ExtraArgs[0] != "--x" {
+		t.Errorf("recorded request = %+v, want it unaffected by the caller", got)
+	}
+	if got.Stdout != &out || got.Stderr != &errOut {
+		t.Error("the recorded request does not keep the caller's sinks")
+	}
+	got.RoleDefinition[0] = 'Y' // a test edits what Calls returned
+	got.Env[0] = "OTHER"
+	again := rt.Calls()[0].Request
+	if string(again.RoleDefinition) != "role" || again.Env[0] != "B_VAR" {
+		t.Errorf("Calls shares memory with the runtime: %+v", again)
 	}
 }

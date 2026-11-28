@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"unicode/utf8"
@@ -26,7 +27,9 @@ type RoleDefinition struct {
 
 // ValidateRoleDefinitions checks that defs holds exactly one definition per
 // role, in the order of Roles, and that every definition is non-empty, valid
-// UTF-8 and at most MaxRoleDefinitionBytes bytes. Every error wraps
+// UTF-8, free of NUL bytes and at most MaxRoleDefinitionBytes bytes. A NUL byte
+// cannot be passed in a command line, so an adapter that gives the definition to
+// its host as an argument would fail every launch (R-RUN-04). Every error wraps
 // ErrInvalidRoleDefinition.
 func ValidateRoleDefinitions(defs []RoleDefinition) error {
 	bad := func(format string, args ...any) error {
@@ -46,6 +49,8 @@ func ValidateRoleDefinitions(defs []RoleDefinition) error {
 			return bad("the definition of %s has %d bytes, the limit is %d", d.Role, len(d.Content), MaxRoleDefinitionBytes)
 		case !utf8.Valid(d.Content):
 			return bad("the definition of %s is not valid UTF-8", d.Role)
+		case bytes.IndexByte(d.Content, 0) >= 0:
+			return bad("the definition of %s contains a NUL byte", d.Role)
 		}
 	}
 	return nil

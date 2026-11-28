@@ -17,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,11 +48,15 @@ var dependencyMatrix = map[string][]string{
 	"internal/manifest": {
 		"internal/config", "internal/domain", "internal/fsm", "internal/strictjson", "internal/version",
 	},
-	"roles":                     {"internal/domain"},
-	"internal/agent":            {"internal/domain"},
-	"internal/runtime/fake":     {"internal/agent", "internal/domain"},
-	"internal/evals":            {"internal/strictjson"},
-	"internal/testutil/gitrepo": {},
+	"roles":                        {"internal/domain"},
+	"internal/agent":               {"internal/domain"},
+	"internal/runtime/fake":        {"internal/agent", "internal/domain"},
+	"internal/runtime/process":     {},
+	"internal/runtime/claudecode":  {"internal/agent", "internal/domain", "internal/runtime/process"},
+	"internal/evals":               {"internal/strictjson"},
+	"internal/testutil/gitrepo":    {},
+	"internal/testutil/fakeclock":  {},
+	"internal/testutil/claudestub": {},
 	"internal/engine": {
 		"internal/agent", "internal/artifact", "internal/config", "internal/domain", "internal/fsm",
 		"internal/manifest", "internal/projection", "internal/storage", "internal/strictjson", "roles",
@@ -100,6 +105,28 @@ var (
 		},
 	}
 )
+
+// hostOptionExempt are the trees under internal/ whose non-test files may hold
+// string literals that look like command-line options: the adapter of the
+// first host, and the test utilities that stand in for a host.
+var hostOptionExempt = []string{"internal/runtime/claudecode", "internal/testutil"}
+
+// hostOptionLiteral matches a string value that starts like a long option: two
+// hyphens and a letter.
+var hostOptionLiteral = regexp.MustCompile(`^--[A-Za-z]`)
+
+// adapterTrees are the trees under internal/ that hold the runtime port and its
+// adapters. Their non-test files never write a file (R-WS-08): the agent's
+// output travels through the runtime's result, and only the engine writes files.
+var adapterTrees = []string{"internal/runtime", "internal/agent"}
+
+// fileWritingOSFuncs are the members of package os that create, modify or
+// remove a file or a directory, or open a file in a way that can. OpenFile is
+// listed because the flags it takes decide, and an adapter has no use for it.
+var fileWritingOSFuncs = []string{
+	"Create", "CreateTemp", "OpenFile", "WriteFile", "Mkdir", "MkdirAll", "MkdirTemp", "Rename",
+	"Symlink", "Link", "Chmod", "Chown", "Lchown", "Chtimes", "Truncate",
+}
 
 // journalFile is the only file that may call a Truncate or Ftruncate method:
 // the journal recovers an incomplete trailing record under the Run lock
@@ -469,6 +496,50 @@ func ruleNoCLIIO(files []goFile) []string {
 	return out
 }
 
+// ruleNoHostOptionLiterals (R-RUN-01): host-specific argument names stay out of
+// the core. The non-test files under internal/ hold no string literal whose
+// value starts with two hyphens and a letter, except those of the adapter of a
+// host and of the test utilities (hostOptionExempt). Interpreted and raw string
+// literals both count. A test of the core may use such a value, as the
+// adapters' owned arguments are test data there.
+func ruleNoHostOptionLiterals(files []goFile) []string {
+	const why = "host-specific argument names belong to the adapter of the host (R-RUN-01)"
+	var out []string
+	for _, f := range nonTest(files) {
+		if !inTree(f.Dir, "internal") || inAnyTree(f.Dir, hostOptionExempt) {
+			continue
+		}
+		ast.Inspect(f.File, func(n ast.Node) bool {
+			lit, ok := n.(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			if value, err := strconv.Unquote(lit.Value); err == nil && hostOptionLiteral.MatchString(value) {
+				out = append(out, fmt.Sprintf("%s: the string %s looks like a command-line option; %s", f.pos(lit), lit.Value, why))
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// ruleRuntimeWritesNoFiles (R-WS-08): the non-test files under internal/runtime
+// and internal/agent reference none of the os functions that create, modify or
+// remove a file (fileWritingOSFuncs), so that an adapter cannot edit the
+// configuration files of a harness. A local name for the import is resolved,
+// and a dot import of os is reported, because it hides every reference. The rule
+// is a guard rail on the usual calls, not a sandbox.
+func ruleRuntimeWritesNoFiles(files []goFile) []string {
+	const why = "adapters never write files, so they never edit harness configuration (R-WS-08)"
+	var out []string
+	for _, f := range nonTest(files) {
+		if inAnyTree(f.Dir, adapterTrees) {
+			out = append(out, forbidRefs(f, map[string][]string{"os": fileWritingOSFuncs}, why)...)
+		}
+	}
+	return out
+}
+
 // ruleNoDeletion (R-PER-10): the non-test files under internal/ and cmd/ never
 // remove or truncate anything: no selector named Remove, RemoveAll, Unlink,
 // Unlinkat or Rmdir (which also covers the syscall functions of those names),
@@ -551,6 +622,8 @@ func TestArchitecture(t *testing.T) {
 		{"test-only packages", func() []string { return ruleTestOnlyImports(files, modPath) }},
 		{"R-PER-06 purity", func() []string { return rulePurity(files) }},
 		{"R-CLI-04 no CLI I/O in internal", func() []string { return ruleNoCLIIO(files) }},
+		{"R-RUN-01 no host option literals in the core", func() []string { return ruleNoHostOptionLiterals(files) }},
+		{"R-WS-08 adapters write no files", func() []string { return ruleRuntimeWritesNoFiles(files) }},
 		{"R-PER-10 no deletion or truncation", func() []string { return ruleNoDeletion(files) }},
 	}
 	for _, r := range rules {
@@ -817,6 +890,91 @@ func TestRuleNoCLIIO(t *testing.T) {
 	}
 	for _, tt := range clean {
 		wantViolations(t, ruleNoCLIIO([]goFile{synth(t, tt.name, tt.src)}), 0)
+	}
+}
+
+func TestRuleNoHostOptionLiterals(t *testing.T) {
+	bad := []struct{ name, src, want string }{
+		{"internal/engine/a.go", "package engine\nvar a = \"--print\"", `"--print"`},
+		{"internal/engine/a.go", "package engine\nvar a = `--print`", "`--print`"},
+		{"internal/agent/a.go", "package agent\nvar a = []string{\"-p\", \"--output-format\"}", `"--output-format"`},
+		{"internal/agent/a.go", "package agent\nconst a = \"--x\"", `"--x"`},
+		{"internal/agent/a.go", "package agent\nfunc f() string { return \"--Verbose=1\" }", `"--Verbose=1"`},
+		{"internal/runtime/fake/a.go", "package fake\nvar a = \"--model\"", `"--model"`},
+		{"internal/runtime/process/a.go", "package process\nvar a = \"--session-id\"", `"--session-id"`},
+		{"internal/runtime/claudecodex/a.go", "package claudecodex\nvar a = \"--model\"", `"--model"`},
+		{"internal/testutilx/a.go", "package testutilx\nvar a = \"--model\"", `"--model"`},
+		{"internal/engine/a.go", "package engine\nvar a = \"\\x2d\\x2dmodel\"", `\x2d`}, // escapes are decoded
+	}
+	for _, tt := range bad {
+		wantViolations(t, ruleNoHostOptionLiterals([]goFile{synth(t, tt.name, tt.src)}), 1, tt.want, tt.name, "R-RUN-01")
+	}
+
+	// Two literals in one file are two violations.
+	wantViolations(t, ruleNoHostOptionLiterals([]goFile{synth(t, "internal/engine/a.go",
+		"package engine\nvar a, b = \"--one\", \"--two\"")}), 2, "--one")
+
+	clean := []struct{ name, src string }{
+		{"internal/engine/a_test.go", "package engine\nvar a = \"--print\""},
+		{"internal/agent/a_test.go", "package agent\nvar a = `--print`"},
+		{"internal/runtime/claudecode/a.go", "package claudecode\nvar a = \"--output-format\""},
+		{"internal/runtime/claudecode/args/a.go", "package args\nvar a = \"--output-format\""},
+		{"internal/testutil/claudestub/a.go", "package claudestub\nvar a = \"--output-format\""},
+		{"internal/testutil/gitrepo/a.go", "package gitrepo\nvar a = \"--no-verify\""},
+		{"cmd/bellona/main.go", "package main\nvar a = \"--version\""},
+		{"internal/engine/a.go", "package engine\nvar a = []string{\"-p\", \"-\", \"--\", \"---x\", \"--1\", \"-x\", \"x--y\", \" --x\", \"use --flag\", \"\"}"},
+		{"internal/engine/a.go", "package engine\nimport \"strings\"\nfunc f(arg string) bool { return strings.HasPrefix(arg, \"--\") }"},
+		{"internal/engine/a.go", "package engine\ntype T struct {\n\tA string `json:\"a\"`\n}"},
+	}
+	for _, tt := range clean {
+		wantViolations(t, ruleNoHostOptionLiterals([]goFile{synth(t, tt.name, tt.src)}), 0)
+	}
+}
+
+func TestRuleRuntimeWritesNoFiles(t *testing.T) {
+	for _, fn := range fileWritingOSFuncs {
+		for _, name := range []string{
+			"internal/runtime/claudecode/a.go", "internal/runtime/process/a.go", "internal/runtime/fake/a.go",
+			"internal/runtime/a.go", "internal/agent/a.go", "internal/agent/sub/a.go",
+		} {
+			src := "package p\nimport \"os\"\nfunc f() { os." + fn + "() }"
+			wantViolations(t, ruleRuntimeWritesNoFiles([]goFile{synth(t, name, src)}), 1, "os."+fn, name, "R-WS-08")
+		}
+	}
+
+	// A renamed import is resolved, a dot import is reported, and a function
+	// value counts as a reference.
+	bad := []struct{ name, src, want string }{
+		{"internal/runtime/claudecode/a.go", "package p\nimport o \"os\"\nfunc f() { o.WriteFile(\"x\", nil, 0) }", "os.WriteFile"},
+		{"internal/runtime/claudecode/a.go", "package p\nimport . \"os\"", "dot import of os"},
+		{"internal/agent/a.go", "package p\nimport \"os\"\nvar write = os.Rename", "os.Rename"},
+		{"internal/runtime/process/a.go", "package p\nimport \"os\"\nfunc f() { _ = os.OpenFile(\"x\", os.O_RDONLY, 0) }", "os.OpenFile"},
+	}
+	for _, tt := range bad {
+		wantViolations(t, ruleRuntimeWritesNoFiles([]goFile{synth(t, tt.name, tt.src)}), 1, tt.want)
+	}
+
+	// Two references in one file are two violations.
+	wantViolations(t, ruleRuntimeWritesNoFiles([]goFile{synth(t, "internal/runtime/claudecode/a.go",
+		"package p\nimport \"os\"\nfunc f() { os.Create(\"x\"); os.Mkdir(\"y\", 0) }")}), 2, "os.Create", "os.Mkdir")
+
+	clean := []struct{ name, src string }{
+		// What an adapter may do with os: read, look, signal, pipe.
+		{"internal/runtime/process/a.go", "package p\nimport \"os\"\nfunc f() { os.Open(\"x\"); os.ReadFile(\"x\"); os.ReadDir(\"x\"); os.Stat(\"x\"); os.Pipe(); os.Getenv(\"X\"); os.Executable(); _ = os.O_RDONLY }"},
+		// A method of another type with the same name is not os.
+		{"internal/runtime/fake/a.go", "package p\ntype w struct{}\nfunc (w) Create(string) error { return nil }\nfunc f(x w) { x.Create(\"p\") }"},
+		{"internal/agent/a.go", "package p\nfunc f() { os := 1; _ = os }"},
+		// Test files, and packages outside the adapter trees, may write.
+		{"internal/runtime/claudecode/a_test.go", "package p\nimport \"os\"\nfunc f() { os.WriteFile(\"x\", nil, 0); os.MkdirAll(\"d\", 0) }"},
+		{"internal/runtime/fake/a_test.go", "package p\nimport \"os\"\nfunc f() { os.Create(\"x\") }"},
+		{"internal/engine/a.go", "package p\nimport \"os\"\nfunc f() { os.WriteFile(\"x\", nil, 0); os.Rename(\"a\", \"b\") }"},
+		{"internal/testutil/gitrepo/a.go", "package p\nimport \"os\"\nfunc f() { os.WriteFile(\"x\", nil, 0) }"},
+		{"internal/runtimex/a.go", "package p\nimport \"os\"\nfunc f() { os.Create(\"x\") }"},
+		{"internal/agentx/a.go", "package p\nimport \"os\"\nfunc f() { os.Create(\"x\") }"},
+		{"cmd/bellona/main.go", "package main\nimport \"os\"\nfunc main() { os.WriteFile(\"x\", nil, 0) }"},
+	}
+	for _, tt := range clean {
+		wantViolations(t, ruleRuntimeWritesNoFiles([]goFile{synth(t, tt.name, tt.src)}), 0)
 	}
 }
 

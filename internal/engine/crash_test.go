@@ -90,7 +90,7 @@ func (f *crashFixture) crashed(err error) map[string][]byte {
 	if _, err := f.run.propose(ctx, domain.PhaseReady{Revision: 1, PhaseID: "phase-02"}); !isRunFailed(err) {
 		t.Errorf("propose after the crash: %v", err)
 	}
-	if _, err := f.run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1}); !isRunFailed(err) {
+	if _, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1)); !isRunFailed(err) {
 		t.Errorf("StartAttempt after the crash: %v", err)
 	}
 	if _, err := f.run.AwaitAttempt(ctx, plannerAttempt); !isRunFailed(err) {
@@ -261,7 +261,7 @@ func TestCrashDuringArtifactCommit(t *testing.T) {
 				return fake.Behavior{Gate: gate, Started: started, Output: output}
 			})
 			ctx := testCtx(t)
-			id, err := f.run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+			id, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -321,15 +321,21 @@ func TestCrashDuringArtifactCommit(t *testing.T) {
 }
 
 // TestCrashDuringLaunchIntent is scenario B: AttemptScheduled, the launch
-// intent, crashes while the event is appended or the snapshot updated. This is
-// T-12 "immediately after synchronizing AttemptScheduled" and "after event
-// synchronization but before snapshot update": the Attempt is Scheduled, the
-// snapshot is rebuilt, and the runtime is never called, before or after Open.
+// intent, crashes while the Attempt binding is finalized, the event is appended
+// or the snapshot updated. This is T-12 "immediately after synchronizing
+// AttemptScheduled" and "after event synchronization but before snapshot
+// update": the Attempt is Scheduled, the snapshot is rebuilt, and the runtime is
+// never called, before or after Open. A crash while the binding is finalized
+// comes before the event, so the intent is not in the journal and the binding
+// file, if it exists, is an orphan that no event refers to.
 func TestCrashDuringLaunchIntent(t *testing.T) {
 	cases := []struct {
 		point storage.CrashPoint
 		want  outcome
 	}{
+		{storage.CrashArtifactTempSynced, outcome{orphan: true}},
+		{storage.CrashArtifactRenamed, outcome{orphan: true}},
+		{storage.CrashArtifactDirSynced, outcome{orphan: true}},
 		{storage.CrashEventTorn, outcome{tail: true}},
 		{storage.CrashEventWritten, outcome{attempt: domain.AttemptStateScheduled, rebuilt: snapshotStale, committed: true}},
 		{storage.CrashEventSynced, outcome{attempt: domain.AttemptStateScheduled, rebuilt: snapshotStale, committed: true}},
@@ -343,7 +349,7 @@ func TestCrashDuringLaunchIntent(t *testing.T) {
 			journalBefore := len(readEvents(t, f.runDir))
 
 			f.armed.Store(true)
-			_, err := f.run.StartAttempt(testCtx(t), AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+			_, err := f.run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
 			if err == nil {
 				t.Fatal("StartAttempt succeeded although the commit of AttemptScheduled crashed")
 			}
@@ -351,6 +357,20 @@ func TestCrashDuringLaunchIntent(t *testing.T) {
 				t.Fatalf("the runtime was started %d times although AttemptScheduled was not committed", f.rt.Starts())
 			}
 			before := f.crashed(err)
+			if tc.want.orphan {
+				// The binding was being finalized: a file of the new Attempt is
+				// there that no event refers to.
+				found := false
+				for p := range before {
+					if strings.HasPrefix(p, "attempts/") && !strings.HasSuffix(p, "/") &&
+						!strings.HasPrefix(p, domain.AttemptDir(plannerAttempt)+"/") {
+						found = true
+					}
+				}
+				if !found {
+					t.Error("the crash left no file of the launch intent that no event refers to")
+				}
+			}
 
 			run, rep := f.recoverRun(before)
 			checkOutcome(t, f, run, rep, tc.want, journalBefore)
@@ -374,7 +394,7 @@ func TestCrashDuringLaunchIntent(t *testing.T) {
 			// nothing is launched. When the intent is not in the journal, no
 			// launch can have happened, and the Phase can be started once.
 			ctx := testCtx(t)
-			spec := AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1}
+			spec := implementerSpec(t, phase1)
 			if tc.want.committed {
 				_, err := run.StartAttempt(ctx, spec)
 				requireIs(t, err, fsm.ErrIllegalTransition)
@@ -423,7 +443,7 @@ func TestCrashAfterLaunch(t *testing.T) {
 			// AttemptScheduled is committed when StartAttempt returns. The worker
 			// is held inside Start, so arming now makes the next commit,
 			// AttemptStarted, the one that crashes.
-			id, err := f.run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+			id, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -3,13 +3,13 @@ package engine
 import (
 	"bytes"
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -170,9 +170,101 @@ func testCtx(t testing.TB) context.Context {
 // The fake runtime
 // ---------------------------------------------------------------------------
 
-// fakeRuntime is a fake runtime that advertises SessionIDBeforeLaunch.
+// fakeDescription is the description of the fake runtime of the tests: name
+// fake, version 1.0.0, a long and a short owned option, one owned and two
+// baseline variables, and every capability that the engine looks at.
+func fakeDescription() agent.Description {
+	return agent.Description{
+		Name:        "fake",
+		HostVersion: "1.0.0",
+		Capabilities: agent.Capabilities{
+			SessionIDBeforeLaunch: true, Resume: true, StructuredOutput: true, GracefulInterrupt: true,
+			LaunchReceipt: true, RefusedCalls: true, UsageReport: true, StepCap: true, CostCap: true,
+			Isolation: true, DelegationRemoval: true,
+		},
+		OwnedArgs:   []string{"--fake-owned", "-f"},
+		OwnedEnv:    []string{"FAKE_OWNED"},
+		BaselineEnv: []string{"HOME", "PATH"},
+		UsageForm:   domain.UsageFormSessionCumulative,
+	}
+}
+
+// fakeRuntime is a fake runtime with the description of fakeDescription.
 func fakeRuntime(script func(fake.Call) fake.Behavior) *fake.Runtime {
-	return fake.New(agent.Capabilities{SessionIDBeforeLaunch: true, Resume: true}, script)
+	return fakeRuntimeFor(fakeDescription(), script)
+}
+
+// fakeRuntimeFor is a fake runtime with the given description, for the tests of
+// capabilities and names.
+func fakeRuntimeFor(desc agent.Description, script func(fake.Call) fake.Behavior) *fake.Runtime {
+	return fake.New(desc, script)
+}
+
+// implementerSpec returns the AttemptSpec of an Implementer Attempt for the
+// Phase, with a fresh temporary directory as its workspace, which every launch
+// requires. The agent of a fake runtime never touches it.
+func implementerSpec(t testing.TB, phase domain.PhaseID) AttemptSpec {
+	t.Helper()
+	return AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase, Workspace: t.TempDir()}
+}
+
+// repairNote is the text that the engine puts into the detail of a Turn record
+// that it had to rebuild without the report of the runtime.
+const repairNote = "left out of this record"
+
+// readTurnRecord decodes the Turn record of the first Turn of an Attempt from
+// the Run directory and fails the test when the engine had to repair it, which
+// a test of the engine's own record does not expect. It reads the file directly
+// and uses no storage code.
+func readTurnRecord(t testing.TB, runDir string, id domain.AttemptID) artifact.TurnRecord {
+	t.Helper()
+	rec := readRepairedTurnRecord(t, runDir, id)
+	if strings.Contains(rec.Detail, repairNote) {
+		t.Errorf("the Turn record of %s had to be repaired: %q", id, rec.Detail)
+	}
+	return rec
+}
+
+// readRepairedTurnRecord is readTurnRecord for a test that expects the repair.
+func readRepairedTurnRecord(t testing.TB, runDir string, id domain.AttemptID) artifact.TurnRecord {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(domain.TurnRecordPath(id, 1))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := artifact.DecodeTurnRecord(data)
+	if err != nil {
+		t.Fatalf("turn.json of %s does not decode: %v\n%s", id, err, data)
+	}
+	return rec
+}
+
+// readTurnLog returns the bytes of one log of the first Turn of an Attempt.
+func readTurnLog(t testing.TB, runDir string, id domain.AttemptID, name domain.LogName) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(domain.TurnLogPath(id, 1, name))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// eventLines decodes the lines of events.jsonl of the first Turn of an Attempt.
+// Each line is one JSON object; the members are checked by the caller.
+func eventLines(t testing.TB, runDir string, id domain.AttemptID) []map[string]any {
+	t.Helper()
+	var lines []map[string]any
+	for i, line := range strings.Split(strings.TrimSuffix(string(readTurnLog(t, runDir, id, domain.LogEvents)), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("events.jsonl line %d is not a JSON object: %v\n%s", i+1, err, line)
+		}
+		lines = append(lines, m)
+	}
+	return lines
 }
 
 // validOutput returns the bytes of a valid Implementation result.
@@ -212,6 +304,37 @@ func refOf(t testing.TB, f newFile) domain.ArtifactRef {
 	return ref
 }
 
+// withBinding returns p with its binding reference set, and the binding file
+// that must be committed with it: the canonical encoding of an
+// artifact.AttemptBinding for the same Attempt, role, revision, Phase and
+// session. A proposal of AttemptScheduled needs both. The binding is not
+// validated here, so that a test can propose a payload that is invalid on
+// purpose.
+func withBinding(t testing.TB, p domain.AttemptScheduled) (domain.AttemptScheduled, newFile) {
+	t.Helper()
+	data, err := strictjson.EncodeIndent(artifact.AttemptBinding{
+		SchemaVersion: artifact.AttemptBindingSchemaVersion,
+		AttemptID:     p.AttemptID,
+		Role:          p.Role,
+		PlanRevision:  p.Revision,
+		PhaseID:       p.PhaseID,
+		SessionID:     p.SessionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFile{Path: domain.AttemptBindingPath(p.AttemptID), Data: data}
+	p.Binding = refOf(t, f)
+	return p, f
+}
+
+// proposeScheduled commits AttemptScheduled for p with its binding file.
+func proposeScheduled(t testing.TB, run *Run, p domain.AttemptScheduled) domain.Event {
+	t.Helper()
+	p, f := withBinding(t, p)
+	return mustPropose(t, run, p, f)
+}
+
 // mustPropose commits p and fails the test when it is rejected.
 func mustPropose(t testing.TB, run *Run, p domain.Payload, files ...newFile) domain.Event {
 	t.Helper()
@@ -240,7 +363,7 @@ func driveToExecuting(t testing.TB, run *Run, phaseIDs ...domain.PhaseID) {
 	t.Helper()
 	mustPropose(t, run, domain.RunPrepared{})
 	mustPropose(t, run, domain.StrategySelected{})
-	mustPropose(t, run, domain.AttemptScheduled{AttemptID: plannerAttempt, Role: domain.RolePlanner})
+	proposeScheduled(t, run, domain.AttemptScheduled{AttemptID: plannerAttempt, Role: domain.RolePlanner})
 	mustPropose(t, run, domain.AttemptStarted{AttemptID: plannerAttempt})
 	candidate := newFile{Path: domain.AttemptOutputPath(plannerAttempt, 1), Data: []byte("{\"candidate\":true}\n")}
 	candidateRef := refOf(t, candidate)
@@ -387,17 +510,34 @@ func requireIs(t testing.TB, err, want error) {
 	}
 }
 
-// waitFor polls cond, without sleeping, until it holds or the test context
-// ends. cond must take part in the synchronization that it waits for, for
-// example by asking the control loop.
+// pollDelay returns the pause before the next poll of a condition: 1ms at first,
+// doubling to at most 10ms. A poll that spins without a pause would burn a core for
+// every test that waits, and the pause is the interval of a poll, not an
+// assumption about timing: the wait ends when the condition holds, and the
+// deadline of the test context bounds it.
+func pollDelay(previous time.Duration) time.Duration {
+	if previous <= 0 {
+		return time.Millisecond
+	}
+	return min(2*previous, 10*time.Millisecond)
+}
+
+// waitFor polls cond, with a pause that grows from 1ms to 10ms between the polls
+// (pollDelay), until it holds or the test context ends. cond must take part in
+// the synchronization that it waits for, for example by asking the control loop.
 func waitFor(t testing.TB, what string, cond func() bool) {
 	t.Helper()
 	ctx := testCtx(t)
+	var delay time.Duration
 	for !cond() {
 		if ctx.Err() != nil {
 			t.Fatalf("timed out waiting for %s", what)
 		}
-		runtime.Gosched()
+		delay = pollDelay(delay)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+		}
 	}
 }
 

@@ -31,10 +31,16 @@ nix develop --command go vet ./...
 nix develop --command go test -race ./...                            # add -short to skip the tests that run the Go toolchain
 nix develop --command python3 docs/tools/gen_index.py SPEC.md --check-only
 nix develop --command go build ./cmd/bellona                         # writes ./bellona, which Git ignores
+nix develop --command env BELLONA_REAL_CLAUDE=1 go test -run TestRealClaudeCode -v ./internal/engine/   # the real CLI: not run in CI, only the maintainer runs it
 ```
 
 CI (`.github/workflows/ci.yml`) runs the first four on every pull request and every push to `main`. It installs
 Go with `actions/setup-go` from `go.mod` instead of using Nix.
+
+The last command starts the real Claude Code CLI once, through the adapter and the engine. It spends subscription
+quota and writes session data under `~/.claude/projects`, so only the maintainer runs it, once, with explicit consent;
+without `BELLONA_REAL_CLAUDE=1` the test is skipped, so the other commands never start the CLI. `BELLONA_REAL_CLAUDE_PATH`
+names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` the model (haiku by default).
 
 ## Layout and dependency direction
 
@@ -42,31 +48,37 @@ Go with `actions/setup-go` from `go.mod` instead of using Nix.
 | --- | --- |
 | `internal/strictjson` | Strict JSON for every contract (`encoding/json/v2` only); checks the contract convention |
 | `internal/domain` | Identifiers, Run/Phase/Attempt states, roles, event catalogue, limits, artifact references, Run file layout |
-| `internal/artifact` | Typed artifact contracts (task, implementation result) |
+| `internal/artifact` | Typed artifact contracts (task, implementation result, Attempt binding, Turn record) |
 | `internal/version` | The engine version |
 | `internal/fsm` | The three transition tables as data, check functions and the workflow digest |
 | `internal/projection` | The pure reducer (`Apply`, `Replay`), the projected state and the snapshot shape |
-| `internal/storage` | Run directory, lock, immutable artifacts, event journal, snapshot and crash seams |
+| `internal/storage` | Run directory, lock, immutable artifacts, event journal, snapshot, Turn logs and crash seams |
 | `internal/config` | Configuration layers, validation and the merge into the effective configuration |
 | `internal/manifest` | The Run manifest: freezing, compatibility and change detection |
 | `roles` | Embedded role definitions (placeholders in M0) |
-| `internal/agent` | The provisional `AgentRuntime` contract |
+| `internal/agent` | The `AgentRuntime` contract, frozen in M1a |
 | `internal/runtime/fake` | A scripted fake runtime for tests |
-| `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery; the only importer of `storage` |
+| `internal/runtime/process` | Supervision of one external command: process group, staged stop, reaping, output draining |
+| `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
+| `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
+| `internal/testutil/fakeclock` | A deterministic clock for timer tests |
+| `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
 | `internal/archtest` | Architecture tests |
-| `cmd/bellona` | The command line; `version` only in M0 |
+| `cmd/bellona` | The command line; `version` only until M1b adds `run` |
 
 Packages import only what is listed here (each also imports the standard library):
 
-- no module imports: `strictjson`, `version`, `testutil/gitrepo`
+- no module imports: `strictjson`, `version`, `runtime/process`, `testutil/gitrepo`, `testutil/fakeclock`,
+  `testutil/claudestub`
 - `domain` and `evals` import `strictjson` only
 - `artifact`, `config`, `storage` import `domain` and `strictjson`
 - `fsm`, `roles`, `agent` import `domain`
 - `projection` imports `domain`, `fsm` and `strictjson`
 - `manifest` imports `config`, `domain`, `fsm`, `strictjson` and `version`
 - `runtime/fake` imports `agent` and `domain`
+- `runtime/claudecode` imports `agent`, `domain` and `runtime/process`
 - `engine` imports `agent`, `artifact`, `config`, `domain`, `fsm`, `manifest`, `projection`, `storage`,
   `strictjson`, `roles` and `version`
 - `cmd/bellona` imports `domain`, `fsm` and `version`
@@ -81,14 +93,20 @@ update it deliberately; the test fails for a package that is not listed.
 - Contracts follow the strict JSON conventions: decode and encode them with `internal/strictjson`; a member is
   optional if and only if its tag has `omitzero`; JSON `null` is never valid; a value that is unset or not
   measured is an absent member, never zero.
-- Only the engine's control loop commits events or writes Run files. The reducer is pure: no clock, no
-  randomness, no I/O.
+- The engine's control loop commits events and writes artifacts, the journal and the snapshot, and it creates the
+  per-Turn log files (`stdout.log`, `stderr.log`, `events.jsonl`) through `storage`. The runtime and the worker fill
+  those logs through the writers that the loop hands out, and nothing reads them back to rebuild state. The reducer is
+  pure: no clock, no randomness, no I/O.
 - Bellona never deletes Run files on its own.
 - Tests use `t.TempDir()` as the state root and never touch the user's real state or Git configuration.
+- Tests never run the real Claude Code CLI. They use `internal/testutil/claudestub`, which the test binary becomes
+  through its `TestMain`. The only real-CLI test, `TestRealClaudeCode`, is skipped unless `BELLONA_REAL_CLAUDE=1`,
+  and only the maintainer runs it.
 - Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in.
 - The transition tables in `internal/fsm` must equal the tables in `SPEC.md`. A change needs a `SPEC.md` edit, a
   `WorkflowVersion` bump and a new digest golden value.
-- The `AgentRuntime` contract in `internal/agent` is provisional until M1a.
+- The `AgentRuntime` contract in `internal/agent` is frozen. A change to it updates the fake runtime and every
+  adapter in the same change, and `SPEC.md` §11 with it.
 - Scope follows the milestones of `SPEC.md` §18 and Appendix A; do not build ahead of the current milestone.
 
 ## Contract versions

@@ -28,12 +28,18 @@ func TestCommitRejectionLeavesEverythingUnchanged(t *testing.T) {
 	// A planner Attempt that is Running, to refer to; and a file whose content
 	// differs from the registered task.json.
 	const running domain.AttemptID = "attempt-ffffffffffffff02"
-	mustPropose(t, run, domain.AttemptScheduled{AttemptID: running, Role: domain.RolePlanner})
+	proposeScheduled(t, run, domain.AttemptScheduled{AttemptID: running, Role: domain.RolePlanner})
 	mustPropose(t, run, domain.AttemptStarted{AttemptID: running})
 
 	unbacked := refOf(t, newFile{Path: domain.AttemptOutputPath(running, 1), Data: []byte("{}\n")})
 	other := newFile{Path: domain.TaskPath, Data: []byte("{\"another\":\"task\"}\n")}
 	output := newFile{Path: domain.AttemptOutputPath(running, 1), Data: []byte("{}\n")}
+
+	// A launch intent that is invalid on purpose (an Implementer without a
+	// revision) with the binding file that belongs to it, and a valid one whose
+	// binding file is left out.
+	invalidIntent, invalidBinding := withBinding(t, domain.AttemptScheduled{AttemptID: "attempt-00000000000000be", Role: domain.RoleImplementer, PhaseID: phase1})
+	unbackedIntent, _ := withBinding(t, domain.AttemptScheduled{AttemptID: "attempt-00000000000000bf", Role: domain.RolePlanner})
 
 	cases := []struct {
 		name    string
@@ -117,9 +123,15 @@ func TestCommitRejectionLeavesEverythingUnchanged(t *testing.T) {
 			// The payload does not validate, so the event is refused by the
 			// codec; the error still belongs to the reducer's class.
 			name:    "a payload that does not validate (an Implementer without a revision)",
-			payload: domain.AttemptScheduled{AttemptID: "attempt-00000000000000be", Role: domain.RoleImplementer, PhaseID: phase1},
+			payload: invalidIntent,
+			files:   []newFile{invalidBinding},
 			want:    projection.ErrInvalidEvent,
 			not:     []error{fsm.ErrIllegalTransition},
+		},
+		{
+			name:    "a launch intent whose binding file is not part of the commit",
+			payload: unbackedIntent,
+			want:    ErrArtifactRefMismatch,
 		},
 		{
 			name:    "a payload that is a pointer",

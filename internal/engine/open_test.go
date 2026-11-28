@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -39,7 +40,7 @@ func buildFixture(t *testing.T) *fixture {
 	run := v.create()
 	driveToExecuting(t, run, phase1)
 	readyPhase(t, run, phase1)
-	id, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+	id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +396,7 @@ func TestOpenJournal(t *testing.T) {
 	t.Run("a record of another event schema", func(t *testing.T) {
 		v := fx.copy(t)
 		runDir := v.runDir(fx.id)
-		appendJournal(t, runDir, []byte(`{"schemaVersion":2,"seq":99,"type":"FutureEvent","runId":"`+string(fx.id)+`","payload":{}}`+"\n")...)
+		appendJournal(t, runDir, []byte(fmt.Sprintf(`{"schemaVersion":%d,"seq":99,"type":"FutureEvent","runId":"%s","payload":{}}`, domain.EventSchemaVersion+1, fx.id)+"\n")...)
 		requireRefusal(t, v, fx.id, OpenParams{}, ErrIncompatible, domain.ErrUnsupportedEventSchema)
 	})
 
@@ -610,9 +611,13 @@ func TestOpenCompatibility(t *testing.T) {
 		{"eventSchemaVersion", func(v *manifest.Versions) { v.EventSchema++ }},
 		{"configSchemaVersion", func(v *manifest.Versions) { v.ConfigSchema++ }},
 		{"schemaVersion", func(v *manifest.Versions) { v.ManifestSchema++ }},
+		// A Run that an engine before M1a created: its manifest and its policy
+		// have the previous schema versions.
+		{"configSchemaVersion", func(v *manifest.Versions) { v.ConfigSchema = config.SchemaVersion - 1 }},
+		{"schemaVersion", func(v *manifest.Versions) { v.ManifestSchema = manifest.SchemaVersion - 1 }},
 	}
-	for _, tc := range variants {
-		t.Run("recorded "+tc.field, func(t *testing.T) {
+	for i, tc := range variants {
+		t.Run(fmt.Sprintf("recorded %s as %d", tc.field, i), func(t *testing.T) {
 			recorded := current
 			tc.mod(&recorded)
 			v := newEnv(t, completing(t), func(o *Options) { o.recordVersions = &recorded })
@@ -666,6 +671,12 @@ func TestOpenCompatibility(t *testing.T) {
 // manifest is built for manifestRun, and ManifestFrozen records frozenLimits.
 func forgeRun(t *testing.T, root string, id domain.RunID, policyCfg config.Config, frozenLimits domain.Limits, manifestRun domain.RunID) {
 	t.Helper()
+	forgeRunWith(t, root, id, policyCfg, frozenLimits, manifestRun, nil)
+}
+
+// forgeRunWith is forgeRun for a manifest that records the given runtimes.
+func forgeRunWith(t *testing.T, root string, id domain.RunID, policyCfg config.Config, frozenLimits domain.Limits, manifestRun domain.RunID, runtimes []manifest.RuntimeRecord) {
+	t.Helper()
 	runDir := storage.RunDir(root, id)
 	put := func(rel string, data []byte) {
 		t.Helper()
@@ -683,7 +694,7 @@ func forgeRun(t *testing.T, root string, id domain.RunID, policyCfg config.Confi
 		t.Fatal(err)
 	}
 	put(domain.TaskPath, taskData)
-	frozen, err := manifest.Build(manifest.BuildInput{RunID: manifestRun, Effective: policyCfg, Roles: roles.Definitions()})
+	frozen, err := manifest.Build(manifest.BuildInput{RunID: manifestRun, Effective: policyCfg, Roles: roles.Definitions(), Runtimes: runtimes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -899,6 +910,74 @@ func TestOpenReportsChanges(t *testing.T) {
 		want := []domain.Role{domain.RolePlanner, domain.RoleEvaluator}
 		if !rep.ConfigChanged || !slices.Equal(rep.ChangedRoles, want) {
 			t.Fatalf("report %+v, want the configuration and %v", rep, want)
+		}
+	})
+
+	t.Run("no runtime versions given", func(t *testing.T) {
+		v := fx.copy(t)
+		run, rep := v.open(v.eng, fx.id, OpenParams{CurrentConfig: changedConfig(1), CurrentRoles: changedRoles(domain.RolePlanner)})
+		if rep.RuntimeChanges != nil {
+			t.Errorf("RuntimeChanges = %+v without CurrentRuntimeVersions", rep.RuntimeChanges)
+		}
+		if err := run.Close(testCtx(t)); err != nil {
+			t.Fatal(err)
+		}
+		_, rep = v.open(v.eng, fx.id, OpenParams{CurrentRuntimeVersions: map[string]string{}})
+		if len(rep.RuntimeChanges) != 0 {
+			t.Errorf("RuntimeChanges = %+v for an empty map", rep.RuntimeChanges)
+		}
+	})
+
+	t.Run("a runtime that the manifest does not record", func(t *testing.T) {
+		// The fixture Run was created without runtime records, as every Run of an
+		// engine without a runtime description is.
+		v := fx.copy(t)
+		before := fileSet(t, v.runDir(fx.id))
+		starts, resumes := v.rt.Starts(), v.rt.Resumes()
+		run, rep := v.open(v.eng, fx.id, OpenParams{CurrentRuntimeVersions: map[string]string{"zeta": "1.0", "claude-code": "2.1.150"}})
+		want := []manifest.RuntimeChange{{Runtime: "claude-code", Current: "2.1.150"}, {Runtime: "zeta", Current: "1.0"}}
+		if !slices.Equal(rep.RuntimeChanges, want) || rep.ConfigChanged || len(rep.ChangedRoles) != 0 {
+			t.Errorf("report %+v, want the runtime changes %+v only", rep, want)
+		}
+		// Open reported it from the version that the caller gave: the runtime was not
+		// called, nothing was written, and the Run still runs on its frozen files.
+		if v.rt.Starts() != starts || v.rt.Resumes() != resumes || v.rt.Active() != 0 {
+			t.Errorf("Open called the runtime: starts %d to %d, resumes %d to %d", starts, v.rt.Starts(), resumes, v.rt.Resumes())
+		}
+		sameFiles(t, "Open with runtime versions", before, fileSet(t, v.runDir(fx.id)))
+		if got := stateOf(t, run).Limits; got != replayed(t, v.runDir(fx.id)).Limits {
+			t.Errorf("the limits of the opened Run are %+v", got)
+		}
+	})
+
+	t.Run("recorded runtime versions", func(t *testing.T) {
+		const id domain.RunID = "run-0123456789abcdef"
+		limits, err := fx.cfg.Limits()
+		if err != nil {
+			t.Fatal(err)
+		}
+		v := newEnv(t, nil)
+		forgeRunWith(t, v.root, id, fx.cfg, limits, id, []manifest.RuntimeRecord{
+			{Name: "claude-code", Version: "2.1.150", Environment: []string{"HOME", "PATH"}},
+			{Name: "codex", Environment: []string{}},
+		})
+		for _, tt := range []struct {
+			name    string
+			current map[string]string
+			want    []manifest.RuntimeChange
+		}{
+			{"unchanged", map[string]string{"claude-code": "2.1.150", "codex": ""}, nil},
+			{"updated", map[string]string{"claude-code": "2.2.0"}, []manifest.RuntimeChange{{Runtime: "claude-code", Recorded: "2.1.150", Current: "2.2.0"}}},
+			{"updated and unrecorded", map[string]string{"claude-code": "2.2.0", "other": "1"},
+				[]manifest.RuntimeChange{{Runtime: "claude-code", Recorded: "2.1.150", Current: "2.2.0"}, {Runtime: "other", Current: "1"}}},
+		} {
+			run, rep := v.open(v.eng, id, OpenParams{CurrentRuntimeVersions: tt.current})
+			if !slices.Equal(rep.RuntimeChanges, tt.want) {
+				t.Errorf("%s: RuntimeChanges = %+v, want %+v", tt.name, rep.RuntimeChanges, tt.want)
+			}
+			if err := run.Close(testCtx(t)); err != nil {
+				t.Fatal(err)
+			}
 		}
 	})
 

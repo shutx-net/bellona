@@ -49,6 +49,24 @@ func refWith(tb testing.TB, path, content string) domain.ArtifactRef {
 	return r
 }
 
+// bindingRef returns a valid reference to the Attempt binding of the Attempt. The
+// projection never reads the file, so the content is a stand-in derived from the
+// path.
+func bindingRef(id domain.AttemptID) domain.ArtifactRef {
+	r, err := domain.NewArtifactRef(domain.AttemptBindingPath(id), []byte("binding of "+string(id)))
+	if err != nil {
+		panic(err)
+	}
+	return r
+}
+
+// withBinding sets the binding of an AttemptScheduled payload to the reference
+// that belongs to its Attempt, which every such payload needs.
+func withBinding(p domain.AttemptScheduled) domain.AttemptScheduled {
+	p.Binding = bindingRef(p.AttemptID)
+	return p
+}
+
 // mkEvent stamps an event: current schema version, the fixed Run ID and the
 // time that belongs to the sequence number.
 func mkEvent(seq uint64, p domain.Payload) domain.Event {
@@ -212,7 +230,7 @@ func (r *run) created() *run {
 func (r *run) schedule(role domain.Role, revision int, phase domain.PhaseID) domain.AttemptID {
 	r.tb.Helper()
 	id := r.newAttempt()
-	r.do(domain.AttemptScheduled{AttemptID: id, Role: role, Revision: revision, PhaseID: phase, SessionID: session1})
+	r.do(withBinding(domain.AttemptScheduled{AttemptID: id, Role: role, Revision: revision, PhaseID: phase, SessionID: session1}))
 	return id
 }
 

@@ -8,10 +8,15 @@ with the standard library only and targets Linux.
 
 ## Status
 
-Pre-release. The current milestone is M0, the core contracts: domain types, the Run, Phase and Attempt transition
-tables, the event journal with a pure reducer and replay, manifest freezing and compatibility, a fake runtime, and
-the first formats and sample tasks of the evaluation infrastructure. There is no agent adapter yet, so Bellona
-cannot run an agent. The only command is `bellona version`.
+Pre-release. The current milestone is M1a, the agent runtime, on top of the M0 core contracts (domain types, the Run,
+Phase and Attempt transition tables, the event journal with a pure reducer and replay, manifest freezing and
+compatibility, and the first formats and sample tasks of the evaluation infrastructure). The agent runtime contract
+and the Claude Code adapter launch and supervise one agent as an external process: the launch intent is recorded
+before the launch, the agent runs with an explicit environment and argument list, and its result is captured and
+validated. Timeouts and staged cancellation stop a Turn that overruns, and the launch receipt, the calls that the host
+refused and the usage are recorded per Turn. Bellona still has no `run` command: that arrives with the workspace
+pipeline in M1b, so for now an agent is launched only through the engine's library API, and tests drive it against a
+stub of the Claude Code CLI. The only command is `bellona version`.
 
 See [SPEC.md](SPEC.md) for the architecture and the roadmap, and [AGENTS.md](AGENTS.md) for the package layout,
 the development commands and the project rules.

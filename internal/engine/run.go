@@ -18,10 +18,16 @@ type AttemptSpec struct {
 	PhaseID domain.PhaseID
 	// Instructions is the text the agent receives for the Turn.
 	Instructions string
-	// Model and Effort are passed to the runtime; empty means the host's
-	// default.
+	// Model and Effort are passed to the runtime. Empty means the setting of
+	// agents.<role> in the frozen policy (for the effort, a fixed effort's
+	// value), and when that sets none either, the host's default.
 	Model  string
 	Effort string
+	// Workspace is the absolute directory that the agent works in: an absolute
+	// path in clean form of an existing directory. It is required. It stands in
+	// until M1b gives every role a Bellona-managed worktree, which then replaces
+	// it.
+	Workspace string
 }
 
 // Run is the handle of an open Run. It holds the Run lock from Create or Open
@@ -83,21 +89,52 @@ func (r *Run) State(ctx context.Context) (projection.State, error) {
 	return rep.state, nil
 }
 
-// StartAttempt schedules and starts one Attempt and returns its ID. It commits
-// AttemptScheduled, which for an Implementer moves its Phase from Ready to
-// Running, and only after that commit succeeded does it start the execution in
-// a worker goroutine. The execution's launch and result are committed later
-// by the control loop (AttemptStarted, then AttemptFinished, AttemptFailed or
-// AttemptOutcomeUnknown); AwaitAttempt waits for them. An execution whose
-// start or wait failed is never retried.
+// StartAttempt schedules and starts one Attempt and returns its ID. It builds
+// the request for the runtime from frozen sources only: the model and effort of
+// the spec, else of agents.<role> in the frozen policy; the role definition from
+// its frozen copy, verified by its hash; the output schema of the role; the
+// session ID, drawn before the launch where the runtime supports it; the
+// per-Turn caps from the limits in force, so that a policy amendment applies;
+// the Turn and startup timeouts and the grace period from the policy; the
+// customization scope from the manifest; whether the role may delegate, the
+// variables and the arguments from agents.<role>.
 //
-// The call is refused with ErrClosed after Close, with an error wrapping
-// ErrRunFailed after a storage failure, with ErrNoOutputContract for a role
-// that has no output contract, with ErrNoRuntime when the engine has no
-// runtime, and with the reducer's error (fsm.ErrIllegalTransition or
-// projection.ErrInvalidEvent) when AttemptScheduled is not allowed, for
-// example for a Phase that is not Ready. Nothing is launched in any of these
-// cases.
+// It then commits AttemptScheduled, which for an Implementer moves its Phase
+// from Ready to Running, together with the Attempt binding, attempts/<id>/
+// attempt.json, which names the runtime, the workspace and the resolved model
+// and effort. Only after that commit succeeded does it create the three logs of
+// the Turn (stdout.log, stderr.log and events.jsonl in attempts/<id>/turns/0001)
+// and start the execution in a worker goroutine. The execution's launch and
+// result are committed later by the control loop: AttemptStarted, then one of
+// AttemptFinished, AttemptFailed, AttemptTimedOut, AttemptCancelled or
+// AttemptOutcomeUnknown, each with the Turn record (turn.json) and the usage
+// that the host reported; AwaitAttempt waits for them. An execution whose start
+// or wait failed is never retried. The classification of the result is
+// described in the package documentation.
+//
+// The call is refused, and nothing is committed or launched, with ErrClosed
+// after Close, with an error wrapping ErrRunFailed after a storage failure, with
+// ErrNoOutputContract for a role that has no output contract, with ErrNoRuntime
+// when the engine has no runtime, with ErrInvalidAttemptSpec for a workspace
+// that is missing, relative, not in clean form or not a directory, with
+// ErrRuntimeMismatch unless the manifest records the engine's runtime for the
+// role, with ErrLimitReached when the launch would exceed the Run time limit,
+// the Phase time limit or the retry limit of the Phase (a Run whose time is used
+// up may be moved to Blocked first), with an error from reading the frozen role
+// definition, with an error
+// that matches projection.ErrInvalidEvent when the binding or the event does not
+// validate (for a model or effort that the binding cannot hold, or a Phase that
+// does not exist), and with fsm.ErrIllegalTransition when AttemptScheduled is not
+// allowed, for example for a Phase that is not Ready. The runtime is described
+// the first time that an Attempt of the Run handle starts, unless Create already
+// did.
+//
+// When a Turn log cannot be created after AttemptScheduled was committed, the
+// call returns an error wrapping ErrRunFailed: the Run handle stops, the Attempt
+// stays Scheduled, and nothing is launched. The Turn and startup timeouts bound
+// a Turn in the runtime. A launched Attempt also gets a deadline from the
+// remaining Phase and Run time, and is cancelled in stages when that time is
+// used up (see the package documentation).
 func (r *Run) StartAttempt(ctx context.Context, spec AttemptSpec) (domain.AttemptID, error) {
 	rep, err := r.call(ctx, request{kind: reqStart, spec: spec})
 	if err != nil {
@@ -117,6 +154,22 @@ func (r *Run) AwaitAttempt(ctx context.Context, id domain.AttemptID) (projection
 		return projection.Attempt{}, err
 	}
 	return rep.attempt, nil
+}
+
+// cancelAttempt asks the worker of a running Attempt to cancel its execution
+// and returns once the loop has passed the request on; the cancellation itself
+// goes on in the worker, so a caller waits with AwaitAttempt. The worker calls
+// Execution.Cancel, which starts the staged stop without waiting for it, and the
+// Attempt ends AttemptCancelled with the cancel cause requested in its Turn
+// record, unless the process ended on its own first. It returns
+// ErrUnknownAttempt for an Attempt that the Run does not have and
+// ErrAttemptNotRunning for one whose execution this Run handle does not run: one
+// that has ended, or one that a crash left uncertain. Cancelling twice is
+// harmless. It is a hook of the tests of this package until the workflow driver
+// needs it (no exported method lets a caller change a Run, invariant 9).
+func (r *Run) cancelAttempt(ctx context.Context, id domain.AttemptID) error {
+	_, err := r.call(ctx, request{kind: reqCancel, attempt: id})
+	return err
 }
 
 // propose commits payload as the next event, with the artifacts that it needs,

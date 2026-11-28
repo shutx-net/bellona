@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shutx-net/bellona/internal/strictjson"
 )
@@ -632,6 +633,11 @@ func TestLayout(t *testing.T) {
 		{PlanPath(12), "plans/rev-0012/plan.json"},
 		{AttemptOutputPath("attempt-0123456789abcdef", 1), "attempts/attempt-0123456789abcdef/turns/0001/output.json"},
 		{AttemptOutputPath("attempt-0123456789abcdef", 23), "attempts/attempt-0123456789abcdef/turns/0023/output.json"},
+		{AttemptDir("attempt-0123456789abcdef"), "attempts/attempt-0123456789abcdef"},
+		{AttemptBindingPath("attempt-0123456789abcdef"), "attempts/attempt-0123456789abcdef/attempt.json"},
+		{TurnDir("attempt-0123456789abcdef", 1), "attempts/attempt-0123456789abcdef/turns/0001"},
+		{TurnRecordPath("attempt-0123456789abcdef", 1), "attempts/attempt-0123456789abcdef/turns/0001/turn.json"},
+		{TurnRecordPath("attempt-0123456789abcdef", 9999), "attempts/attempt-0123456789abcdef/turns/9999/turn.json"},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -644,6 +650,20 @@ func TestLayout(t *testing.T) {
 			t.Errorf("layout path %q must not be reserved", c.got)
 		}
 	}
+	// The three Turn logs are valid Run paths, and reserved: they are never
+	// artifacts.
+	for _, name := range []LogName{LogStdout, LogStderr, LogEvents} {
+		p := TurnLogPath("attempt-0123456789abcdef", 1, name)
+		if want := "attempts/attempt-0123456789abcdef/turns/0001/" + string(name); p != want {
+			t.Errorf("TurnLogPath = %q, want %q", p, want)
+		}
+		if err := ValidateRunPath(p); err != nil {
+			t.Errorf("Turn log path %q is not a valid Run path: %v", p, err)
+		}
+		if !IsReservedPath(p) {
+			t.Errorf("Turn log path %q must be reserved", p)
+		}
+	}
 	for _, p := range []string{TaskPath, ManifestPath, PolicyPath, EventsPath, SnapshotPath, LockPath, DefinitionsDir, LogsDir, WorktreesDir} {
 		if err := ValidateRunPath(p); err != nil {
 			t.Errorf("layout constant %q is not a valid Run path: %v", p, err)
@@ -653,6 +673,9 @@ func TestLayout(t *testing.T) {
 		EventsPath != "events.jsonl" || SnapshotPath != "state.json" || LockPath != "run.lock" ||
 		DefinitionsDir != "definitions" || LogsDir != "logs" || WorktreesDir != "worktrees" {
 		t.Error("layout constants differ from SPEC §12")
+	}
+	if LogStdout != "stdout.log" || LogStderr != "stderr.log" || LogEvents != "events.jsonl" {
+		t.Error("the Turn log names differ from SPEC §12")
 	}
 }
 
@@ -672,6 +695,612 @@ func TestIsReservedPath(t *testing.T) {
 	} {
 		if IsReservedPath(p) {
 			t.Errorf("IsReservedPath(%q) = true", p)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// M1a: layout of the Turn files
+// ---------------------------------------------------------------------------
+
+func TestTurnRecordPathRoundTrip(t *testing.T) {
+	id := AttemptID("attempt-0123456789abcdef")
+	other := AttemptID("attempt-fedcba9876543210")
+	for _, n := range []int{1, 2, 9, 10, 99, 100, 999, 1000, 4321, 9999} {
+		p := TurnRecordPath(id, n)
+		if err := ValidateRunPath(p); err != nil {
+			t.Errorf("TurnRecordPath(%d) = %q is not a valid Run path: %v", n, p, err)
+		}
+		if got, ok := ParseTurnRecordPath(id, p); !ok || got != n {
+			t.Errorf("ParseTurnRecordPath(%q) = %d, %v, want %d", p, got, ok, n)
+		}
+		if _, ok := ParseTurnRecordPath(other, p); ok {
+			t.Errorf("ParseTurnRecordPath accepted %q for another Attempt", p)
+		}
+	}
+	prefix := "attempts/" + string(id) + "/turns/"
+	for _, p := range []string{
+		"",
+		TaskPath,
+		prefix + "0000/turn.json",  // turn 0
+		prefix + "10000/turn.json", // five digits
+		prefix + "00001/turn.json", // leading zeros
+		prefix + "001/turn.json",   // unpadded
+		prefix + "1/turn.json",
+		prefix + "+001/turn.json",
+		prefix + "-001/turn.json",
+		prefix + " 001/turn.json",
+		prefix + "0x01/turn.json",
+		prefix + "1e01/turn.json",
+		prefix + "abcd/turn.json",
+		prefix + "/turn.json",
+		prefix + "0001/output.json",
+		prefix + "0001/turn.json/",
+		prefix + "0001/turn.json/x",
+		prefix + "0001/x/turn.json",
+		prefix + "0001/Turn.json",
+		"/" + prefix + "0001/turn.json",
+		"x/" + prefix + "0001/turn.json",
+		"attempts/" + string(id) + "/turn.json",
+		"attempts/" + string(id) + "/turns/0001",
+		"attempts/" + string(id) + "/attempt.json",
+		strings.Repeat("a", 5),
+	} {
+		if got, ok := ParseTurnRecordPath(id, p); ok || got != 0 {
+			t.Errorf("ParseTurnRecordPath(%q) = %d, %v, want no match", p, got, ok)
+		}
+	}
+	// The same Turn number that AttemptOutputPath uses names the Turn files.
+	if got, want := TurnDir(id, 7), "attempts/"+string(id)+"/turns/0007"; got != want {
+		t.Errorf("TurnDir = %q, want %q", got, want)
+	}
+	if !strings.HasPrefix(AttemptOutputPath(id, 7), TurnDir(id, 7)+"/") || !strings.HasPrefix(TurnRecordPath(id, 7), TurnDir(id, 7)+"/") {
+		t.Error("the output and the Turn record are not in the Turn directory")
+	}
+}
+
+func TestIsReservedPathCoversTheTurnLogs(t *testing.T) {
+	id := "attempt-0123456789abcdef"
+	for _, name := range []string{"stdout.log", "stderr.log", "events.jsonl"} {
+		for _, p := range []string{
+			"attempts/" + id + "/turns/0001/" + name,
+			"attempts/" + id + "/turns/0042/" + name,
+			"attempts/x/turns/y/" + name, // the shape is what counts
+		} {
+			if !IsTurnLogPath(p) {
+				t.Errorf("IsTurnLogPath(%q) = false", p)
+			}
+			if !IsReservedPath(p) {
+				t.Errorf("IsReservedPath(%q) = false", p)
+			}
+		}
+	}
+	for _, p := range []string{
+		"attempts/" + id + "/turns/0001/output.json",
+		"attempts/" + id + "/turns/0001/turn.json",
+		"attempts/" + id + "/attempt.json",
+		"attempts/" + id + "/turns/0001/stdout.log.bak",
+		"attempts/" + id + "/turns/0001/Stdout.log",
+		"attempts/" + id + "/turns/0001/stdout",
+		"attempts/" + id + "/turns/0001/events.json",
+		"attempts/" + id + "/turns/0001/x/stdout.log", // one level too deep
+		"attempts/" + id + "/turns/stdout.log",        // one level too shallow
+		"attempts/" + id + "/stdout.log",
+		"attempts/" + id + "/evidence/stdout.log",
+		"attempts/" + id + "/turns/0001/stdout.log/x",
+		"attempts//turns/0001/stdout.log",          // empty segment
+		"attempts/" + id + "/turns//stdout.log",    // empty segment
+		"attempt/" + id + "/turns/0001/stdout.log", // another top-level name
+		"x/attempts/" + id + "/turns/0001/stdout.log",
+		"plans/" + id + "/turns/0001/stdout.log",
+		"interactions/" + id + "/turns/0001/stdout.log",
+		"",
+	} {
+		if IsTurnLogPath(p) {
+			t.Errorf("IsTurnLogPath(%q) = true", p)
+		}
+		// None of these is reserved either, because none is under logs or
+		// worktrees and none is one of the three files.
+		if IsReservedPath(p) {
+			t.Errorf("IsReservedPath(%q) = true", p)
+		}
+	}
+	// output.json and turn.json of a Turn stay ordinary artifacts.
+	for _, p := range []string{AttemptOutputPath(AttemptID(id), 1), TurnRecordPath(AttemptID(id), 1), AttemptBindingPath(AttemptID(id))} {
+		if IsReservedPath(p) {
+			t.Errorf("IsReservedPath(%q) = true, want an artifact path", p)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// M1a: the value types of a Turn
+// ---------------------------------------------------------------------------
+
+func TestTurnValueTypesFollowTheContractConvention(t *testing.T) {
+	for _, typ := range []reflect.Type{
+		reflect.TypeFor[Usage](),
+		reflect.TypeFor[StopStage](),
+		reflect.TypeFor[ToolServer](),
+		reflect.TypeFor[LaunchReceipt](),
+		reflect.TypeFor[PermissionDenial](),
+		reflect.TypeFor[ReceiptMismatch](),
+	} {
+		t.Run(typ.Name(), func(t *testing.T) {
+			if err := strictjson.CheckContractType(typ); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func TestTurnEnumerationWireValues(t *testing.T) {
+	wire := func(values ...string) map[string]bool {
+		m := make(map[string]bool)
+		for _, v := range values {
+			m[v] = true
+		}
+		return m
+	}
+	check := func(name string, got []string, want map[string]bool) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Errorf("%s has %d values, want %d", name, len(got), len(want))
+		}
+		for _, v := range got {
+			if !want[v] {
+				t.Errorf("%s has the unexpected value %q", name, v)
+			}
+		}
+	}
+	strs := func(n int, f func(i int) string) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = f(i)
+		}
+		return out
+	}
+	forms, customizations, causes, actions, fields := UsageForms(), Customizations(), StopCauses(), StopActions(), ReceiptFields()
+	check("UsageForm", strs(len(forms), func(i int) string { return string(forms[i]) }), wire("turn", "session_cumulative"))
+	check("Customization", strs(len(customizations), func(i int) string { return string(customizations[i]) }), wire("inherit", "isolated"))
+	check("StopCause", strs(len(causes), func(i int) string { return string(causes[i]) }),
+		wire("cancelled", "turn_timeout", "startup_timeout", "receipt_mismatch"))
+	check("StopAction", strs(len(actions), func(i int) string { return string(actions[i]) }),
+		wire("interrupt", "terminate", "kill", "cleanup"))
+	check("ReceiptField", strs(len(fields), func(i int) string { return string(fields[i]) }),
+		wire("workingDirectory", "sessionId", "tools", "permissionMode"))
+	// The returned slices are copies.
+	forms[0], causes[0], actions[0] = "x", "x", "x"
+	if UsageForms()[0] == "x" || StopCauses()[0] == "x" || StopActions()[0] == "x" {
+		t.Error("an enumeration function returns its internal slice")
+	}
+	// The wire value of the customization is the configuration value.
+	if CustomizationInherit.String() != "inherit" || CustomizationIsolated.String() != "isolated" {
+		t.Error("the customization values differ from SPEC §14")
+	}
+}
+
+func TestUsageIsZeroAndValidate(t *testing.T) {
+	i := func(v int64) *int64 { return &v }
+	if !(Usage{}).IsZero() || (Usage{}).Validate() != nil {
+		t.Error("the zero Usage must be zero and valid: it means not reported")
+	}
+	for _, u := range []Usage{
+		{Form: UsageFormTurn},
+		{InputTokens: i(0)},
+		{OutputTokens: i(0)},
+		{CacheCreationInputTokens: i(0)},
+		{CacheReadInputTokens: i(0)},
+		{CostUSD: new(float64)},
+	} {
+		if u.IsZero() {
+			t.Errorf("%+v is zero, but a member is set", u)
+		}
+	}
+	// A reported zero is valid.
+	if err := (Usage{InputTokens: i(0), CostUSD: new(float64), Form: UsageFormTurn}).Validate(); err != nil {
+		t.Errorf("reported zeros: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		usage Usage
+		ptr   string
+	}{
+		{"a negative count", Usage{OutputTokens: i(-1), Form: UsageFormTurn}, "/outputTokens"},
+		{"a NaN cost", Usage{CostUSD: func() *float64 { v := nanValue(); return &v }(), Form: UsageFormTurn}, "/costUsd"},
+		{"an infinite cost", Usage{CostUSD: func() *float64 { v := infValue(); return &v }(), Form: UsageFormTurn}, "/costUsd"},
+		{"a negative cost", Usage{CostUSD: func() *float64 { v := -0.01; return &v }(), Form: UsageFormTurn}, "/costUsd"},
+		{"values without a form", Usage{InputTokens: i(1)}, "/form"},
+		{"a form without values", Usage{Form: UsageFormSessionCumulative}, "/form"},
+		{"an unknown form", Usage{InputTokens: i(1), Form: "yearly"}, "/form"},
+	} {
+		err := tc.usage.Validate()
+		if err == nil {
+			t.Errorf("%s: Validate accepted %+v", tc.name, tc.usage)
+			continue
+		}
+		wantIs(t, err, strictjson.ErrInvalidValue)
+		if got, ok := pointerOf(err); !ok || got != tc.ptr {
+			t.Errorf("%s: JSON Pointer %q (found %v), want %q", tc.name, got, ok, tc.ptr)
+		}
+	}
+}
+
+func TestUsageJSONKeepsAReportedZero(t *testing.T) {
+	zero := int64(0)
+	u := Usage{CacheReadInputTokens: &zero, Form: UsageFormTurn}
+	b, err := strictjson.Encode(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != `{"cacheReadInputTokens":0,"form":"turn"}` {
+		t.Errorf("the encoding is %s", b)
+	}
+	got, err := strictjson.Decode[Usage](b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CacheReadInputTokens == nil || *got.CacheReadInputTokens != 0 || got.InputTokens != nil || got.CostUSD != nil {
+		t.Errorf("Decode = %+v, want only the cache read count, present and 0", got)
+	}
+	// The zero Usage is absent from the JSON of a type that holds it.
+	b, err = strictjson.Encode(struct {
+		Usage Usage `json:"usage,omitzero"`
+	}{})
+	if err != nil || string(b) != `{}` {
+		t.Errorf("a zero Usage is encoded as %s, %v", b, err)
+	}
+	for name, doc := range map[string]string{
+		"null count":          `{"inputTokens":null,"form":"turn"}`,
+		"null form":           `{"inputTokens":1,"form":null}`,
+		"unknown member":      `{"inputTokens":1,"form":"turn","extra":1}`,
+		"negative count":      `{"inputTokens":-1,"form":"turn"}`,
+		"a fractional count":  `{"inputTokens":1.5,"form":"turn"}`,
+		"a string count":      `{"inputTokens":"1","form":"turn"}`,
+		"a negative cost":     `{"costUsd":-1,"form":"turn"}`,
+		"no form":             `{"inputTokens":1}`,
+		"an unknown form":     `{"inputTokens":1,"form":"hourly"}`,
+		"an empty form":       `{"inputTokens":1,"form":""}`,
+		"a form without data": `{"form":"turn"}`,
+	} {
+		if _, err := strictjson.Decode[Usage]([]byte(doc)); err == nil {
+			t.Errorf("%s: Decode accepted %s", name, doc)
+		}
+	}
+	// Marshaling a value with an unknown form fails.
+	if _, err := strictjson.Encode(Usage{InputTokens: &zero, Form: "hourly"}); err == nil {
+		t.Error("Encode accepted an unknown form")
+	}
+}
+
+func TestUsageCloneSharesNothing(t *testing.T) {
+	i1, i2, i3, i4, c := int64(1), int64(2), int64(3), int64(4), 0.5
+	orig := Usage{InputTokens: &i1, OutputTokens: &i2, CacheCreationInputTokens: &i3, CacheReadInputTokens: &i4, CostUSD: &c, Form: UsageFormTurn}
+	clone := orig.Clone()
+	if !reflect.DeepEqual(orig, clone) {
+		t.Fatalf("Clone = %+v, want %+v", clone, orig)
+	}
+	for name, pair := range map[string][2]*int64{
+		"InputTokens": {orig.InputTokens, clone.InputTokens}, "OutputTokens": {orig.OutputTokens, clone.OutputTokens},
+		"CacheCreationInputTokens": {orig.CacheCreationInputTokens, clone.CacheCreationInputTokens},
+		"CacheReadInputTokens":     {orig.CacheReadInputTokens, clone.CacheReadInputTokens},
+	} {
+		if pair[0] == pair[1] {
+			t.Errorf("%s: Clone shares the pointer target", name)
+		}
+	}
+	if orig.CostUSD == clone.CostUSD {
+		t.Error("CostUSD: Clone shares the pointer target")
+	}
+	*clone.InputTokens, *clone.CostUSD = 99, 99
+	if *orig.InputTokens != 1 || *orig.CostUSD != 0.5 {
+		t.Error("changing the clone changed the original")
+	}
+	if got := (Usage{}).Clone(); !got.IsZero() {
+		t.Errorf("the clone of the zero Usage is %+v", got)
+	}
+}
+
+func TestStopStageValidate(t *testing.T) {
+	at := time.Date(2026, 11, 28, 1, 2, 3, 456, time.UTC)
+	if err := (StopStage{Action: StopActionInterrupt, At: at}).Validate(); err != nil {
+		t.Errorf("a valid stage: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		stage StopStage
+		ptr   string
+	}{
+		{"an unknown action", StopStage{Action: "pause", At: at}, "/action"},
+		{"an empty action", StopStage{At: at}, "/action"},
+		{"a zero time", StopStage{Action: StopActionKill}, "/at"},
+		{"a time in another zone", StopStage{Action: StopActionKill, At: at.In(time.FixedZone("JST", 9*3600))}, "/at"},
+		{"a time in a fixed UTC zone", StopStage{Action: StopActionKill, At: at.In(time.FixedZone("UTC", 0))}, "/at"},
+	} {
+		err := tc.stage.Validate()
+		if err == nil {
+			t.Errorf("%s: Validate accepted %+v", tc.name, tc.stage)
+			continue
+		}
+		wantIs(t, err, strictjson.ErrInvalidValue)
+		if got, ok := pointerOf(err); !ok || got != tc.ptr {
+			t.Errorf("%s: JSON Pointer %q (found %v), want %q", tc.name, got, ok, tc.ptr)
+		}
+	}
+	b, err := strictjson.Encode(StopStage{Action: StopActionCleanup, At: at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != `{"action":"cleanup","at":"2026-11-28T01:02:03.000000456Z"}` {
+		t.Errorf("the encoding is %s", b)
+	}
+	got, err := strictjson.Decode[StopStage](b)
+	if err != nil || !got.At.Equal(at) || got.Action != StopActionCleanup {
+		t.Errorf("Decode = %+v, %v", got, err)
+	}
+	for name, doc := range map[string]string{
+		"an offset":      `{"action":"kill","at":"2026-11-28T10:02:03+09:00"}`,
+		"no time":        `{"action":"kill"}`,
+		"a null time":    `{"action":"kill","at":null}`,
+		"unknown action": `{"action":"halt","at":"2026-11-28T01:02:03Z"}`,
+	} {
+		if _, err := strictjson.Decode[StopStage]([]byte(doc)); err == nil {
+			t.Errorf("%s: Decode accepted %s", name, doc)
+		}
+	}
+}
+
+func TestReceiptLimits(t *testing.T) {
+	text := func(n int) string { return strings.Repeat("a", n) }
+	list := func(n, entry int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = text(entry)
+		}
+		return out
+	}
+	// At the limit: every member is full.
+	full := LaunchReceipt{
+		Model: text(MaxReceiptTextBytes), WorkingDirectory: text(MaxReceiptTextBytes), SessionID: text(MaxReceiptTextBytes),
+		HostVersion: text(MaxReceiptTextBytes), PermissionMode: text(MaxReceiptTextBytes), CredentialSource: text(MaxReceiptTextBytes),
+		Tools: list(MaxReceiptListLen, MaxReceiptEntryBytes), Extensions: list(MaxReceiptListLen, MaxReceiptEntryBytes),
+		Truncated: true,
+	}
+	for range MaxReceiptListLen {
+		full.ToolServers = append(full.ToolServers, ToolServer{Name: text(MaxReceiptEntryBytes), Status: text(MaxReceiptEntryBytes)})
+	}
+	if err := full.Validate(); err != nil {
+		t.Fatalf("a receipt at every limit: %v", err)
+	}
+
+	// One over the limit, member by member.
+	over := []struct {
+		name   string
+		mutate func(r *LaunchReceipt)
+		ptr    string
+	}{
+		{"model", func(r *LaunchReceipt) { r.Model = text(MaxReceiptTextBytes + 1) }, "/model"},
+		{"working directory", func(r *LaunchReceipt) { r.WorkingDirectory = text(MaxReceiptTextBytes + 1) }, "/workingDirectory"},
+		{"session ID", func(r *LaunchReceipt) { r.SessionID = text(MaxReceiptTextBytes + 1) }, "/sessionId"},
+		{"host version", func(r *LaunchReceipt) { r.HostVersion = text(MaxReceiptTextBytes + 1) }, "/hostVersion"},
+		{"permission mode", func(r *LaunchReceipt) { r.PermissionMode = text(MaxReceiptTextBytes + 1) }, "/permissionMode"},
+		{"credential source", func(r *LaunchReceipt) { r.CredentialSource = text(MaxReceiptTextBytes + 1) }, "/credentialSource"},
+		{"too many tools", func(r *LaunchReceipt) { r.Tools = list(MaxReceiptListLen+1, 1) }, "/tools"},
+		{"a long tool name", func(r *LaunchReceipt) { r.Tools[7] = text(MaxReceiptEntryBytes + 1) }, "/tools/7"},
+		{"too many extensions", func(r *LaunchReceipt) { r.Extensions = list(MaxReceiptListLen+1, 1) }, "/extensions"},
+		{"a long extension name", func(r *LaunchReceipt) { r.Extensions[3] = text(MaxReceiptEntryBytes + 1) }, "/extensions/3"},
+		{"too many tool servers", func(r *LaunchReceipt) {
+			r.ToolServers = append(r.ToolServers, ToolServer{Name: "extra"})
+		}, "/toolServers"},
+		{"a long tool server name", func(r *LaunchReceipt) { r.ToolServers[2].Name = text(MaxReceiptEntryBytes + 1) }, "/toolServers/2/name"},
+		{"a long tool server status", func(r *LaunchReceipt) { r.ToolServers[4].Status = text(MaxReceiptEntryBytes + 1) }, "/toolServers/4/status"},
+		{"an empty tool server name", func(r *LaunchReceipt) { r.ToolServers[5].Name = "" }, "/toolServers/5/name"},
+		{"invalid UTF-8 in a text", func(r *LaunchReceipt) { r.Model = "a\xffb" }, "/model"},
+		{"invalid UTF-8 in a tool name", func(r *LaunchReceipt) { r.Tools[0] = "a\xffb" }, "/tools/0"},
+		{"invalid UTF-8 in a status", func(r *LaunchReceipt) { r.ToolServers[0].Status = "a\xffb" }, "/toolServers/0/status"},
+	}
+	for _, tc := range over {
+		t.Run(tc.name, func(t *testing.T) {
+			r := full.Clone()
+			tc.mutate(&r)
+			err := r.Validate()
+			if err == nil {
+				t.Fatal("Validate accepted the receipt")
+			}
+			wantIs(t, err, strictjson.ErrInvalidValue)
+			if got, ok := pointerOf(err); !ok || got != tc.ptr {
+				t.Errorf("JSON Pointer %q (found %v), want %q; error: %v", got, ok, tc.ptr, err)
+			}
+		})
+	}
+	if err := (LaunchReceipt{}).Validate(); err != nil {
+		t.Errorf("the zero receipt: %v", err)
+	}
+}
+
+func TestReceiptIsZeroCloneAndJSONAgreeOnEmptyLists(t *testing.T) {
+	// A list that the host reported as empty is present and empty. It differs
+	// from a list that was not reported, in IsZero, in Clone and in the JSON.
+	if !(LaunchReceipt{}).IsZero() {
+		t.Fatal("the zero receipt is not zero")
+	}
+	for name, r := range map[string]LaunchReceipt{
+		"empty tools":        {Tools: []string{}},
+		"empty extensions":   {Extensions: []string{}},
+		"empty tool servers": {ToolServers: []ToolServer{}},
+		"a sandbox state":    {SandboxEnabled: new(bool)},
+		"truncated":          {Truncated: true},
+		"a model":            {Model: "m"},
+	} {
+		if r.IsZero() {
+			t.Errorf("%s: IsZero is true", name)
+		}
+		clone := r.Clone()
+		if !reflect.DeepEqual(r, clone) || clone.IsZero() {
+			t.Errorf("%s: Clone = %#v, want %#v", name, clone, r)
+		}
+		b, err := strictjson.Encode(r)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if string(b) == `{}` {
+			t.Errorf("%s: a receipt that is not zero is encoded as {}", name)
+		}
+		got, err := strictjson.Decode[LaunchReceipt](b)
+		if err != nil || !reflect.DeepEqual(got, r) {
+			t.Errorf("%s: round trip = %#v, %v, want %#v", name, got, err, r)
+		}
+	}
+	// The zero receipt and the clone of a nil list stay absent.
+	b, err := strictjson.Encode(struct {
+		Receipt LaunchReceipt `json:"receipt,omitzero"`
+	}{})
+	if err != nil || string(b) != `{}` {
+		t.Errorf("a zero receipt is encoded as %s, %v", b, err)
+	}
+	if c := (LaunchReceipt{Model: "m"}).Clone(); c.Tools != nil || c.Extensions != nil || c.ToolServers != nil {
+		t.Errorf("Clone turned a nil list into an empty one: %#v", c)
+	}
+	// A reported false sandbox state stays present.
+	off := false
+	b, err = strictjson.Encode(LaunchReceipt{SandboxEnabled: &off})
+	if err != nil || string(b) != `{"sandboxEnabled":false}` {
+		t.Errorf("a false sandbox state is encoded as %s, %v", b, err)
+	}
+}
+
+func TestReceiptCloneSharesNothing(t *testing.T) {
+	on := true
+	orig := LaunchReceipt{
+		Model: "m", Tools: []string{"Read", "Bash"}, Extensions: []string{"x"},
+		ToolServers: []ToolServer{{Name: "srv", Status: "connected"}}, SandboxEnabled: &on,
+	}
+	clone := orig.Clone()
+	if !reflect.DeepEqual(orig, clone) {
+		t.Fatalf("Clone = %#v, want %#v", clone, orig)
+	}
+	clone.Tools[0] = "changed"
+	clone.Extensions[0] = "changed"
+	clone.ToolServers[0].Name = "changed"
+	*clone.SandboxEnabled = false
+	if orig.Tools[0] != "Read" || orig.Extensions[0] != "x" || orig.ToolServers[0].Name != "srv" || !*orig.SandboxEnabled {
+		t.Errorf("changing the clone changed the original: %#v", orig)
+	}
+	clone.Tools = append(clone.Tools, "more")
+	if len(orig.Tools) != 2 {
+		t.Error("appending to the clone changed the original")
+	}
+}
+
+func TestReceiptMismatchAndPermissionDenialValidate(t *testing.T) {
+	long := strings.Repeat("a", MaxReceiptTextBytes+1)
+	atLimit := strings.Repeat("a", MaxReceiptTextBytes)
+	if err := (ReceiptMismatch{Field: ReceiptFieldTools, Expected: atLimit, Reported: atLimit}).Validate(); err != nil {
+		t.Errorf("a mismatch at the limit: %v", err)
+	}
+	if err := (ReceiptMismatch{Field: ReceiptFieldSessionID}).Validate(); err != nil {
+		t.Errorf("a mismatch with empty texts: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		m    ReceiptMismatch
+		ptr  string
+	}{
+		{"an unknown field", ReceiptMismatch{Field: "cwd"}, "/field"},
+		{"no field", ReceiptMismatch{}, "/field"},
+		{"a long expected value", ReceiptMismatch{Field: ReceiptFieldTools, Expected: long}, "/expected"},
+		{"a long reported value", ReceiptMismatch{Field: ReceiptFieldTools, Reported: long}, "/reported"},
+		{"invalid UTF-8", ReceiptMismatch{Field: ReceiptFieldTools, Reported: "a\xffb"}, "/reported"},
+	} {
+		err := tc.m.Validate()
+		if err == nil {
+			t.Errorf("%s: Validate accepted %+v", tc.name, tc.m)
+			continue
+		}
+		wantIs(t, err, strictjson.ErrInvalidValue)
+		if got, ok := pointerOf(err); !ok || got != tc.ptr {
+			t.Errorf("%s: JSON Pointer %q (found %v), want %q", tc.name, got, ok, tc.ptr)
+		}
+	}
+
+	name := strings.Repeat("t", MaxReceiptEntryBytes)
+	if err := (PermissionDenial{Tool: name, ToolUseID: name}).Validate(); err != nil {
+		t.Errorf("a denial at the limit: %v", err)
+	}
+	if err := (PermissionDenial{Tool: "Bash"}).Validate(); err != nil {
+		t.Errorf("a denial without a tool use ID: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		d    PermissionDenial
+		ptr  string
+	}{
+		{"no tool", PermissionDenial{ToolUseID: "u"}, "/tool"},
+		{"a long tool", PermissionDenial{Tool: name + "x"}, "/tool"},
+		{"a long tool use ID", PermissionDenial{Tool: "Bash", ToolUseID: name + "x"}, "/toolUseId"},
+		{"invalid UTF-8", PermissionDenial{Tool: "a\xffb"}, "/tool"},
+	} {
+		err := tc.d.Validate()
+		if err == nil {
+			t.Errorf("%s: Validate accepted %+v", tc.name, tc.d)
+			continue
+		}
+		wantIs(t, err, strictjson.ErrInvalidValue)
+		if got, ok := pointerOf(err); !ok || got != tc.ptr {
+			t.Errorf("%s: JSON Pointer %q (found %v), want %q", tc.name, got, ok, tc.ptr)
+		}
+	}
+	// The tool input is not part of a refusal: the type has no such member.
+	for f := range reflect.TypeFor[PermissionDenial]().Fields() {
+		if strings.Contains(strings.ToLower(f.Name), "input") {
+			t.Errorf("PermissionDenial has the member %s; the tool input stays in the raw log", f.Name)
+		}
+	}
+	// A wrong enumeration value is refused when marshaled and unmarshaled.
+	if _, err := strictjson.Encode(ReceiptMismatch{Field: "cwd"}); err == nil {
+		t.Error("Encode accepted an unknown receipt field")
+	}
+	if _, err := strictjson.Decode[ReceiptMismatch]([]byte(`{"field":"cwd","expected":"","reported":""}`)); err == nil {
+		t.Error("Decode accepted an unknown receipt field")
+	}
+}
+
+// R-RUN-04: a role definition with a NUL byte is refused, wherever the byte is,
+// because a command line cannot carry it and every launch would fail. The other
+// rules of the validation are not touched.
+func TestValidateRoleDefinitionsRejectsANULByte(t *testing.T) {
+	good := func() []RoleDefinition {
+		defs := make([]RoleDefinition, 0, len(Roles()))
+		for _, r := range Roles() {
+			defs = append(defs, RoleDefinition{Role: r, Content: []byte("the definition of " + string(r) + "\n")})
+		}
+		return defs
+	}
+	if err := ValidateRoleDefinitions(good()); err != nil {
+		t.Fatalf("the definitions of the test are invalid: %v", err)
+	}
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{"only a NUL byte", "\x00"},
+		{"at the start", "\x00text"},
+		{"in the middle", "text\x00text"},
+		{"at the end", "text\x00"},
+		{"valid UTF-8 around it", "日本語\x00§\n"},
+	} {
+		for i, r := range Roles() {
+			t.Run(tt.name+" for "+string(r), func(t *testing.T) {
+				defs := good()
+				defs[i].Content = []byte(tt.content)
+				err := ValidateRoleDefinitions(defs)
+				if !errors.Is(err, ErrInvalidRoleDefinition) {
+					t.Fatalf("ValidateRoleDefinitions = %v, want ErrInvalidRoleDefinition", err)
+				}
+				if !strings.Contains(err.Error(), string(r)) || !strings.Contains(err.Error(), "NUL") {
+					t.Errorf("the error %q does not name the role %s and the NUL byte", err, r)
+				}
+			})
 		}
 	}
 }

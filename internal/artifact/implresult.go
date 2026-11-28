@@ -16,8 +16,47 @@ import (
 // Implementation result.
 const ImplementationResultSchemaVersion = 1
 
-// MaxTextBytes is the largest accepted summary or issue text.
+// MaxTextBytes is the largest accepted summary or issue text, in bytes.
 const MaxTextBytes = 4096
+
+// schemaMaxTextLength is the maxLength of the summary and of each issue in
+// ImplementationResultSchema. The schema counts characters (Unicode code points),
+// and Validate counts bytes. A character takes at most 4 bytes in UTF-8, so a
+// string of at most MaxTextBytes/4 characters has at most MaxTextBytes bytes: any
+// string that the schema accepts also passes the byte limit of Validate, and the
+// host's own validation of the structured output never lets through a text that
+// the engine then rejects as invalid agent output. A host that counts UTF-16 code
+// units instead is covered too, because a code unit is at most 3 bytes. The
+// price is that a text of single-byte characters is held to a quarter of the byte
+// limit by the schema, while Validate still accepts the full limit. The schema is
+// a literal, so the literal below repeats this number and a test ties the two.
+const schemaMaxTextLength = MaxTextBytes / 4
+
+// ImplementationResultSchema is the JSON Schema, as text, of the output
+// contract of the Implementer: the engine passes it to the runtime as
+// agent.Request.OutputSchema so that a host that validates structured output
+// holds the agent to the contract (SPEC §8, §11.3). It describes the members of
+// ImplementationResult and their limits, with the checks that a schema cannot
+// express (repository-relative paths, unique files, text that is not blank)
+// left to ImplementationResult.Validate, which the engine always applies. The
+// maxLength of a text is the byte limit divided by 4 (schemaMaxTextLength): the
+// schema counts characters and Validate counts bytes.
+//
+// The top level is one object. A schema with anyOf or oneOf at the top level was
+// rejected by the host's API (SPEC §11.3), so the cases of the result are told
+// apart by the status member instead.
+const ImplementationResultSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "status", "summary", "reportedChangedFiles", "issues"],
+  "properties": {
+    "schemaVersion": {"type": "integer", "const": 1},
+    "status": {"type": "string", "enum": ["implemented", "needs_replan", "blocked", "failed"]},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 1024},
+    "reportedChangedFiles": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "issues": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 1024}}
+  }
+}`
 
 // ErrInvalidStatus is wrapped by the error for an unknown ResultStatus.
 var ErrInvalidStatus = errors.New("invalid result status")
