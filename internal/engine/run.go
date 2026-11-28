@@ -118,7 +118,10 @@ func (r *Run) State(ctx context.Context) (projection.State, error) {
 // when the engine has no runtime, with ErrInvalidAttemptSpec for a workspace
 // that is missing, relative, not in clean form or not a directory, with
 // ErrRuntimeMismatch unless the manifest records the engine's runtime for the
-// role, with an error from reading the frozen role definition, with an error
+// role, with ErrLimitReached when the launch would exceed the Run time limit,
+// the Phase time limit or the retry limit of the Phase (a Run whose time is used
+// up may be moved to Blocked first), with an error from reading the frozen role
+// definition, with an error
 // that matches projection.ErrInvalidEvent when the binding or the event does not
 // validate (for a model or effort that the binding cannot hold, or a Phase that
 // does not exist), and with fsm.ErrIllegalTransition when AttemptScheduled is not
@@ -128,9 +131,10 @@ func (r *Run) State(ctx context.Context) (projection.State, error) {
 //
 // When a Turn log cannot be created after AttemptScheduled was committed, the
 // call returns an error wrapping ErrRunFailed: the Run handle stops, the Attempt
-// stays Scheduled, and nothing is launched. Only the Turn timeout and the
-// startup timeout bound a Turn yet; the Phase and Run limits and the retry limit
-// are enforced from a later change on.
+// stays Scheduled, and nothing is launched. The Turn and startup timeouts bound
+// a Turn in the runtime. A launched Attempt also gets a deadline from the
+// remaining Phase and Run time, and is cancelled in stages when that time is
+// used up (see the package documentation).
 func (r *Run) StartAttempt(ctx context.Context, spec AttemptSpec) (domain.AttemptID, error) {
 	rep, err := r.call(ctx, request{kind: reqStart, spec: spec})
 	if err != nil {

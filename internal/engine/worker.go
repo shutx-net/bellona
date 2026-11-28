@@ -44,9 +44,9 @@ type workerResult struct {
 	kind   resultKind
 	result agent.Result // resultDone
 	err    error        // resultStartFailed, and resultDone when Wait failed
-	// cancelCause is why the worker asked the execution to cancel; it is empty
-	// when it did not (resultDone). It says only who asked: whether the stop
-	// happened is what Result.Stop tells.
+	// cancelCause is why the worker asked the execution to cancel, the first
+	// cause when it had more than one; it is empty when it did not (resultDone).
+	// It says only who asked: whether the stop happened is what Result.Stop tells.
 	cancelCause artifact.CancelCause
 	// logs is set by the final result (resultStartFailed and resultDone), after
 	// the worker has closed the logs.
@@ -72,6 +72,11 @@ type workerParams struct {
 	// cancel is closed by the control loop to ask for the cancellation of the
 	// execution.
 	cancel <-chan struct{}
+	// deadline receives when the Phase or Run time limit cuts the Attempt, and
+	// deadlineCause says which limit it is. A nil channel means that no limit
+	// cuts the Attempt.
+	deadline      <-chan time.Time
+	deadlineCause artifact.CancelCause
 }
 
 // runAttempt is the body of a worker goroutine. It starts the execution,
@@ -83,9 +88,14 @@ type workerParams struct {
 // before the final result is sent, so that a caller who learns of the result
 // finds the files final.
 //
-// When p.cancel is closed the worker calls Execution.Cancel with a context that
-// is already done: the staged stop starts and the worker goes on waiting for the
-// execution to end, which is the runtime's to bound.
+// The worker asks for a cancellation in two cases: when p.cancel is closed
+// (cause requested) and when p.deadline fires (the cause of p.deadlineCause). It
+// calls Execution.Cancel with a context that is already done: the staged stop
+// starts and the worker goes on waiting for the execution to end, which is the
+// runtime's to bound. The first cause is kept and Cancel is called once, so a
+// later request does not change the cause of a stop that is already running. A
+// deadline that fires after Wait has returned, or that races with its return,
+// changes nothing: the worker prefers the end of the execution.
 //
 // ctx must live as long as the execution: the runtime stops the execution
 // when it is cancelled. The loop cancels it when the Run handle stops.
@@ -133,19 +143,37 @@ func runAttempt(ctx context.Context, rt agent.Runtime, p workerParams, out chan<
 		done <- waited{res, err}
 	}()
 	var cause artifact.CancelCause
-	cancel := p.cancel
+	cancel, deadline := p.cancel, p.deadline
+	finish := func(w waited) {
+		<-drained
+		send(workerResult{kind: resultDone, result: w.res, err: w.err, cancelCause: cause, logs: closeLogs()})
+	}
+	stop := func(why artifact.CancelCause) {
+		if cause != "" {
+			return // a stop is already under way for the first cause
+		}
+		cause = why
+		gone, cancelCtx := context.WithCancel(context.Background())
+		cancelCtx()
+		_ = exec.Cancel(gone) // starts the stop and does not wait for it
+	}
 	for {
 		select {
 		case w := <-done:
-			<-drained
-			send(workerResult{kind: resultDone, result: w.res, err: w.err, cancelCause: cause, logs: closeLogs()})
+			finish(w)
 			return
 		case <-cancel:
 			cancel = nil // a nil channel is never ready: ask once
-			cause = artifact.CancelCauseRequested
-			gone, stop := context.WithCancel(context.Background())
-			stop()
-			_ = exec.Cancel(gone) // starts the stop and does not wait for it
+			stop(artifact.CancelCauseRequested)
+		case <-deadline:
+			deadline = nil
+			select {
+			case w := <-done: // Wait returned first: the deadline came too late
+				finish(w)
+				return
+			default:
+			}
+			stop(p.deadlineCause)
 		}
 	}
 }

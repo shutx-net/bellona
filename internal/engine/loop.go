@@ -424,17 +424,21 @@ const maxWorkspaceBytes = 4096
 //  3. the runtime is described, the first time (a created Run already has its
 //     description), and the manifest records this runtime for the role
 //     (ErrRuntimeMismatch);
-//  4. the frozen role definition is read and verified by its hash;
-//  5. the Attempt ID and, where the runtime assigns it, the session ID are drawn;
-//  6. the Attempt binding and the request are built from frozen sources only;
-//  7. AttemptScheduled and the binding file are committed: nothing is launched
+//  4. the limits are checked (limitsFor): an exhausted Run time, Phase time or
+//     retry limit refuses the launch (ErrLimitReached), and otherwise the
+//     deadline of the Attempt is computed;
+//  5. the frozen role definition is read and verified by its hash;
+//  6. the Attempt ID and, where the runtime assigns it, the session ID are drawn;
+//  7. the Attempt binding and the request are built from frozen sources only;
+//  8. AttemptScheduled and the binding file are committed: nothing is launched
 //     before the intent is durable;
-//  8. the three Turn logs are created, and a failure stops the Run handle;
-//  9. the data of the worker is registered;
-//  10. the worker starts.
+//  9. the three Turn logs are created, and a failure stops the Run handle;
+//  10. the data of the worker is registered and the deadline timer is started;
+//  11. the worker starts.
 //
-// Every refusal before step 7 leaves the Run directory, the journal and the state
-// as they were.
+// Every refusal before step 8 leaves the Run directory, the journal and the state
+// as they were, with one exception: a refusal for the Run time limit also suspends
+// the Run when the Run has no Attempt left (checkRunTime).
 func (l *loop) startAttempt(req request) reply {
 	spec := req.spec
 	switch {
@@ -467,6 +471,18 @@ func (l *loop) startAttempt(req request) reply {
 	timeouts, err := l.policy.TimeLimits()
 	if err != nil {
 		return reply{err: fmt.Errorf("%w: %s: %w", ErrInconsistentRun, domain.PolicyPath, err)}
+	}
+	// The limits of the Run are checked before anything is drawn or committed. The
+	// time is read once, so the Run, Phase and retry checks agree.
+	now := l.eng.clock()
+	cut, err := l.limitsFor(spec, timeouts, now)
+	if err != nil {
+		if r, ok := errors.AsType[*limitRefusal](err); ok && r.runTime {
+			// The refusal may be the moment that the Run has to stop: it blocks the
+			// Run when nothing runs any more.
+			l.checkRunTime(now)
+		}
+		return reply{err: err}
 	}
 	definition, err := l.roleDefinition(spec.Role)
 	if err != nil {
@@ -563,11 +579,162 @@ func (l *loop) startAttempt(req request) reply {
 		timeouts: areq.Timeouts,
 	}
 	l.active++
-	go runAttempt(l.workCtx, rt, workerParams{
+	params := workerParams{
 		runID: l.id, attemptID: id, sessionID: session, turn: turnNumber, request: areq,
 		stdout: logs.stdout, stderr: logs.stderr, events: logs.events, cancel: cancel,
-	}, l.results, l.done)
+	}
+	// The deadline timer starts only now that the launch cannot be refused or fail
+	// any more, so a refusal leaves no timer behind.
+	if cut.cause != "" {
+		params.deadline, params.deadlineCause = l.eng.after(cut.remaining), cut.cause
+	}
+	go runAttempt(l.workCtx, rt, params, l.results, l.done)
 	return reply{id: id}
+}
+
+// limitRefusal is the error of a launch that a limit refuses. It matches
+// ErrLimitReached and says which limit it is in its message. runTime marks the
+// refusal for the Run time limit, because that refusal can block the Run.
+type limitRefusal struct {
+	msg     string
+	runTime bool
+}
+
+func (e *limitRefusal) Error() string { return ErrLimitReached.Error() + ": " + e.msg }
+
+func (e *limitRefusal) Unwrap() error { return ErrLimitReached }
+
+// launchCut is the deadline of an Attempt that is about to start: the time that
+// remains until the smallest time limit that applies to it is used up, and which
+// limit it is. cause is empty when no time limit applies.
+type launchCut struct {
+	remaining time.Duration
+	cause     artifact.CancelCause
+}
+
+// runTimeLimit returns the Run time limit of the projected limits, execution.timeout
+// with the policy amendments applied, and 0 when the Run has none.
+func runTimeLimit(limits domain.Limits) (time.Duration, error) {
+	if limits.Timeout == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(limits.Timeout)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%w: the projected Run time limit %q is not a positive duration", ErrInconsistentRun, limits.Timeout)
+	}
+	return d, nil
+}
+
+// limitsFor checks, before a launch, the limits of the Run that bound an Attempt of
+// spec, at the time now, and computes the deadline of the Attempt (R-FSM-06,
+// R-BUD-01, R-PROC-02, R-PROC-03).
+//
+// The checks, in this order, refuse the launch with a *limitRefusal, which matches
+// ErrLimitReached and names the limit; the first is marked as the Run time refusal.
+// A limit is exhausted when the time used reaches it, or when the Attempts used
+// reach it:
+//
+//  1. the Run time: State.RunActiveTime against the Run limit of the projected
+//     limits, so that an amendment applies;
+//  2. the Phase time, for an Attempt that works for a Phase: State.PhaseActiveTime
+//     against execution.phaseTimeout of the frozen policy, which no amendment
+//     changes;
+//  3. for an Implementer, the retries: State.PhaseAttemptCount against 1 plus
+//     maxPhaseRetries of the projected limits.
+//
+// Otherwise the deadline is the smaller of the remaining Run time and the
+// remaining Phase time, with the Run limit named on a tie, measured at now. The
+// active time is a union of intervals, so the remaining Run time shrinks at
+// wall-clock rate however many Attempts run: Attempts that run in parallel get
+// deadlines that fall together and do not shorten one another. An Attempt that a
+// crash left Running is charged at most the Turn timeout of the policy.
+func (l *loop) limitsFor(spec AttemptSpec, tl config.TimeLimits, now time.Time) (launchCut, error) {
+	runLimit, err := runTimeLimit(l.state.Limits)
+	if err != nil {
+		return launchCut{}, err
+	}
+	var cut launchCut
+	if runLimit > 0 {
+		used := l.state.RunActiveTime(now, tl.Turn)
+		if used >= runLimit {
+			return launchCut{}, &limitRefusal{
+				msg:     fmt.Sprintf("the Run time limit of %s is reached (%s used)", runLimit, used),
+				runTime: true,
+			}
+		}
+		cut = launchCut{remaining: runLimit - used, cause: artifact.CancelCauseRunTimeLimit}
+	}
+	if !spec.Role.PhaseBound() || spec.PhaseID == "" {
+		return cut, nil
+	}
+	revision := l.state.Run.PlanRevision
+	if tl.Phase > 0 {
+		used := l.state.PhaseActiveTime(revision, spec.PhaseID, now, tl.Turn)
+		if used >= tl.Phase {
+			return launchCut{}, &limitRefusal{
+				msg: fmt.Sprintf("the Phase time limit of %s is reached for %s (%s used)", tl.Phase, spec.PhaseID, used),
+			}
+		}
+		if remaining := tl.Phase - used; cut.cause == "" || remaining < cut.remaining {
+			cut = launchCut{remaining: remaining, cause: artifact.CancelCausePhaseTimeLimit}
+		}
+	}
+	if spec.Role == domain.RoleImplementer {
+		attempts := l.state.PhaseAttemptCount(revision, spec.PhaseID, spec.Role)
+		if allowed := 1 + l.state.Limits.MaxPhaseRetries; attempts >= allowed {
+			return launchCut{}, &limitRefusal{msg: fmt.Sprintf(
+				"the retry limit is reached for %s: %d Implementer Attempts, maxPhaseRetries %d allows %d",
+				spec.PhaseID, attempts, l.state.Limits.MaxPhaseRetries, allowed)}
+		}
+	}
+	return cut, nil
+}
+
+// checkRunTime blocks the Run when its time limit is used up (SPEC §6.3, row
+// run-22): it commits RunSuspended to Blocked with the reason limit_reached, the
+// current state as the resume state and a detail that names the limit. It does so
+// only when
+//
+//   - the Run handle has not failed, and the Run is neither suspended nor terminal;
+//   - the Run has a time limit and RunActiveTime at now has reached it;
+//   - no worker of this handle is running, and the projected state has no Attempt
+//     in Scheduled, Running or Unknown. A Blocked Run has no agent process, and an
+//     Attempt of uncertain outcome (for example one that a crash left Running) may
+//     still have one: the reconciliation of M3 decides such a Run, so the Run is
+//     not blocked here.
+//
+// A rejected commit is logged by record. Nothing else changes the Run or a Phase:
+// the Phase and retry limits only refuse launches.
+func (l *loop) checkRunTime(now time.Time) {
+	if l.failed != nil || l.active > 0 {
+		return
+	}
+	from := l.state.Run.State
+	if from.Suspended() || from.Terminal() {
+		return
+	}
+	limit, err := runTimeLimit(l.state.Limits)
+	if err != nil {
+		l.eng.logger.Error("the Run time limit cannot be checked", "run", l.id, "error", err)
+		return
+	}
+	if limit == 0 || len(l.state.UncertainAttempts()) > 0 {
+		return
+	}
+	timeouts, err := l.policy.TimeLimits()
+	if err != nil {
+		l.eng.logger.Error("the Run time limit cannot be checked", "run", l.id, "error", err)
+		return
+	}
+	if l.state.RunActiveTime(now, timeouts.Turn) < limit {
+		return
+	}
+	l.record(domain.RunSuspended{
+		To:          domain.RunStateBlocked,
+		Reason:      domain.SuspendReasonLimitReached,
+		ResumeState: from,
+		Detail:      fmt.Sprintf("the Run time limit of %s is reached", limit),
+	})
 }
 
 // mayDelegate reports whether a role may start host subagents: only the Planner
@@ -803,6 +970,11 @@ func (l *loop) handleResult(res workerResult) {
 		l.record(domain.AttemptOutcomeUnknown{AttemptID: res.id})
 	case resultDone:
 		l.finishAttempt(res, work)
+	}
+	// A final result may have used up the Run time. The Run is blocked when this
+	// was its last execution.
+	if res.final() {
+		l.checkRunTime(l.eng.clock())
 	}
 }
 

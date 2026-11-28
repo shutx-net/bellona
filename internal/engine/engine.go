@@ -101,17 +101,67 @@
 // Run keeps the runtime it started with. StartAttempt refuses to launch with a
 // runtime that the manifest does not record for the role (ErrRuntimeMismatch).
 //
+// # Time and retry limits
+//
+// The engine enforces the limits that need no workflow driver (SPEC §6
+// invariant 8, §11.2, §14.2; R-FSM-06, R-BUD-01, R-PROC-02 to R-PROC-04):
+//
+//   - the Run time limit, execution.timeout with the policy amendments applied
+//     (State.Limits), and the Phase time limit, execution.phaseTimeout of the
+//     frozen policy, which an amendment cannot change;
+//   - the retry limit of a Phase, 1 + maxPhaseRetries Implementer Attempts per
+//     Phase of a Plan Revision (State.Limits), counted by
+//     projection.State.PhaseAttemptCount;
+//   - the Turn and startup timeouts, which the runtime enforces (R-PROC-02).
+//
+// Time is the active time of projection.State: the length of the union of the
+// intervals in which an Attempt may have a process running, so parallel Attempts
+// are not added up and idle time is not charged (R-PROC-03). The projection
+// reads no clock; the engine passes it the time of Options.Clock and the Turn
+// timeout, which also caps the interval of an Attempt that a crash left Running.
+//
+// StartAttempt checks the three limits before it commits anything. It refuses
+// the launch with an error that wraps ErrLimitReached and names the limit, and it
+// leaves the journal and the Run directory as they were (the one commit that can
+// follow a Run time refusal is the suspension below). A launched Attempt gets a
+// deadline: the smaller of the remaining Phase time and the remaining Run time,
+// measured when the Attempt is launched, as a timer of Options.After (a
+// parallel Attempt does not shorten it, because the remaining Run time shrinks at
+// wall-clock rate however many Attempts run). When the deadline fires and the
+// execution has not ended, the worker calls Execution.Cancel, so the stop is
+// staged like every other (R-PROC-04): the Attempt ends AttemptCancelled with the
+// cancel cause phase_time_limit or run_time_limit in its Turn record, the Run
+// limit winning a tie. A deadline that fires after the execution ended changes
+// nothing, and an earlier cancel cause (requested) is kept.
+//
+// When the Run time is exhausted and no execution of this handle is running, and
+// the projected state has no Attempt that is Scheduled, Running or Unknown, the
+// control loop suspends the Run: RunSuspended to Blocked with the reason
+// limit_reached (row run-22), after the last completion commit and when
+// StartAttempt refuses for the Run limit. An Attempt of uncertain outcome, for
+// example one that a crash left Running, prevents the suspension, because a
+// Blocked Run has no agent process (SPEC §6.3); the reconciliation of M3 decides
+// such a Run. A policy amendment of timeout or maxPhaseRetries, which the Run
+// accepts while it is Blocked, followed by RunResumed, lets StartAttempt launch
+// again, because the limits are read from the projected state.
+//
+// No other transition is decided here. An exhausted Phase time only refuses the
+// next launch for that Phase, and the Run continues: other Phases can still
+// start. These are seams for M3, whose driver moves a Phase to Recovering or
+// Failed when its retries or time are used up, blocks the Run with no_progress
+// when no Phase can make progress, and checks the replan limit; the projection
+// already counts replans.
+//
 // # Scope
 //
-// The engine decides no transition on its own. It commits what a caller
-// proposes in package tests and the outcome of the Attempts that it started.
-// It launches an Attempt in a caller-given workspace (AttemptSpec.Workspace), a
-// stand-in until M1b gives every role a Bellona-managed worktree. The Turn and
-// startup timeouts and the grace period reach the runtime in the request, from
-// the frozen policy. The Phase and Run time limits, the retry limit and the
-// Blocked suspension on an exhausted Run time are not enforced yet; the
-// workflow driver, condition guards, verification, worktrees, reconciliation
-// and the continuation of a Turn belong to M1b and later.
+// The engine decides no transition on its own, except the suspension on an
+// exhausted Run time above. It commits what a caller proposes in package tests
+// and the outcome of the Attempts that it started. It launches an Attempt in a
+// caller-given workspace (AttemptSpec.Workspace), a stand-in until M1b gives
+// every role a Bellona-managed worktree. The Turn and startup timeouts and the
+// grace period reach the runtime in the request, from the frozen policy. The
+// workflow driver, condition guards, verification, worktrees, reconciliation and
+// the continuation of a Turn belong to M1b and later.
 package engine
 
 import (
@@ -153,6 +203,12 @@ var (
 	// handle: it has ended, or the handle that launched it is gone. An Open
 	// never touches an Attempt that a crash left uncertain (invariant 11).
 	ErrAttemptNotRunning = errors.New("engine: the Attempt is not running")
+	// ErrLimitReached: StartAttempt refused to launch because a limit of the Run
+	// is exhausted: the Run time limit, the Phase time limit or the retry limit
+	// of the Phase. The error names the limit. Nothing was launched, and the
+	// refusal commits nothing, except that a Run whose time is used up and that
+	// has no Attempt left is suspended as Blocked (see the package documentation).
+	ErrLimitReached = errors.New("engine: a limit of the Run is reached")
 	// ErrNoOutputContract: the role has no output contract in M0. Only the
 	// Implementer has one; plans, reviews and decisions arrive in M2 and M3.
 	ErrNoOutputContract = errors.New("engine: the role has no output contract")
@@ -190,10 +246,18 @@ type Options struct {
 	// runtime fails validation at Create, and a role without a runtime setting
 	// uses this one. The resolution is frozen in the manifest of the Run.
 	Runtime agent.Runtime
-	// Clock gives the time of events. The default is time.Now. It is called
-	// from the control loop of each open Run, so it must be safe for
-	// concurrent use when several Runs are open.
+	// Clock gives the time of events and the time that the limits are measured
+	// at. The default is time.Now. It is called from the control loop of each
+	// open Run, so it must be safe for concurrent use when several Runs are open.
 	Clock func() time.Time
+	// After starts the deadline timers of the Phase and Run time limits: it
+	// returns a channel that receives once, d after the call. The default is
+	// time.After. With Clock it is the whole notion of time of the engine, and
+	// nothing else in it reads a clock or waits, so a test passes the Now and
+	// After of one fake clock and no test sleeps. It is called from the control
+	// loop of each open Run with a positive d, so it must be safe for concurrent
+	// use when several Runs are open.
+	After func(d time.Duration) <-chan time.Time
 	// Rand is the source of Run, Attempt and session IDs. The default is
 	// crypto/rand.Reader. The engine serializes the reads, so a source that is
 	// not safe for concurrent use is fine.
@@ -225,6 +289,7 @@ type Engine struct {
 	stateRoot string
 	runtime   agent.Runtime
 	clock     func() time.Time
+	after     func(time.Duration) <-chan time.Time
 	rand      io.Reader
 	logger    *slog.Logger
 	faults    storage.FaultInjector
@@ -244,6 +309,7 @@ func New(opts Options) (*Engine, error) {
 		stateRoot:         filepath.Clean(opts.StateRoot),
 		runtime:           opts.Runtime,
 		clock:             opts.Clock,
+		after:             opts.After,
 		rand:              opts.Rand,
 		logger:            opts.Logger,
 		faults:            opts.Faults,
@@ -254,6 +320,9 @@ func New(opts Options) (*Engine, error) {
 	}
 	if e.clock == nil {
 		e.clock = time.Now
+	}
+	if e.after == nil {
+		e.after = time.After
 	}
 	if e.rand == nil {
 		e.rand = rand.Reader
