@@ -69,7 +69,7 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
 | `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
-| `internal/archtest` | Architecture tests |
+| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the dependency matrix, purity, host option literals, adapter file writes, deletion, no `//nolint` for `depguard` or `forbidigo`) |
 | `cmd/bellona` | The command line; `version` only until M1b adds `run` |
 
 Packages import only what is listed here (each also imports the standard library):
@@ -87,13 +87,19 @@ Packages import only what is listed here (each also imports the standard library
   `strictjson`, `roles` and `version`
 - `cmd/bellona` imports `domain`, `fsm` and `version`
 
+Three more import rules hold for the whole module, as `depguard` rules in `.golangci.json`: only `internal/engine`
+imports `internal/storage` (`storage-importers`), only `_test.go` files import `internal/testutil/...` and
+`internal/runtime/fake` (`test-only`), and `internal/agent` and `internal/runtime/fake` import neither `os/exec` nor
+`syscall` (`starts-no-process`).
+
 `internal/archtest/arch_test.go` holds the authoritative matrix. Whoever adds a package or a new import must
 update it deliberately; the test fails for a package that is not listed.
 
 ## Rules
 
-- Standard library only: no third-party module, and no `encoding/json` v1. Write documentation, comments and
-  messages in English; `gosmopolitan` rejects string literals in non-Latin scripts and `time.Local` in non-test
+- Standard library only: no third-party module, and no `encoding/json` v1. The `depguard` rules `stdlib-or-module` and
+  `no-json-v1` of `.golangci.json` enforce the imports, and `internal/archtest` rejects a `require` in `go.mod`.
+  Write documentation, comments and messages in English; `gosmopolitan` rejects string literals in non-Latin scripts and `time.Local` in non-test
   code, `asciicheck` rejects non-ASCII identifiers, `bidichk` rejects bidirectional control characters and
   `misspell` checks the spelling.
 - Contracts follow the strict JSON conventions: decode and encode them with `internal/strictjson`; a member is
@@ -121,6 +127,13 @@ update it deliberately; the test fails for a package that is not listed.
   comments, so the reason for every configuration-level choice is recorded here.
   - A suppression is `//nolint:<linter> // <reason>` on the reported line. `nolintlint` rejects a directive that
     names no linter, gives no reason or suppresses nothing. Fix the code instead where behaviour does not change.
+  - A `//nolint` never names `depguard`, `forbidigo` or `all`, and is never bare (`internal/archtest` rejects it): an
+    architecture rule changes only through `.golangci.json`.
+  - `depguard` patterns are anchored: an entry for a package ends in `$` (exact) or is written as both `<pkg>$` and
+    `<pkg>/` (the package and its subtree), because a bare prefix also matches look-alikes such as
+    `internal/storagex` and `encoding/json` without `$` would ban `encoding/json/v2`. A `files` glob is `$all` or
+    starts with `${base-path}/`, because a relative glob silently matches nothing. `starts-no-process` bans the
+    imports only; `os.StartProcess` is not covered.
   - `gosec` rule G104 is off: `errcheck` owns unchecked errors.
   - `gosec` is off for `_test.go` files and `internal/testutil`: they hold code that only tests run (fixtures under
     `t.TempDir()`, helper processes).

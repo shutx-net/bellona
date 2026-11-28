@@ -4,7 +4,10 @@
 // it is applied to the real tree. The rules keep the dependency direction of
 // the packages, the purity of the packages that replay depends on, the
 // separation of the core from command-line I/O, and the promise that
-// Bellona never deletes or truncates user data on its own.
+// Bellona never deletes or truncates user data on its own. Import bans that
+// depguard can express live in .golangci.json; this file keeps the rules that
+// a stock linter cannot express, and it forbids silencing the architecture
+// linters with a directive in a comment.
 package archtest
 
 import (
@@ -35,7 +38,9 @@ import (
 // adds a package decides its place in the layering and records it here.
 //
 // internal/engine is the only non-test importer of internal/storage, so only
-// the engine can commit events or write artifacts (R-FSM-03, R-PER-03).
+// the engine can commit events or write artifacts (R-FSM-03, R-PER-03). The
+// depguard rule storage-importers in .golangci.json enforces that module-wide,
+// outside internal/, cmd/ and roles/ as well.
 var dependencyMatrix = map[string][]string{
 	"internal/strictjson": {},
 	"internal/domain":     {"internal/strictjson"},
@@ -68,9 +73,6 @@ var dependencyMatrix = map[string][]string{
 // managedTrees are the top-level directories whose packages must appear in
 // the dependency matrix.
 var managedTrees = []string{"internal", "cmd", "roles"}
-
-// testOnlyPackages may be imported by _test.go files only.
-var testOnlyPackages = []string{"internal/testutil", "internal/runtime/fake"}
 
 // purePackages are the packages that state reconstruction depends on. They do
 // no I/O, read no clock and draw no randomness (R-PER-06).
@@ -221,7 +223,7 @@ func loadModule(root string) ([]goFile, error) {
 			return err
 		}
 		fset := token.NewFileSet()
-		af, err := parser.ParseFile(fset, rel, src, 0)
+		af, err := parser.ParseFile(fset, rel, src, parser.ParseComments)
 		if err != nil {
 			return err
 		}
@@ -274,11 +276,6 @@ func moduleRel(importPath, modulePath string) (string, bool) {
 		return strings.TrimPrefix(importPath, modulePath+"/"), true
 	}
 	return "", false
-}
-
-func isStdlib(importPath string) bool {
-	first, _, _ := strings.Cut(importPath, "/")
-	return !strings.Contains(first, ".")
 }
 
 func inTree(dir, tree string) bool { return dir == tree || strings.HasPrefix(dir, tree+"/") }
@@ -364,37 +361,6 @@ func ruleNoRequire(goMod string) []string {
 	return out
 }
 
-// ruleNoJSONv1: encoding/json (v1) is imported nowhere in the module, test
-// files included. Contracts use encoding/json/v2 and encoding/json/jsontext
-// through internal/strictjson (R-ART-01).
-func ruleNoJSONv1(files []goFile) []string {
-	var out []string
-	for _, f := range files {
-		for _, spec := range f.File.Imports {
-			if importPath(spec) == "encoding/json" {
-				out = append(out, fmt.Sprintf("%s: encoding/json (v1) is not used; use encoding/json/v2 and encoding/json/jsontext, through internal/strictjson for contracts", f.pos(spec)))
-			}
-		}
-	}
-	return out
-}
-
-// ruleStdlibOrModule (R-TECH-01): every import of every file, test files
-// included, is a standard-library package or lies inside the module.
-func ruleStdlibOrModule(files []goFile, modPath string) []string {
-	var out []string
-	for _, f := range files {
-		for _, spec := range f.File.Imports {
-			p := importPath(spec)
-			if _, inside := moduleRel(p, modPath); inside || isStdlib(p) {
-				continue
-			}
-			out = append(out, fmt.Sprintf("%s: import %q is neither standard library nor inside the module", f.pos(spec), p))
-		}
-	}
-	return out
-}
-
 // ruleDependencyMatrix: every package under internal/, cmd/ and roles/ is in
 // the matrix, and its non-test files import only the module packages that the
 // matrix allows.
@@ -418,37 +384,6 @@ func ruleDependencyMatrix(files []goFile, modPath string, matrix map[string][]st
 			rel, inside := moduleRel(importPath(spec), modPath)
 			if inside && !slices.Contains(allowed, rel) {
 				out = append(out, fmt.Sprintf("%s: %s must not import %s (allowed: %s)", f.pos(spec), f.Dir, rel, strings.Join(allowed, ", ")))
-			}
-		}
-	}
-	return out
-}
-
-// ruleStorageImporters (R-FSM-03): internal/storage is imported by no
-// non-test file except those of internal/engine.
-func ruleStorageImporters(files []goFile, modPath string) []string {
-	var out []string
-	for _, f := range nonTest(files) {
-		if inTree(f.Dir, "internal/engine") || inTree(f.Dir, "internal/storage") {
-			continue
-		}
-		for _, spec := range f.File.Imports {
-			if rel, inside := moduleRel(importPath(spec), modPath); inside && inTree(rel, "internal/storage") {
-				out = append(out, fmt.Sprintf("%s: only internal/engine may import internal/storage, so that only the engine can commit events and write artifacts", f.pos(spec)))
-			}
-		}
-	}
-	return out
-}
-
-// ruleTestOnlyImports: internal/testutil/... and internal/runtime/fake are
-// imported by _test.go files only.
-func ruleTestOnlyImports(files []goFile, modPath string) []string {
-	var out []string
-	for _, f := range nonTest(files) {
-		for _, spec := range f.File.Imports {
-			if rel, inside := moduleRel(importPath(spec), modPath); inside && inAnyTree(rel, testOnlyPackages) {
-				out = append(out, fmt.Sprintf("%s: %s may be imported by _test.go files only", f.pos(spec), rel))
 			}
 		}
 	}
@@ -586,6 +521,80 @@ func ruleNoDeletion(files []goFile) []string {
 	return out
 }
 
+// architectureLinters are the linters that carry architecture rules in
+// .golangci.json. A directive that silences one of them would turn off such a
+// rule at one site, which this test never allowed.
+var architectureLinters = []string{"depguard", "forbidigo"}
+
+// lintDirective reads a line comment as a nolint directive, generously, and
+// returns the names in its list of linters, in lower case. ok is false when
+// the comment is not a directive: once the leading slashes and spaces are
+// removed, the text must start with the word nolint, in any case, and then
+// have a space, a colon or its end. A colon starts the list, which runs up to
+// the next double slash and holds names separated by commas or white space.
+func lintDirective(text string) (names []string, ok bool) {
+	if !strings.HasPrefix(text, "//") {
+		return nil, false
+	}
+	const word = "nolint"
+	body := strings.TrimLeft(text, "/ ")
+	if len(body) < len(word) || !strings.EqualFold(body[:len(word)], word) {
+		return nil, false
+	}
+	rest := body[len(word):]
+	if rest != "" && rest[0] != ' ' && rest[0] != ':' {
+		return nil, false
+	}
+	list, hasList := strings.CutPrefix(rest, ":")
+	if !hasList {
+		return nil, true
+	}
+	list, _, _ = strings.Cut(list, "//")
+	for _, name := range strings.Fields(strings.ReplaceAll(list, ",", " ")) {
+		names = append(names, strings.ToLower(name))
+	}
+	return names, true
+}
+
+// silencesArchitecture reports whether a directive with the given names
+// silences an architecture linter: it has no names, so it silences every
+// linter, or a name contains the name of an architecture linter, or a name
+// starts with all. The rule is deliberately stricter than golangci-lint 2.15.0,
+// which does not read every one of these comments as a directive for such a
+// linter: it splits the list at commas only, compares the directive word and
+// the names exactly, and reads only a name that starts with all as all. A
+// later version that parses directives more leniently must not reopen the
+// bypass, and no such comment exists in the tree.
+func silencesArchitecture(names []string) bool {
+	return len(names) == 0 || slices.ContainsFunc(names, func(n string) bool {
+		return strings.HasPrefix(n, "all") ||
+			slices.ContainsFunc(architectureLinters, func(l string) bool { return strings.Contains(n, l) })
+	})
+}
+
+// ruleNoLintBypass: no comment of any Go file, test files included, is a
+// directive that silences an architecture linter. golangci-lint honours such
+// a directive and its linter nolintlint accepts it, so without this rule one
+// comment would silence a rule that this test never let anyone silence.
+// Change .golangci.json deliberately instead.
+func ruleNoLintBypass(files []goFile) []string {
+	var out []string
+	for _, f := range files {
+		for _, cg := range f.File.Comments {
+			for _, c := range cg.List {
+				names, ok := lintDirective(c.Text)
+				if !ok {
+					continue
+				}
+				if silencesArchitecture(names) {
+					out = append(out, fmt.Sprintf("%s: %s silences an architecture rule; change .golangci.json deliberately instead", f.pos(c), c.Text))
+				}
+			}
+		}
+	}
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // The architecture test on the real tree
 // ---------------------------------------------------------------------------
@@ -615,11 +624,8 @@ func TestArchitecture(t *testing.T) {
 		run  func() []string
 	}{
 		{"R-TECH-01 go.mod has no require directive", func() []string { return ruleNoRequire(string(goMod)) }},
-		{"R-TECH-01 imports are standard library or module-internal", func() []string { return ruleStdlibOrModule(files, modPath) }},
-		{"R-ART-01 no encoding/json v1", func() []string { return ruleNoJSONv1(files) }},
 		{"dependency matrix", func() []string { return ruleDependencyMatrix(files, modPath, dependencyMatrix) }},
-		{"R-FSM-03 only the engine imports storage", func() []string { return ruleStorageImporters(files, modPath) }},
-		{"test-only packages", func() []string { return ruleTestOnlyImports(files, modPath) }},
+		{"no nolint for the architecture linters", func() []string { return ruleNoLintBypass(files) }},
 		{"R-PER-06 purity", func() []string { return rulePurity(files) }},
 		{"R-CLI-04 no CLI I/O in internal", func() []string { return ruleNoCLIIO(files) }},
 		{"R-RUN-01 no host option literals in the core", func() []string { return ruleNoHostOptionLiterals(files) }},
@@ -645,7 +651,7 @@ const testModule = "example.com/bellona"
 func synth(t *testing.T, name, src string) goFile {
 	t.Helper()
 	fset := token.NewFileSet()
-	af, err := parser.ParseFile(fset, name, src, 0)
+	af, err := parser.ParseFile(fset, name, src, parser.ParseComments)
 	if err != nil {
 		t.Fatalf("parse %s: %v", name, err)
 	}
@@ -677,47 +683,6 @@ func TestRuleNoRequire(t *testing.T) {
 	wantViolations(t, ruleNoRequire("module example.com/m\n\nrequire (\n\texample.com/x v1.0.0\n)\n"), 1, "go.mod:3")
 	wantViolations(t, ruleNoRequire("module m\nrequire(\n\texample.com/x v1\n)\n"), 1, "go.mod:2")
 	wantViolations(t, ruleNoRequire("module m\n\trequire example.com/x v1 // indirect\n"), 1)
-}
-
-func TestRuleStdlibOrModule(t *testing.T) {
-	clean := synth(t, "internal/a/a.go", `package a
-import (
-	"fmt"
-	"encoding/json/v2"
-	"example.com/bellona/internal/b"
-	"example.com/bellona"
-)`)
-	wantViolations(t, ruleStdlibOrModule([]goFile{clean}, testModule), 0)
-
-	thirdParty := synth(t, "internal/a/b.go", `package a
-import "github.com/spf13/cobra"`)
-	wantViolations(t, ruleStdlibOrModule([]goFile{thirdParty}, testModule), 1, "github.com/spf13/cobra")
-
-	inTest := synth(t, "internal/a/c_test.go", `package a
-import _ "golang.org/x/sys/unix"`)
-	wantViolations(t, ruleStdlibOrModule([]goFile{inTest}, testModule), 1, "golang.org/x/sys/unix")
-
-	// A path that merely starts like the module path is outside it.
-	lookalike := synth(t, "internal/a/d.go", `package a
-import "example.com/bellona-evil/x"`)
-	wantViolations(t, ruleStdlibOrModule([]goFile{lookalike}, testModule), 1)
-}
-
-func TestRuleNoJSONv1(t *testing.T) {
-	v1 := synth(t, "internal/a/a.go", `package a
-import "encoding/json"`)
-	wantViolations(t, ruleNoJSONv1([]goFile{v1}), 1, `encoding/json (v1)`)
-	renamed := synth(t, "internal/a/b_test.go", `package a
-import j "encoding/json"`)
-	wantViolations(t, ruleNoJSONv1([]goFile{renamed}), 1)
-
-	v2 := synth(t, "internal/a/c.go", `package a
-import (
-	"encoding/json/jsontext"
-	"encoding/json/v2"
-	"encoding/hex"
-)`)
-	wantViolations(t, ruleNoJSONv1([]goFile{v2}), 0)
 }
 
 func TestRuleDependencyMatrix(t *testing.T) {
@@ -763,40 +728,6 @@ import "example.com/bellona/internal/high"`),
 	root := []goFile{synth(t, "internal/low/low.go", `package low
 import _ "example.com/bellona"`)}
 	wantViolations(t, ruleDependencyMatrix(root, testModule, matrix), 1)
-}
-
-func TestRuleStorageImporters(t *testing.T) {
-	const storageImport = `package p
-import "example.com/bellona/internal/storage"`
-	for _, name := range []string{"internal/engine/engine.go", "internal/engine/sub/x.go", "internal/storage/other.go", "internal/engine/e_test.go", "internal/config/c_test.go"} {
-		wantViolations(t, ruleStorageImporters([]goFile{synth(t, name, storageImport)}, testModule), 0)
-	}
-	for _, name := range []string{"internal/projection/p.go", "cmd/bellona/main.go", "tools/x/x.go", "internal/manifest/m.go"} {
-		wantViolations(t, ruleStorageImporters([]goFile{synth(t, name, storageImport)}, testModule), 1, "only internal/engine may import internal/storage")
-	}
-	nested := synth(t, "internal/config/c.go", `package config
-import "example.com/bellona/internal/storage/sub"`)
-	wantViolations(t, ruleStorageImporters([]goFile{nested}, testModule), 1)
-}
-
-func TestRuleTestOnlyImports(t *testing.T) {
-	prod := synth(t, "internal/engine/engine.go", `package engine
-import (
-	"example.com/bellona/internal/testutil/gitrepo"
-	"example.com/bellona/internal/runtime/fake"
-)`)
-	wantViolations(t, ruleTestOnlyImports([]goFile{prod}, testModule), 2, "internal/testutil/gitrepo", "internal/runtime/fake")
-
-	inTest := synth(t, "internal/engine/engine_test.go", `package engine_test
-import (
-	"example.com/bellona/internal/testutil/gitrepo"
-	"example.com/bellona/internal/runtime/fake"
-)`)
-	wantViolations(t, ruleTestOnlyImports([]goFile{inTest}, testModule), 0)
-
-	other := synth(t, "internal/agent/agent.go", `package agent
-import "example.com/bellona/internal/runtime"`)
-	wantViolations(t, ruleTestOnlyImports([]goFile{other}, testModule), 0)
 }
 
 func TestRulePurity(t *testing.T) {
@@ -1043,6 +974,57 @@ func TestRuleNoDeletion(t *testing.T) {
 	}
 }
 
+func TestRuleNoLintBypass(t *testing.T) {
+	for _, src := range []string{
+		"package p\nimport _ \"encoding/json\" //nolint:depguard // because",
+		"package p\nvar a = 1 //nolint:forbidigo // because",
+		"package p\nvar a = 1 //nolint:errcheck,depguard // because",
+		"package p\nvar a = 1 //nolint:all // because",
+		"package p\nvar a = 1 //nolint // because",
+		"package p\nvar a = 1 // nolint:depguard // because",
+		// golangci-lint ignores the case of a linter name, the space around it
+		// and extra slashes before the directive, so each of these silences
+		// depguard with no other finding.
+		"package p\nvar a = 1 //nolint:Depguard // because",
+		"package p\nvar a = 1 //nolint:DEPGUARD // because",
+		"package p\nvar a = 1 //nolint:ALL // because",
+		"package p\nvar a = 1 //nolint:errcheck, depguard // because",
+		"package p\nvar a = 1 //nolint: depguard // because",
+		"package p\nvar a = 1 ///nolint:depguard // because",
+		"package p\nvar a = 1 // //nolint:depguard // because",
+		"//nolint:errcheck, DepGuard // because\npackage p",
+		// A name that starts with all counts as all.
+		"package p\nvar a = 1 //nolint:allx // because",
+		"package p\nvar a = 1 //nolint:all because",
+		// The rule is deliberately stricter than golangci-lint 2.15.0, which
+		// keeps depguard active for each of these: a later version could read
+		// them as a directive for depguard.
+		"package p\nvar a = 1 //nolint:depguard because",
+		"package p\nvar a = 1 //nolint:errcheck,depguard because",
+		"package p\nvar a = 1 //nolint:depguardx // because",
+		"package p\nvar a = 1 //nolint:forbidigo-x // because",
+		"package p\nvar a = 1 //NOLINT:depguard // because",
+		"package p\nvar a = 1 //Nolint:forbidigo // because",
+		"package p\nvar a = 1 //nolint: // because",
+		"package p\nvar a = 1 //nolint:ALLx // because",
+	} {
+		wantViolations(t, ruleNoLintBypass([]goFile{synth(t, "internal/a/a_test.go", src)}), 1, "architecture rule")
+	}
+	for _, src := range []string{
+		"package p\nvar a = 1 //nolint:errcheck // because",
+		"package p\nvar a = 1 //nolint:gosec,errcheck // because",
+		"package p\nvar a = 1 //nolint:gosec, errcheck // because",
+		"package p\nvar a = 1 //nolint:errcheck // because depguard is not meant here",
+		"package p\n// The rule mentions nolint:depguard in prose only.\nvar a = 1",
+		// A block comment is no directive, and a directive starts its comment.
+		"package p\nvar a = 1 /* nolint:depguard */",
+		"package p\nvar a = 1 // because //nolint:depguard",
+		"package p\nvar a = 1 //nolintx:depguard",
+	} {
+		wantViolations(t, ruleNoLintBypass([]goFile{synth(t, "internal/a/a.go", src)}), 0)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Unit tests of the loader and of the matrix
 // ---------------------------------------------------------------------------
@@ -1182,7 +1164,7 @@ func TestMatrixLetsOnlyTheEngineImportStorage(t *testing.T) {
 	}
 }
 
-func TestPureAndTestOnlyPackagesAreInTheMatrix(t *testing.T) {
+func TestPurePackagesAreInTheMatrix(t *testing.T) {
 	for _, pkg := range purePackages {
 		if _, ok := dependencyMatrix[pkg]; !ok {
 			t.Errorf("pure package %s is not in the matrix", pkg)
@@ -1191,15 +1173,6 @@ func TestPureAndTestOnlyPackagesAreInTheMatrix(t *testing.T) {
 		for _, dep := range dependencyMatrix[pkg] {
 			if !slices.Contains(purePackages, dep) {
 				t.Errorf("pure package %s depends on %s, which is not pure", pkg, dep)
-			}
-		}
-	}
-	for _, pkg := range testOnlyPackages {
-		for other, deps := range dependencyMatrix {
-			for _, dep := range deps {
-				if inTree(dep, pkg) {
-					t.Errorf("%s lists the test-only package %s as an allowed import", other, dep)
-				}
 			}
 		}
 	}

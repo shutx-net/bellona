@@ -8,6 +8,7 @@
     "enable": [
       "asciicheck",
       "bidichk",
+      "depguard",
       "errcheck",
       "errorlint",
       "gocritic",
@@ -72,6 +73,91 @@
       },
       "usetesting": {
         "os-temp-dir": true
+      },
+      "depguard": {
+        "rules": {
+          "no-json-v1": {
+            "files": [
+              "$all"
+            ],
+            "deny": [
+              {
+                "pkg": "encoding/json$",
+                "desc": "encoding/json (v1) is not used; use encoding/json/v2 and encoding/json/jsontext, through internal/strictjson for contracts (R-ART-01)"
+              }
+            ]
+          },
+          "stdlib-or-module": {
+            "files": [
+              "$all"
+            ],
+            "list-mode": "strict",
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona$",
+              "github.com/shutx-net/bellona/"
+            ]
+          },
+          "storage-importers": {
+            "files": [
+              "$all",
+              "!$test",
+              "!${base-path}/internal/engine/**",
+              "!${base-path}/internal/storage/**"
+            ],
+            "deny": [
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/storage$",
+                "desc": "only internal/engine may import internal/storage, so that only the engine commits events and writes artifacts (R-FSM-03)"
+              },
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/storage/",
+                "desc": "only internal/engine may import internal/storage, so that only the engine commits events and writes artifacts (R-FSM-03)"
+              }
+            ]
+          },
+          "test-only": {
+            "files": [
+              "$all",
+              "!$test"
+            ],
+            "deny": [
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/testutil$",
+                "desc": "only _test.go files may import internal/testutil/... and internal/runtime/fake"
+              },
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/testutil/",
+                "desc": "only _test.go files may import internal/testutil/... and internal/runtime/fake"
+              },
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/runtime/fake$",
+                "desc": "only _test.go files may import internal/testutil/... and internal/runtime/fake"
+              },
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/runtime/fake/",
+                "desc": "only _test.go files may import internal/testutil/... and internal/runtime/fake"
+              }
+            ]
+          },
+          "starts-no-process": {
+            "files": [
+              "${base-path}/internal/agent/**",
+              "${base-path}/internal/runtime/fake/**",
+              "!$test"
+            ],
+            "deny": [
+              {
+                "pkg": "os/exec$",
+                "desc": "internal/agent and internal/runtime/fake start no process"
+              },
+              {
+                "pkg": "syscall$",
+                "desc": "internal/agent and internal/runtime/fake start no process"
+              }
+            ]
+          }
+        }
       }
     },
     "exclusions": {
