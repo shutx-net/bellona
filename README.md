@@ -29,4 +29,13 @@ Go and the other tools come from the Nix flake. Run the tests with:
 nix develop --command go test -race ./...
 ```
 
+Lint the tree with golangci-lint; the tree must report `0 issues.`:
+
+```sh
+nix develop --command golangci-lint run ./...
+```
+
+[AGENTS.md](AGENTS.md) lists the other checks that CI runs (formatting, `go vet`, the requirements index and
+`govulncheck`).
+
 In a checkout where `flake.nix` is not yet tracked by Git, use `nix develop path:. --command ...` instead.

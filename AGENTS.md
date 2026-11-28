@@ -38,8 +38,15 @@ nix develop --command go build ./cmd/bellona                         # writes ./
 nix develop --command env BELLONA_REAL_CLAUDE=1 go test -run TestRealClaudeCode -v ./internal/engine/   # the real CLI: not run in CI, only the maintainer runs it
 ```
 
-CI (`.github/workflows/ci.yml`) runs the first four on every pull request and every push to `main`. It installs
-Go with `actions/setup-go` from `go.mod` instead of using Nix.
+CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`. The `check` job runs gofmt,
+`go vet`, the race tests and the requirements index (the first four commands), the `lint` job runs
+`golangci-lint config verify` and `golangci-lint run ./...`, and the `vulncheck` job runs `govulncheck ./...`. CI
+installs Go with `actions/setup-go` from `go.mod` instead of using Nix, and builds golangci-lint and govulncheck with
+`go install pkg@version`, which needs no third-party action and leaves `go.mod` unchanged. Their versions are named
+once, in the `env` of `ci.yml`, and must be the ones that `flake.lock` gives the dev shell (`golangci-lint version` and
+`govulncheck -version` print them without the leading `v`): bump both together. The module has no dependency, so every
+finding of `govulncheck` is in the Go standard library, and raising the Go version in `go.mod` and `flake.lock` fixes
+it.
 
 The last command starts the real Claude Code CLI once, through the adapter and the engine. It spends subscription
 quota and writes session data under `~/.claude/projects`, so only the maintainer runs it, once, with explicit consent;
@@ -191,6 +198,10 @@ engine, and a pure package that depends on an impure one.
     linted. The module has none, and `internal/archtest` still parses every file.
   - The issue caps are off (`max-issues-per-linter` and `max-same-issues` are 0), so a run reports every finding,
     and `exclusions.warn-unused` reports an exclusion rule that no longer matches anything.
+  - CI runs `golangci-lint config verify` and `golangci-lint run ./...` with no flag and no second configuration file:
+    `internal/archtest` reads only `.golangci.json`, so a `--config` or a `--tests=false` in `ci.yml` would change what
+    is linted where it cannot see it. `config verify` is there because `run` silently ignores a spelling it does not
+    know.
 
 ## Contract versions
 
