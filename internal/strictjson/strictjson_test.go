@@ -125,7 +125,7 @@ func TestDecodeRejects(t *testing.T) {
 				t.Fatalf("Decode(%q) error = %v, want %v", tt.input, err, tt.want)
 			}
 			for _, other := range []error{ErrInvalidJSON, ErrTrailingData, ErrDuplicateMember, ErrUnknownMember, ErrMissingMember, ErrNull, ErrInvalidValue} {
-				if other != tt.want && errors.Is(err, other) {
+				if other != tt.want && errors.Is(err, other) { //nolint:errorlint // compares two sentinel values, not a returned error
 					t.Errorf("Decode(%q) error %v also matches %v", tt.input, err, other)
 				}
 			}
@@ -501,7 +501,7 @@ type (
 		A string `json:",omitzero"`
 	}
 	violEmbedded   struct{ child }
-	violUnexported struct{ a string }
+	violUnexported struct{ a string } //nolint:unused // fixture that CheckContractType must reject; it is unused on purpose
 	violOmitEmpty  struct {
 		A string `json:"a,omitempty"`
 	}
@@ -528,7 +528,7 @@ type (
 	}
 )
 
-func (violUnexported) unused() string { return "" }
+func (violUnexported) unused() string { return "" } //nolint:unused // fixture that CheckContractType must reject; it is unused on purpose
 
 type recursive struct {
 	Name string      `json:"name"`
@@ -582,7 +582,7 @@ func TestCheckContractTypeListsEveryViolation(t *testing.T) {
 		A string `json:"a,omitempty"`
 		B *child `json:"b"`
 		C string
-		d string
+		d string //nolint:unused // fixture that CheckContractType must reject; it is unused on purpose
 	}
 	err := CheckContractType(reflect.TypeFor[many]())
 	if err == nil {

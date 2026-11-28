@@ -194,7 +194,7 @@ func TestCreateRunLayoutAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer s.Close() //nolint:errcheck // deferred cleanup at the end of the test; the test asserts on the files, and a close error loses nothing
 	if s.RunID() != testRunID || s.Dir() != dir {
 		t.Errorf("RunID %q, Dir %q", s.RunID(), s.Dir())
 	}
@@ -293,7 +293,9 @@ func TestOpenRunErrors(t *testing.T) {
 	t.Run("trailing slash", func(t *testing.T) {
 		s := newStore(t, Options{})
 		dir := s.Dir()
-		s.Close()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 		s2 := reopen(t, dir+"/", Options{})
 		if s2.RunID() != testRunID {
 			t.Errorf("RunID %q", s2.RunID())
@@ -349,7 +351,9 @@ func TestOpenRunMissingJournalIsNotExist(t *testing.T) {
 		s := newStore(t, Options{})
 		dir := s.Dir()
 		appendAll(t, s, 2)
-		s.Close()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Remove(filepath.Join(dir, domain.EventsPath)); err != nil {
 			t.Fatal(err)
 		}
@@ -373,7 +377,9 @@ func TestOpenRunSymlinkedOwnedFiles(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newStore(t, Options{})
 			dir := s.Dir()
-			s.Close()
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
 			other := filepath.Join(t.TempDir(), "other")
 			mustWrite(t, other, nil)
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
@@ -402,7 +408,9 @@ func TestOpenRunSymlinkedOwnedFiles(t *testing.T) {
 func TestOpenRunNonRegularOwnedFile(t *testing.T) {
 	s := newStore(t, Options{})
 	dir := s.Dir()
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	p := filepath.Join(dir, domain.EventsPath)
 	if err := os.Remove(p); err != nil {
 		t.Fatal(err)
@@ -438,7 +446,9 @@ func TestLockSecondOpenInSameProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenRun after Abandon: %v", err)
 	}
-	s3.Close()
+	if err := s3.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // lockHelperEnv carries the Run directory to the child process of
@@ -456,7 +466,7 @@ func TestLockHelperProcess(t *testing.T) {
 	switch {
 	case err == nil:
 		fmt.Println("LOCK-HELPER-RESULT: acquired")
-		s.Close()
+		s.Close() //nolint:errcheck // helper process: it reports through the printed result and its exit code
 	case errors.Is(err, ErrLocked):
 		fmt.Println("LOCK-HELPER-RESULT: locked")
 	default:

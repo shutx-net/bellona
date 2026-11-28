@@ -91,7 +91,7 @@ func TestPropertyRandomEvents(t *testing.T) {
 			unwalked = append(unwalked, k)
 		}
 	}
-	slices.SortFunc(unwalked, func(a, b oracleKey) int { return cmpKeys(a, b) })
+	slices.SortFunc(unwalked, cmpKeys)
 	if share := float64(walked) / float64(len(o.fixed)); share < 0.85 {
 		t.Errorf("only %d of %d (event, from, to) edges were walked; missing %v", walked, len(o.fixed), unwalked)
 	}

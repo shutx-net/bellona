@@ -70,7 +70,7 @@ func TestDefinitionsReturnFreshCopies(t *testing.T) {
 }
 
 func TestValidateRoleDefinitionsRejects(t *testing.T) {
-	good := func() []domain.RoleDefinition { return Definitions() }
+	good := Definitions
 	tests := []struct {
 		name   string
 		mutate func([]domain.RoleDefinition) []domain.RoleDefinition

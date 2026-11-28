@@ -202,7 +202,7 @@ func (l launch) start(t *testing.T) *host {
 		t.Fatalf("start the stub: %v", err)
 	}
 	go func() {
-		cmd.Wait()
+		cmd.Wait() //nolint:errcheck // reaps the stub; the test reads its exit from cmd.ProcessState, which Wait sets
 		close(h.out.closed)
 		close(h.errs.closed)
 		close(h.done)
@@ -215,7 +215,7 @@ func (l launch) start(t *testing.T) *host {
 // group, the stub and the child it may have started, and then the end of the
 // stub. The group may be gone already.
 func (h *host) reap() {
-	syscall.Kill(-h.cmd.Process.Pid, syscall.SIGKILL)
+	syscall.Kill(-h.cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck // cleanup: the group may be gone already (ESRCH)
 	select {
 	case <-h.done:
 	case <-time.After(safety):
@@ -1122,7 +1122,7 @@ func lockHeld(t *testing.T, path string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // the file is only probed for its lock; a close error loses nothing
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	switch {
 	case err == nil:
@@ -1149,7 +1149,7 @@ func waitLockFree(t *testing.T, ctx context.Context, path string) {
 		if err != nil {
 			t.Fatalf("flock: %v", err)
 		}
-		f.Close()
+		f.Close() //nolint:errcheck // the file is only probed for its lock; a close error loses nothing
 	case <-ctx.Done():
 		t.Fatalf("the lock on %s is still held", path)
 	}

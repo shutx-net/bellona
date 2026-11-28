@@ -49,7 +49,7 @@ func readState(t *testing.T, run *Run, readers int) (stop func() []error) {
 				}
 				last = s.LastSeq
 				s.Run.State = ""
-				s.Attempts = nil
+				s.Attempts = nil //nolint:govet // the write to the copy is the point: it must not reach the engine's state
 				runtime.Gosched()
 			}
 		}()
@@ -234,7 +234,7 @@ func TestConcurrentProposals(t *testing.T) {
 			<-release
 			// RunCompleted is not allowed in Executing.
 			if _, err := run.propose(ctx, domain.RunCompleted{}); !errors.Is(err, fsm.ErrIllegalTransition) {
-				failures <- fmt.Errorf("RunCompleted: %v", err)
+				failures <- fmt.Errorf("RunCompleted: %w", err)
 			}
 		}()
 	}

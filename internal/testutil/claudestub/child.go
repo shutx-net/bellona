@@ -28,26 +28,26 @@ const lockedLine = "locked\n"
 // asks for the lock.
 func runChild(args []string, stdout, stderr io.Writer) int {
 	if len(args) < 2 || args[0] != "hold-lock" || len(args) > 3 {
-		fmt.Fprintf(stderr, "%s: usage: hold-lock PATH [SECONDS]\n", ChildProgramName)
+		fmt.Fprintf(stderr, "%s: usage: hold-lock PATH [SECONDS]\n", ChildProgramName) //nolint:errcheck // the helper process reports through its exit code; its diagnostic is secondary
 		return 2
 	}
 	lifetime := defaultLifetime
 	if len(args) == 3 {
 		n, err := strconv.Atoi(args[2])
 		if err != nil || n <= 0 {
-			fmt.Fprintf(stderr, "%s: invalid lifetime %q\n", ChildProgramName, args[2])
+			fmt.Fprintf(stderr, "%s: invalid lifetime %q\n", ChildProgramName, args[2]) //nolint:errcheck // the helper process reports through its exit code; its diagnostic is secondary
 			return 2
 		}
 		lifetime = time.Duration(n) * time.Second
 	}
 	f, err := os.OpenFile(args[1], os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
-		fmt.Fprintf(stderr, "%s: %v\n", ChildProgramName, err)
+		fmt.Fprintf(stderr, "%s: %v\n", ChildProgramName, err) //nolint:errcheck // the helper process reports through its exit code; its diagnostic is secondary
 		return 2
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // the lock is released when the helper process ends; a close error changes nothing
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		fmt.Fprintf(stderr, "%s: the lock is held elsewhere: %v\n", ChildProgramName, err)
+		fmt.Fprintf(stderr, "%s: the lock is held elsewhere: %v\n", ChildProgramName, err) //nolint:errcheck // the helper process reports through its exit code; its diagnostic is secondary
 		return 2
 	}
 	// The signals are ignored before the stub learns that the lock is held, so

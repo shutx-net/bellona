@@ -383,11 +383,11 @@ func readTaskFile(name string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidTask, name)
 	}
-	f, err := os.Open(name)
+	f, err := os.Open(name) //nolint:gosec // the caller names the task file; it is checked to be a regular file above and read with a size limit
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // read-only file; a close error loses nothing
 	data, err := io.ReadAll(io.LimitReader(f, MaxTaskFileBytes+1))
 	if err != nil {
 		return nil, err

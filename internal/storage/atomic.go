@@ -153,7 +153,7 @@ func (s *Store) fsyncAncestors(rel string) error {
 // fsyncPath fsyncs a directory that lies outside any Run (the parents of the
 // Run directory).
 func fsyncPath(p string) error {
-	d, err := os.Open(p)
+	d, err := os.Open(p) //nolint:gosec // opens a directory read-only, only to fsync it; the path is an ancestor of the Run directory that the caller passes to CreateRun, and nothing is read from it
 	if err != nil {
 		return err
 	}

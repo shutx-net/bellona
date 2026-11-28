@@ -28,13 +28,13 @@ func main() {
 // for any invocation other than exactly "version".
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 1 || args[0] != "version" {
-		fmt.Fprintln(stderr, usage)
+		fmt.Fprintln(stderr, usage) //nolint:errcheck // nothing more can be done when writing to stderr fails; the exit code reports the failure
 		return 2
 	}
 	_, err := fmt.Fprintf(stdout, "bellona %s\nworkflow %s %d\nevent schema %d\n",
 		version.Engine, fsm.WorkflowID, fsm.WorkflowVersion, domain.EventSchemaVersion)
 	if err != nil {
-		fmt.Fprintln(stderr, "bellona:", err)
+		fmt.Fprintln(stderr, "bellona:", err) //nolint:errcheck // nothing more can be done when writing to stderr fails; the exit code reports the failure
 		return 1
 	}
 	return 0

@@ -386,7 +386,9 @@ func TestArtifactReadTooLarge(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := s.Dir()
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	small := reopen(t, dir, Options{MaxArtifactSize: 99})
 	if _, err := small.ReadArtifact(ref); !errors.Is(err, ErrArtifactTooLarge) {
 		t.Fatalf("ReadArtifact above the limit: %v, want ErrArtifactTooLarge", err)

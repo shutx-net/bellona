@@ -12,10 +12,9 @@ import (
 	"github.com/shutx-net/bellona/internal/domain"
 )
 
-const (
-	testAttempt domain.AttemptID = "attempt-0123456789abcdef"
-	logRel                       = "attempts/attempt-0123456789abcdef/turns/0001/stdout.log"
-)
+const testAttempt domain.AttemptID = "attempt-0123456789abcdef"
+
+const logRel = "attempts/attempt-0123456789abcdef/turns/0001/stdout.log"
 
 func TestLogCreateMakesTheTurnDirectoryAndTheFile(t *testing.T) {
 	s := newStore(t, Options{})
@@ -194,7 +193,7 @@ func TestLogCapCountsDroppedBytes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer g.Close()
+		defer g.Close() //nolint:errcheck // the test asserts on what was written; a close error loses nothing
 		if _, err := g.Write(bytes.Repeat([]byte("x"), 1<<16)); err != nil {
 			t.Fatal(err)
 		}

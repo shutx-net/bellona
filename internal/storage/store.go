@@ -147,16 +147,16 @@ func CreateRun(runDir string, opts Options) (*Store, error) {
 	}
 	s := &Store{dir: runDir, runID: id, root: root, opts: opts}
 	if err := s.acquire(true); err != nil {
-		s.release()
+		s.release() //nolint:errcheck // error path: the original error is returned, and a failure to release is secondary
 		return nil, err
 	}
 	s.loaded = true
 	if err := s.fsyncDir("."); err != nil {
-		s.release()
+		s.release() //nolint:errcheck // error path: the original error is returned, and a failure to release is secondary
 		return nil, fmt.Errorf("storage: sync %s: %w", runDir, err)
 	}
 	if err := fsyncPath(parent); err != nil {
-		s.release()
+		s.release() //nolint:errcheck // error path: the original error is returned, and a failure to release is secondary
 		return nil, fmt.Errorf("storage: sync %s: %w", parent, err)
 	}
 	return s, nil
@@ -176,7 +176,7 @@ func OpenRun(runDir string, opts Options) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	fi, err := os.Stat(runDir)
+	fi, err := os.Stat(runDir) //nolint:gosec // the caller names the Run directory, whose last element must be a Run ID; Stat only reads metadata
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, fmt.Errorf("%w: %s", ErrRunNotFound, runDir)
@@ -191,7 +191,7 @@ func OpenRun(runDir string, opts Options) (*Store, error) {
 	}
 	s := &Store{dir: runDir, runID: id, root: root, opts: opts}
 	if err := s.acquire(false); err != nil {
-		s.release()
+		s.release() //nolint:errcheck // error path: the original error is returned, and a failure to release is secondary
 		return nil, err
 	}
 	return s, nil

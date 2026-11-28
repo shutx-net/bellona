@@ -189,9 +189,9 @@ func TestCommitStateReturnsCopies(t *testing.T) {
 	readyPhase(t, run, phase1)
 
 	first := stateOf(t, run)
-	want := stateOf(t, run) // a second, untouched copy
-	first.RunID = "run-0000000000000000"
-	first.LastSeq = 999
+	want := stateOf(t, run)              // a second, untouched copy
+	first.RunID = "run-0000000000000000" //nolint:govet // writes to a copy on purpose; the test checks that they do not reach the engine
+	first.LastSeq = 999                  //nolint:govet // writes to a copy on purpose; the test checks that they do not reach the engine
 	first.Run.State = domain.RunStateCancelled
 	first.Limits.MaxReplans = 99
 	first.Run.Suspensions = append(first.Run.Suspensions, projection.Suspension{})

@@ -3,6 +3,11 @@
 # installs the same Go version as flake.nix without installing Nix or relying
 # on a third-party Nix action, and the job stays fast. Local development keeps
 # using the flake (see AGENTS.md).
+#
+# golangci-lint and govulncheck are development tools, not module dependencies:
+# `go install pkg@version` builds them outside the module (go.mod keeps no
+# require) at the versions that flake.lock provides, without a third-party
+# action. Bump the versions below together with flake.lock.
 name: CI
 
 on:
@@ -12,6 +17,10 @@ on:
 
 permissions:
   contents: read
+
+env:
+  GOLANGCI_LINT_VERSION: v2.15.0
+  GOVULNCHECK_VERSION: v1.10.0
 
 jobs:
   check:
@@ -45,3 +54,52 @@ jobs:
 
       - name: Requirements index
         run: python3 docs/tools/gen_index.py SPEC.md --check-only
+
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # This file pins the tool versions, so a new version gets a new cache.
+          cache-dependency-path: |
+            go.mod
+            .github/workflows/ci.yml
+
+      - name: Install golangci-lint
+        run: |
+          go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@${GOLANGCI_LINT_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: golangci-lint
+        run: |
+          golangci-lint config verify
+          golangci-lint run ./...
+
+  vulncheck:
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          # The cache key of setup-go has no job component, so with the lint
+          # job's files this job would race it for the same entry and could
+          # save one without golangci-lint's build. govulncheck builds quickly
+          # without a cache.
+          cache: false
+
+      - name: Install govulncheck
+        run: |
+          go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: govulncheck
+        run: govulncheck ./...

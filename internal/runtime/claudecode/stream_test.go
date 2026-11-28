@@ -60,8 +60,8 @@ func TestSplitterAssemblesARecordThatArrivesInThreeWrites(t *testing.T) {
 
 func TestSplitterHandlesSeveralRecordsInOneWriteAndAFinalRecordWithoutANewline(t *testing.T) {
 	s, c := newSplitter(1024)
-	s.Write([]byte("one\ntwo\nthr"))
-	s.Write([]byte("ee\nfour"))
+	s.Write([]byte("one\ntwo\nthr")) //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
+	s.Write([]byte("ee\nfour"))      //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
 	if want := []string{"one", "two", "three"}; !slices.Equal(c.lines, want) {
 		t.Fatalf("before the flush: lines = %q, want %q", c.lines, want)
 	}
@@ -81,9 +81,9 @@ func TestSplitterDiscardsAnOversizedRecordAndStillParsesTheNextOne(t *testing.T)
 	big := strings.Repeat("x", 3*max+5)
 	// The oversized record arrives in pieces, one of them ending exactly where the
 	// next write starts the following record.
-	s.Write([]byte("before\n" + big[:10]))
-	s.Write([]byte(big[10:100]))
-	s.Write([]byte(big[100:] + "\nafter\n"))
+	s.Write([]byte("before\n" + big[:10]))   //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
+	s.Write([]byte(big[10:100]))             //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
+	s.Write([]byte(big[100:] + "\nafter\n")) //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
 	if want := []string{"before", "after"}; !slices.Equal(c.lines, want) {
 		t.Errorf("lines = %q, want %q", c.lines, want)
 	}
@@ -103,10 +103,10 @@ func TestSplitterLimitIsExactAndCountsTheRecordWithoutItsNewline(t *testing.T) {
 			s, got := newSplitter(max)
 			line := strings.Repeat("y", c.size) + "\n"
 			if split {
-				s.Write([]byte(line[:c.size/2]))
-				s.Write([]byte(line[c.size/2:]))
+				s.Write([]byte(line[:c.size/2])) //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
+				s.Write([]byte(line[c.size/2:])) //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
 			} else {
-				s.Write([]byte(line))
+				s.Write([]byte(line)) //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
 			}
 			if gotDiscards := len(got.discarded) > 0; gotDiscards != c.discards {
 				t.Errorf("%s (split=%v): discarded %v, want a discard: %v", c.name, split, got.discarded, c.discards)
@@ -123,8 +123,8 @@ func TestSplitterLimitIsExactAndCountsTheRecordWithoutItsNewline(t *testing.T) {
 
 func TestSplitterReportsAnOversizedLastRecordWithoutANewlineAtTheFlush(t *testing.T) {
 	s, c := newSplitter(8)
-	s.Write([]byte("0123456789"))
-	s.Write([]byte("abcdef"))
+	s.Write([]byte("0123456789")) //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
+	s.Write([]byte("abcdef"))     //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
 	if len(c.discarded) != 0 {
 		t.Fatalf("reported before the record ended: %v", c.discarded)
 	}
@@ -139,7 +139,7 @@ func TestSplitterNeverHoldsMoreThanTheLimitOfAnOversizedRecord(t *testing.T) {
 	s, _ := newSplitter(max)
 	chunk := bytes.Repeat([]byte("z"), 1<<12)
 	for range 64 {
-		s.Write(chunk)
+		s.Write(chunk) //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write)
 		if cap(s.buf) > 2*max+len(chunk) {
 			t.Fatalf("the buffer grew to %d bytes for a record over the limit of %d", cap(s.buf), max)
 		}

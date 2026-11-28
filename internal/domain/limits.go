@@ -171,7 +171,7 @@ func (l Limits) With(n LimitName, value string) (Limits, error) {
 		return l, fmt.Errorf("%w: unknown limit %q", ErrInvalidLimit, string(n))
 	}
 	if err != nil {
-		return l, fmt.Errorf("%w: %s %q is not a valid value: %v", ErrInvalidLimit, n, value, err)
+		return l, fmt.Errorf("%w: %s %q is not a valid value: %v", ErrInvalidLimit, n, value, err) //nolint:errorlint // only ErrInvalidLimit is matchable; wrapping the strconv error as well would change what errors.Is matches
 	}
 	if err := out.Validate(); err != nil {
 		return l, err

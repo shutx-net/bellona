@@ -89,7 +89,7 @@ func (s *Store) confirmIdentical(rel string, fi fs.FileInfo, data []byte) error 
 	if err != nil {
 		return &PathError{Path: rel, Err: err}
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // read-only file; a close error loses nothing
 	if fi2, err := f.Stat(); err != nil {
 		return &PathError{Path: rel, Err: err}
 	} else if !fi2.Mode().IsRegular() || fi2.Size() != int64(len(data)) {
@@ -213,7 +213,7 @@ func (s *Store) readRegular(rel string, limit, wantSize int64) ([]byte, error) {
 	if err != nil {
 		return nil, &PathError{Path: rel, Err: err}
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // read-only file; a close error loses nothing
 	fi2, err := f.Stat()
 	if err != nil {
 		return nil, &PathError{Path: rel, Err: err}

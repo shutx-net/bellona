@@ -331,7 +331,7 @@ func validateAgents(agents []AgentRecord, runtimes []RuntimeRecord) error {
 func roleDefinitionsDigest(refs []RoleDefinitionRef) string {
 	h := sha256.New()
 	for _, r := range refs {
-		fmt.Fprintf(h, "%s %s\n", r.Role, r.Definition.SHA256)
+		fmt.Fprintf(h, "%s %s\n", r.Role, r.Definition.SHA256) //nolint:errcheck // writing to a hash.Hash never returns an error
 	}
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }

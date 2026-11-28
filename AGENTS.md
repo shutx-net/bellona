@@ -13,7 +13,8 @@ standard library only.
 
 ## Environment
 
-Go, Git and Python come from `flake.nix`, and `GOTOOLCHAIN=local` keeps Go from downloading another toolchain.
+Go, Git, Python, golangci-lint and govulncheck come from `flake.nix`, and `GOTOOLCHAIN=local` keeps Go from
+downloading another toolchain.
 Run every command through the dev shell:
 
 ```sh
@@ -30,12 +31,22 @@ nix develop --command bash -c 'test -z "$(gofmt -l .)"'              # formattin
 nix develop --command go vet ./...
 nix develop --command go test -race ./...                            # add -short to skip the tests that run the Go toolchain
 nix develop --command python3 docs/tools/gen_index.py SPEC.md --check-only
+nix develop --command golangci-lint config verify                    # the configuration is valid
+nix develop --command golangci-lint run ./...                        # lint; the tree must report 0 issues
+nix develop --command govulncheck ./...                              # known vulnerabilities in the code that is called; needs network access to vuln.go.dev
 nix develop --command go build ./cmd/bellona                         # writes ./bellona, which Git ignores
 nix develop --command env BELLONA_REAL_CLAUDE=1 go test -run TestRealClaudeCode -v ./internal/engine/   # the real CLI: not run in CI, only the maintainer runs it
 ```
 
-CI (`.github/workflows/ci.yml`) runs the first four on every pull request and every push to `main`. It installs
-Go with `actions/setup-go` from `go.mod` instead of using Nix.
+CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`. The `check` job runs gofmt,
+`go vet`, the race tests and the requirements index (the first four commands), the `lint` job runs
+`golangci-lint config verify` and `golangci-lint run ./...`, and the `vulncheck` job runs `govulncheck ./...`. CI
+installs Go with `actions/setup-go` from `go.mod` instead of using Nix, and builds golangci-lint and govulncheck with
+`go install pkg@version`, which needs no third-party action and leaves `go.mod` unchanged. Their versions are named
+once, in the `env` of `ci.yml`, and must be the ones that `flake.lock` gives the dev shell (`golangci-lint version` and
+`govulncheck -version` print them without the leading `v`): bump both together. The module has no dependency, so every
+finding of `govulncheck` is in the Go standard library, and raising the Go version in `go.mod` and `flake.lock` fixes
+it.
 
 The last command starts the real Claude Code CLI once, through the adapter and the engine. It spends subscription
 quota and writes session data under `~/.claude/projects`, so only the maintainer runs it, once, with explicit consent;
@@ -65,7 +76,7 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
 | `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
-| `internal/archtest` | Architecture tests |
+| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, the shape of every `depguard` rule and the presence of the rules outside the matrix, the `forbidigo` settings, that the lint configuration keeps the architecture linters in force and makes `golangci-lint` report what it finds, no line directive and no build-constrained file, purity, host option literals, adapter file writes, no `os/exec` in the adapter, deletion, English comments, no `//nolint` for `depguard` or `forbidigo`) |
 | `cmd/bellona` | The command line; `version` only until M1b adds `run` |
 
 Packages import only what is listed here (each also imports the standard library):
@@ -83,13 +94,38 @@ Packages import only what is listed here (each also imports the standard library
   `strictjson`, `roles` and `version`
 - `cmd/bellona` imports `domain`, `fsm` and `version`
 
-`internal/archtest/arch_test.go` holds the authoritative matrix. Whoever adds a package or a new import must
-update it deliberately; the test fails for a package that is not listed.
+Besides the matrix, six `depguard` rules of `.golangci.json` belong to no single package. Two are the standard-library
+rules of the whole module, `stdlib-or-module` and `no-json-v1` (Rules, below). Four more: only `internal/engine`
+imports `internal/storage`, anywhere in the module (`storage-importers`); only `_test.go` files import
+`internal/testutil/...` and `internal/runtime/fake`, anywhere in the module (`test-only`); `internal/agent` and
+`internal/runtime/fake`, and only those two packages, import neither `os/exec` nor `syscall` (`starts-no-process`); and
+`no-cli-io` keeps `flag` and `log` out of the non-test files under `internal/` (R-CLI-04, below).
+
+The `depguard` rules of `.golangci.json` hold the authoritative matrix: one rule per package, named after its
+directory, in the fixed shape
+`{list-mode: strict, files: [${base-path}/<dir>/*.go, !$test], allow: [$gostd, github.com/shutx-net/bellona/<dep>$, ...]}`.
+The prose list above is documentation and must match it. Whoever adds a package or a new import updates the rules
+deliberately. `internal/archtest` fails for a package without a rule, a rule that names no package, a rule of another
+shape (a relative glob matches nothing, without any error), a cycle, an importer of `internal/storage` other than the
+engine, a matrix rule that allows a test-only package (the packages that the deny list of `test-only` names), and a pure
+package that depends on an impure one. It also checks every `depguard` rule, the matrix ones and the others: each
+`files` entry is `$all`, `$test`, `!$test` or starts with `${base-path}/` or `!${base-path}/`, each `allow` entry and
+each deny `pkg` other than `$gostd` ends in `$` or `/`, no rule has `list-mode` `lax` in any case (there an `allow`
+entry overrides a `deny` entry, so one entry would undo a ban), and the six rules outside the matrix (the two
+standard-library rules and the four above: `no-json-v1`, `stdlib-or-module`, `storage-importers`, `test-only`,
+`starts-no-process` and `no-cli-io`) exist and ban or allow something, because `depguard` cannot report a rule that was
+deleted. What those rules ban stays in `.golangci.json` alone.
 
 ## Rules
 
-- Standard library only: no third-party module, and no `encoding/json` v1. Write documentation, comments and
-  messages in English.
+- Standard library only: no third-party module, and no `encoding/json` v1. The `depguard` rules `stdlib-or-module` and
+  `no-json-v1` of `.golangci.json` enforce the imports, and `internal/archtest` rejects a `require` in `go.mod`.
+  Write documentation, comments and messages in English; `gosmopolitan` rejects string literals in the nine scripts
+  that `.golangci.json` lists under `watch-for-scripts` (Arabic, Cyrillic, Devanagari, Han, Hangul, Hebrew, Hiragana,
+  Katakana and Thai; the other scripts are not watched) and `time.Local` in non-test code, `asciicheck` rejects
+  non-ASCII identifiers, `bidichk` rejects bidirectional control characters and `misspell` checks the spelling, and
+  `internal/archtest` rejects a comment, in a test file too, that holds a letter outside the Latin script (accented
+  Latin letters, `§` and arrows are fine).
 - Contracts follow the strict JSON conventions: decode and encode them with `internal/strictjson`; a member is
   optional if and only if its tag has `omitzero`; JSON `null` is never valid; a value that is unset or not
   measured is an absent member, never zero.
@@ -98,16 +134,105 @@ update it deliberately; the test fails for a package that is not listed.
   those logs through the writers that the loop hands out, and nothing reads them back to rebuild state. The reducer is
   pure: no clock, no randomness, no I/O.
 - Bellona never deletes Run files on its own.
-- Tests use `t.TempDir()` as the state root and never touch the user's real state or Git configuration.
+- Tests use `t.TempDir()` as the state root and never touch the user's real state or Git configuration;
+  `usetesting` rejects `os.MkdirTemp`, `os.CreateTemp` with an empty directory, `os.TempDir`, `os.Setenv` and
+  `os.Chdir` in tests.
 - Tests never run the real Claude Code CLI. They use `internal/testutil/claudestub`, which the test binary becomes
   through its `TestMain`. The only real-CLI test, `TestRealClaudeCode`, is skipped unless `BELLONA_REAL_CLAUDE=1`,
   and only the maintainer runs it.
-- Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in.
+- The Claude Code adapter has no default executable: it runs only the absolute path it is given and never searches
+  `PATH`, so that a caller that forgot to name one cannot reach whatever `claude` is on the search path.
+  `internal/archtest` rejects any import of `os/exec`, under any name, in the non-test files of
+  `internal/runtime/claudecode`: `exec.LookPath` and `exec.Command` with a name that holds no slash both search `PATH`,
+  and `internal/runtime/process` starts the command. The check that `claudecode.New` makes at run time, that
+  `Options.Executable` is an absolute path (`filepath.IsAbs`), holds as well.
+- Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in (R-CLI-04). `forbidigo` rejects, in
+  the non-test files under `internal/`, `os.Stdin`, `os.Stdout`, `os.Stderr`, `os.Args` and `os.Exit`, `fmt.Print`,
+  `fmt.Printf`, `fmt.Println`, `fmt.Scan`, `fmt.Scanf` and `fmt.Scanln`, and the global functions of `log/slog`
+  (`Default`, `SetDefault`, `Debug`, `Info`, `Warn`, `Error`, `Log`, `LogAttrs` and their `Context` forms). It reads types
+  (`analyze-types`), so a renamed import, a function value and the use of a dot import are found, and a struct field
+  named `Stdout` or a method of `*slog.Logger` is not. The `depguard` rule `no-cli-io` rejects the imports of `flag` and
+  `log`. Only `staticcheck` check ST1001 rejects a dot import itself (it skips test files and files with a
+  generated-code header, and a `//nolint:staticcheck` can silence it); the banned names that are used through it still
+  fail `forbidigo`. `forbidigo` is reserved for this scope: golangci-lint scopes a linter only through exclusion rules,
+  so a rule that needs another scope stays in `internal/archtest`.
 - The transition tables in `internal/fsm` must equal the tables in `SPEC.md`. A change needs a `SPEC.md` edit, a
   `WorkflowVersion` bump and a new digest golden value.
 - The `AgentRuntime` contract in `internal/agent` is frozen. A change to it updates the fake runtime and every
   adapter in the same change, and `SPEC.md` §11 with it.
 - Scope follows the milestones of `SPEC.md` §18 and Appendix A; do not build ahead of the current milestone.
+- Lint: the configuration is `.golangci.json` (golangci-lint v2; JSON like the project's other configuration, and
+  its paths are relative to the module root). Only the linters it enables run (`default` is `none`). JSON has no
+  comments, so the reason for every configuration-level choice is recorded here.
+  - A suppression is `//nolint:<linter> // <reason>` on the reported line. `nolintlint` rejects a directive that
+    names no linter, gives no reason or suppresses nothing. Fix the code instead where behaviour does not change.
+  - A `//nolint` never names `depguard`, `forbidigo` or `all`, and is never bare (`internal/archtest` rejects it): an
+    architecture rule changes only through `.golangci.json`.
+  - `.golangci.json` does not switch the architecture linters off either, and `internal/archtest` fails when it does:
+    `linters.enable` lacks `depguard` or `forbidigo`, or `linters.disable` lists an architecture linter; a
+    `linters.exclusions.rules` entry has no `linters` list (it would exclude every linter for its match) or names an
+    architecture linter without being, member for member, an entry of `architectureExclusions` in
+    `internal/archtest/arch_test.go` (each entry needs a reason, recorded here); `linters.exclusions.paths`,
+    `paths-except` or `presets` is set, or `linters.exclusions.generated` is not `disable`; `issues.new`,
+    `issues.new-from-rev`, `issues.new-from-patch` or `issues.new-from-merge-base` is set (they hide findings on
+    unchanged lines); `run.tests` is set to anything but `true` (golangci-lint would stop linting the test files, which
+    the module-wide `depguard` rules cover, and it reads `"false"` and `0` like `false`); `run.issues-exit-code` is set
+    to anything but an integer from 1 to 255 (golangci-lint would exit 0 with findings: it reads `0`, `0.0`, `"0"`,
+    `false` and `""` as 0, and a status of 256 or -256 is 0 as well); `run.build-tags` is set (build tags change which
+    files are linted). golangci-lint folds the case of every member name, including the names of `depguard` rules, so
+    `internal/archtest` lower-cases them too and rejects two members that differ in case only; a spelling that
+    golangci-lint does not know (`en-able`, `listmode`) stays unknown there (`golangci-lint config verify` rejects it).
+  - `forbidigo` has no scope of its own, so two exclusion rules give it one, and they are the two entries of
+    `architectureExclusions`: `{"path-except": "^internal/", "linters": ["forbidigo"]}` (`cmd/` and every file outside
+    `internal/` may do command-line I/O) and `{"path": "_test\\.go$", "linters": ["forbidigo"]}` (tests may too). They
+    select by path only: a `text` or `source` selector would let a reworded line escape, and a third entry or a widened
+    one is rejected. Every `forbidigo` pattern therefore shares the scope of the non-test files under `internal/`. The
+    patterns are anchored (`^...$`) and each names its package (`pkg`), so that a local variable named `os` is not the
+    package; `analyze-types` is on so that a renamed import, a function value and the use of a dot import resolve to
+    the package. `internal/archtest` rejects `analyze-types` that is not `true` (with it off, every pattern that names a
+    `pkg` silently matches nothing), a `forbid` list that is missing or empty, and a `forbid` entry that is a bare
+    pattern, has no `pkg` or has a pattern that is not anchored.
+  - `depguard` patterns are anchored: an entry for a package ends in `$` (exact) or is written as both `<pkg>$` and
+    `<pkg>/` (the package and its subtree), because a bare prefix also matches look-alikes such as
+    `internal/storagex` and `encoding/json` without `$` would ban `encoding/json/v2`. A `files` glob is `$all`, `$test`,
+    `!$test` or starts with `${base-path}/` (negated or not), because a relative glob silently matches nothing;
+    `internal/archtest` rejects any other glob and any package entry that is not anchored, and a rule with `list-mode`
+    `lax` in any case (an `allow` entry overrides a `deny` entry there). `starts-no-process` bans the imports only;
+    `os.StartProcess` is not covered.
+  - `${base-path}` is the checkout path put into the glob as it is, without escaping. A checkout whose path holds a glob
+    character (`[`, `{`, `*` or `?`) makes every rule that uses `${base-path}` match nothing, without any error, and
+    golangci-lint's cache does not notice the location either. CI checks out to a plain path; build and lint in a path
+    without these characters.
+  - `gosec` rule G104 is off: `errcheck` owns unchecked errors.
+  - `gosec` is off for `_test.go` files and `internal/testutil`: they hold code that only tests run (fixtures under
+    `t.TempDir()`, helper processes).
+  - `gosmopolitan` is off for `_test.go` files: tests use non-Latin text and `time.Local` as data.
+  - `errcheck` ignores the assertion helpers `mustReject`, `mustRejectEvent`, `requireRefusal` and `refuseCreate`
+    (matched by source line, because `errcheck` cannot name a plain function call) and `(*run).reject` of
+    `internal/projection`: they fail the test themselves and return the error for callers that inspect it.
+  - `staticcheck` runs every check except `ST1000`, `ST1003`, `ST1016`, `ST1020`, `ST1021` and `ST1022` (package
+    comments, naming, receiver names and the form of doc comments), which golangci-lint's own default leaves off,
+    and `QF1001` (De Morgan rewrites are taste).
+  - `govet` runs every analyzer except `fieldalignment` (it would reorder contract struct fields and with them the
+    JSON member order) and `shadow` (idiomatic `err` shadowing).
+  - Generated files are linted like any other (`exclusions.generated` is `disable`): golangci-lint would otherwise
+    skip every file whose header says "Code generated ... DO NOT EDIT.", and the module has no generated code.
+  - golangci-lint sees only the files of the build it runs in (linux, with cgo on where `CGO_ENABLED` is 1, as in the
+    dev shell and on the CI runner), so a file that a build constraint, or a `GOOS` or `GOARCH` suffix of its name,
+    leaves out of it is not linted and escapes every rule. `internal/archtest` rejects such a file: every Go file must
+    be part of the build for linux/amd64 and linux/arm64, each with cgo off and with cgo on and with no build tag (it
+    asks `go/build` for all four), so a `//go:build cgo` or `//go:build !cgo` line is rejected. It also rejects every
+    file, test files included, that imports `"C"` (read from the syntax tree): `go/build` matches such a file with cgo
+    off, but it is built with cgo only. A line directive (a comment that starts with `//line` or `/*line` and a space
+    or tab, in any file) is rejected too: `depguard` selects the rules of a file by the name that the directive gives,
+    so a directive could move the file out of the rules that govern it.
+  - The issue caps are off (`max-issues-per-linter` and `max-same-issues` are 0) and so is `uniq-by-line` (by default
+    golangci-lint keeps one issue per line), so a run reports every finding, and `exclusions.warn-unused` reports an
+    exclusion rule that no longer matches anything.
+  - CI runs `golangci-lint config verify` and `golangci-lint run ./...` with no flag and no second configuration file:
+    `internal/archtest` reads only `.golangci.json`, so a `--config` or a `--tests=false` in `ci.yml` would change what
+    is linted where it cannot see it. `config verify` is there because `run` silently ignores a spelling it does not
+    know.
 
 ## Contract versions
 

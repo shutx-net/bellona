@@ -1,0 +1,482 @@
+{
+  "version": "2",
+  "run": {
+    "relative-path-mode": "gomod"
+  },
+  "linters": {
+    "default": "none",
+    "enable": [
+      "asciicheck",
+      "bidichk",
+      "depguard",
+      "errcheck",
+      "errorlint",
+      "forbidigo",
+      "gocritic",
+      "gosec",
+      "gosmopolitan",
+      "govet",
+      "ineffassign",
+      "misspell",
+      "nilerr",
+      "nolintlint",
+      "staticcheck",
+      "unconvert",
+      "unused",
+      "usetesting"
+    ],
+    "settings": {
+      "errcheck": {
+        "exclude-functions": [
+          "(*github.com/shutx-net/bellona/internal/projection.run).reject"
+        ]
+      },
+      "gosec": {
+        "excludes": [
+          "G104"
+        ]
+      },
+      "gosmopolitan": {
+        "watch-for-scripts": [
+          "Arabic",
+          "Cyrillic",
+          "Devanagari",
+          "Han",
+          "Hangul",
+          "Hebrew",
+          "Hiragana",
+          "Katakana",
+          "Thai"
+        ]
+      },
+      "govet": {
+        "enable-all": true,
+        "disable": [
+          "fieldalignment",
+          "shadow"
+        ]
+      },
+      "nolintlint": {
+        "require-explanation": true,
+        "require-specific": true
+      },
+      "staticcheck": {
+        "checks": [
+          "all",
+          "-ST1000",
+          "-ST1003",
+          "-ST1016",
+          "-ST1020",
+          "-ST1021",
+          "-ST1022",
+          "-QF1001"
+        ]
+      },
+      "usetesting": {
+        "os-temp-dir": true
+      },
+      "depguard": {
+        "rules": {
+          "no-json-v1": {
+            "files": [
+              "$all"
+            ],
+            "deny": [
+              {
+                "pkg": "encoding/json$",
+                "desc": "encoding/json (v1) is not used; use encoding/json/v2 and encoding/json/jsontext, through internal/strictjson for contracts (R-ART-01)"
+              }
+            ]
+          },
+          "stdlib-or-module": {
+            "files": [
+              "$all"
+            ],
+            "list-mode": "strict",
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona$",
+              "github.com/shutx-net/bellona/"
+            ]
+          },
+          "storage-importers": {
+            "files": [
+              "$all",
+              "!$test",
+              "!${base-path}/internal/engine/**",
+              "!${base-path}/internal/storage/**"
+            ],
+            "deny": [
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/storage$",
+                "desc": "only internal/engine may import internal/storage, so that only the engine commits events and writes artifacts (R-FSM-03)"
+              },
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/storage/",
+                "desc": "only internal/engine may import internal/storage, so that only the engine commits events and writes artifacts (R-FSM-03)"
+              }
+            ]
+          },
+          "test-only": {
+            "files": [
+              "$all",
+              "!$test"
+            ],
+            "deny": [
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/testutil$",
+                "desc": "only _test.go files may import internal/testutil/... and internal/runtime/fake"
+              },
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/testutil/",
+                "desc": "only _test.go files may import internal/testutil/... and internal/runtime/fake"
+              },
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/runtime/fake$",
+                "desc": "only _test.go files may import internal/testutil/... and internal/runtime/fake"
+              },
+              {
+                "pkg": "github.com/shutx-net/bellona/internal/runtime/fake/",
+                "desc": "only _test.go files may import internal/testutil/... and internal/runtime/fake"
+              }
+            ]
+          },
+          "starts-no-process": {
+            "files": [
+              "${base-path}/internal/agent/**",
+              "${base-path}/internal/runtime/fake/**",
+              "!$test"
+            ],
+            "deny": [
+              {
+                "pkg": "os/exec$",
+                "desc": "internal/agent and internal/runtime/fake start no process"
+              },
+              {
+                "pkg": "syscall$",
+                "desc": "internal/agent and internal/runtime/fake start no process"
+              }
+            ]
+          },
+          "internal/strictjson": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/strictjson/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd"
+            ]
+          },
+          "internal/domain": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/domain/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/strictjson$"
+            ]
+          },
+          "internal/artifact": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/artifact/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/strictjson$"
+            ]
+          },
+          "internal/version": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/version/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd"
+            ]
+          },
+          "internal/fsm": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/fsm/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/domain$"
+            ]
+          },
+          "internal/projection": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/projection/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/fsm$",
+              "github.com/shutx-net/bellona/internal/strictjson$"
+            ]
+          },
+          "internal/storage": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/storage/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/strictjson$"
+            ]
+          },
+          "internal/config": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/config/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/strictjson$"
+            ]
+          },
+          "internal/manifest": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/manifest/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/config$",
+              "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/fsm$",
+              "github.com/shutx-net/bellona/internal/strictjson$",
+              "github.com/shutx-net/bellona/internal/version$"
+            ]
+          },
+          "roles": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/roles/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/domain$"
+            ]
+          },
+          "internal/agent": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/agent/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/domain$"
+            ]
+          },
+          "internal/runtime/fake": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/runtime/fake/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/agent$",
+              "github.com/shutx-net/bellona/internal/domain$"
+            ]
+          },
+          "internal/runtime/process": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/runtime/process/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd"
+            ]
+          },
+          "internal/runtime/claudecode": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/runtime/claudecode/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/agent$",
+              "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/runtime/process$"
+            ]
+          },
+          "internal/evals": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/evals/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/strictjson$"
+            ]
+          },
+          "internal/testutil/gitrepo": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/testutil/gitrepo/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd"
+            ]
+          },
+          "internal/testutil/fakeclock": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/testutil/fakeclock/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd"
+            ]
+          },
+          "internal/testutil/claudestub": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/testutil/claudestub/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd"
+            ]
+          },
+          "internal/engine": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/engine/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/agent$",
+              "github.com/shutx-net/bellona/internal/artifact$",
+              "github.com/shutx-net/bellona/internal/config$",
+              "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/fsm$",
+              "github.com/shutx-net/bellona/internal/manifest$",
+              "github.com/shutx-net/bellona/internal/projection$",
+              "github.com/shutx-net/bellona/internal/storage$",
+              "github.com/shutx-net/bellona/internal/strictjson$",
+              "github.com/shutx-net/bellona/internal/version$",
+              "github.com/shutx-net/bellona/roles$"
+            ]
+          },
+          "cmd/bellona": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/cmd/bellona/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/fsm$",
+              "github.com/shutx-net/bellona/internal/version$"
+            ]
+          },
+          "no-cli-io": {
+            "files": [
+              "${base-path}/internal/**",
+              "!$test"
+            ],
+            "deny": [
+              {
+                "pkg": "flag$",
+                "desc": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+              },
+              {
+                "pkg": "log$",
+                "desc": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+              }
+            ]
+          }
+        }
+      },
+      "forbidigo": {
+        "analyze-types": true,
+        "forbid": [
+          {
+            "pattern": "^os\\.(Stdin|Stdout|Stderr|Args|Exit)$",
+            "pkg": "^os$",
+            "msg": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+          },
+          {
+            "pattern": "^fmt\\.(Print|Printf|Println|Scan|Scanf|Scanln)$",
+            "pkg": "^fmt$",
+            "msg": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+          },
+          {
+            "pattern": "^slog\\.(Default|SetDefault|Debug|Info|Warn|Error|Log|LogAttrs|DebugContext|InfoContext|WarnContext|ErrorContext)$",
+            "pkg": "^log/slog$",
+            "msg": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+          }
+        ]
+      }
+    },
+    "exclusions": {
+      "generated": "disable",
+      "warn-unused": true,
+      "rules": [
+        {
+          "path": "_test\\.go$",
+          "linters": [
+            "gosec",
+            "gosmopolitan"
+          ]
+        },
+        {
+          "path": "^internal/testutil/",
+          "linters": [
+            "gosec"
+          ]
+        },
+        {
+          "path": "_test\\.go$",
+          "linters": [
+            "errcheck"
+          ],
+          "source": "^\\s*(mustReject|mustRejectEvent|requireRefusal|refuseCreate)\\("
+        },
+        {
+          "path-except": "^internal/",
+          "linters": [
+            "forbidigo"
+          ]
+        },
+        {
+          "path": "_test\\.go$",
+          "linters": [
+            "forbidigo"
+          ]
+        }
+      ]
+    }
+  },
+  "issues": {
+    "max-issues-per-linter": 0,
+    "max-same-issues": 0,
+    "uniq-by-line": false
+  }
+}

@@ -66,7 +66,9 @@ func journalWith(t *testing.T, raw []byte) (*Store, string) {
 	t.Helper()
 	s := newStore(t, Options{})
 	dir := s.Dir()
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	mustWrite(t, filepath.Join(dir, domain.EventsPath), raw)
 	return reopen(t, dir, Options{}), dir
 }
@@ -116,7 +118,9 @@ func TestJournalSurvivesReopen(t *testing.T) {
 	s := newStore(t, Options{})
 	dir := s.Dir()
 	appendAll(t, s, 3)
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	s = reopen(t, dir, Options{})
 	if err := s.AppendEvent(testRecord(t, 4)); !errors.Is(err, ErrJournalNotLoaded) {
@@ -143,7 +147,9 @@ func TestJournalSurvivesReopen(t *testing.T) {
 func TestJournalEmpty(t *testing.T) {
 	s := newStore(t, Options{})
 	dir := s.Dir()
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	s = reopen(t, dir, Options{})
 	j, err := s.LoadJournal()
 	if err != nil || len(j.Events) != 0 || j.Recovered != nil {
@@ -309,7 +315,9 @@ func TestJournalWhollyTornJournal(t *testing.T) {
 		if got := mustRead(t, filepath.Join(dir, domain.EventsPath)); len(got) != 0 {
 			t.Errorf("journal holds %q", got)
 		}
-		s.Close()
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -665,7 +673,9 @@ func TestJournalOversizeRegionIsNotReadWhole(t *testing.T) {
 	r1 := testRecord(t, 1)
 	s := newStore(t, Options{})
 	dir := s.Dir()
-	s.Close()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 	const regionSize = 16 << 20
 	f, err := os.OpenFile(filepath.Join(dir, domain.EventsPath), os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
