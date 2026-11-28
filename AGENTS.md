@@ -57,12 +57,14 @@ Go with `actions/setup-go` from `go.mod` instead of using Nix.
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
+| `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
 | `internal/archtest` | Architecture tests |
 | `cmd/bellona` | The command line; `version` only in M0 |
 
 Packages import only what is listed here (each also imports the standard library):
 
-- no module imports: `strictjson`, `version`, `runtime/process`, `testutil/gitrepo`, `testutil/fakeclock`
+- no module imports: `strictjson`, `version`, `runtime/process`, `testutil/gitrepo`, `testutil/fakeclock`,
+  `testutil/claudestub`
 - `domain` and `evals` import `strictjson` only
 - `artifact`, `config`, `storage` import `domain` and `strictjson`
 - `fsm`, `roles`, `agent` import `domain`
