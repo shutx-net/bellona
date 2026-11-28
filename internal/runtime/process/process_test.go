@@ -780,6 +780,125 @@ func TestStopAfterTheEndRegistersNoTimer(t *testing.T) {
 	}
 }
 
+// The tie rule: a process that ended on its own before the stop began has no stop
+// cause, so the stop sends nothing and records no stage, also when the goroutine
+// that observes the end has not noticed it yet. The Process is built by hand, so
+// that no supervisor goroutine runs: the leader is a zombie that nobody reaped and
+// p.exited is still open, which is the state of the race. waitid with WNOWAIT in
+// the test waits for the exit without reaping, so the test depends on no timing.
+func TestStopOnALeaderThatEndedButWasNotObservedSendsNoSignal(t *testing.T) {
+	cmd := exec.Command(childPath(t), "exit", "0")
+	cmd.Env = []string{}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	reaped := false
+	reap := func() {
+		if !reaped {
+			reaped = true
+			_ = cmd.Wait()
+		}
+	}
+	t.Cleanup(func() {
+		if !reaped {
+			// The unreaped leader keeps the group ID from being reused, so the
+			// group can be addressed safely; it matters only if the test failed
+			// before the child ended.
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			reap()
+		}
+	})
+	waitExit(cmd.Process.Pid) // the leader is now a zombie
+
+	clock := fakeclock.New(epoch)
+	p := &Process{
+		spec:   Spec{Path: cmd.Path, Interrupt: syscall.SIGINT, Grace: grace, Clock: clock},
+		clock:  clock,
+		cmd:    cmd,
+		pid:    cmd.Process.Pid,
+		exited: make(chan struct{}),
+		done:   make(chan struct{}),
+	}
+	select {
+	case <-p.exited:
+		t.Fatal("the test is wrong: the leader was observed")
+	default:
+	}
+	if !leaderEnded(p.pid) {
+		t.Fatal("leaderEnded reports a zombie leader as running")
+	}
+	// Asking does not reap: the zombie is still there to ask again.
+	if !leaderEnded(p.pid) {
+		t.Fatal("leaderEnded reaped the leader")
+	}
+
+	// A signal to a zombie would succeed, so only the check can stop it.
+	for _, st := range []struct {
+		action Action
+		sig    syscall.Signal
+		group  bool
+	}{
+		{ActionInterrupt, syscall.SIGINT, false},
+		{ActionTerminate, syscall.SIGTERM, true},
+		{ActionKill, syscall.SIGKILL, true},
+	} {
+		if !p.send(st.action, st.sig, st.group) {
+			t.Errorf("send(%s) went on: the ended leader was treated as running", st.action)
+		}
+	}
+	// runStop is what Stop runs. It must end at once, with no stage and no grace
+	// timer. A runStop that went on would register a grace timer and wait for it,
+	// so the test waits for either end and neither depends on time.
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		p.runStop()
+	}()
+	timerCtx, cancelTimer := context.WithCancel(t.Context())
+	defer cancelTimer()
+	timerSeen := make(chan struct{})
+	go func() {
+		if clock.WaitForTimers(timerCtx, 1) == nil {
+			close(timerSeen)
+		}
+	}()
+	select {
+	case <-stopped:
+	case <-timerSeen:
+		close(p.exited) // lets the stop that went on end, so that nothing is left behind
+		<-stopped
+		t.Error("the stop waited for a grace period after a leader that had ended")
+	}
+	if len(p.stages) != 0 {
+		t.Errorf("stages = %v, want none for a leader that ended on its own", actions(p.stages))
+	}
+
+	// After the reaping the answer is the same, through ECHILD.
+	reap()
+	if !leaderEnded(p.pid) {
+		t.Error("leaderEnded reports a reaped leader as running")
+	}
+	if !p.send(ActionKill, syscall.SIGKILL, true) || len(p.stages) != 0 {
+		t.Errorf("send after the reaping went on or recorded a stage: %v", actions(p.stages))
+	}
+}
+
+// A leader that still runs is reported as running, and the signal reaches it.
+func TestStopStillSignalsARunningLeader(t *testing.T) {
+	h := start(t, nil, "interrupt")
+	h.line(h.out, "ready")
+	if leaderEnded(h.proc.PID()) {
+		t.Error("leaderEnded reports a running leader as ended")
+	}
+	h.proc.Stop()
+	got := h.wait()
+	if got.Code != 0 {
+		t.Errorf("exit = %+v", got)
+	}
+	wantActions(t, got.Stages, ActionInterrupt)
+}
+
 func TestParseStat(t *testing.T) {
 	for _, tt := range []struct {
 		name, stat string

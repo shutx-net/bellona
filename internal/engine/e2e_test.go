@@ -199,9 +199,9 @@ func (v *e2eEnv) drainAtEnd(t *testing.T, run *Run, id domain.AttemptID) {
 
 // awaitStarted waits until the host has started: the adapter parsed its init
 // record, which is what ends the startup timeout, and reported it, which the
-// worker logged, and the Attempt is Running, from which moment its time is
-// charged. The init record in stdout.log is not a safe signal, because the log
-// is written before the adapter parses the record.
+// worker logged, and the Attempt is Running, so that the clock is not advanced
+// before the launch is confirmed. The init record in stdout.log is not a safe
+// signal, because the log is written before the adapter parses the record.
 func (v *e2eEnv) awaitStarted(t *testing.T, run *Run, id domain.AttemptID) {
 	t.Helper()
 	runDir := v.runDir(run.ID())
@@ -247,6 +247,18 @@ func stdoutRecords(t testing.TB, runDir string, id domain.AttemptID) []map[strin
 	for line := range strings.Lines(string(readTurnLog(t, runDir, id, domain.LogStdout))) {
 		var m map[string]any
 		if json.Unmarshal([]byte(line), &m) == nil {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// stdoutRecordsOfType returns the records of the type in stdout.log.
+func stdoutRecordsOfType(t testing.TB, runDir string, id domain.AttemptID, typ string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, m := range stdoutRecords(t, runDir, id) {
+		if m["type"] == typ {
 			out = append(out, m)
 		}
 	}
@@ -771,6 +783,108 @@ func TestE2EReceiptThatContradictsTheLaunchFailsTheAttempt(t *testing.T) {
 			}
 		})
 	}
+}
+
+// foreignSession wraps a runtime so that the host runs under another session than
+// the one that Bellona set: Start passes the adapter a request with the session
+// replaced, so that the stub is launched with --session-id other and reports it in
+// its result record, which the adapter parses as it does any result. Wait then puts
+// the session that Bellona really set back into Result.Launch, because that is what
+// the engine compares the result with. The stub has no member for a result session
+// of its own (its init record has one, ReceiptOverride.SessionID, and the result
+// keeps the real session), so this wrapper stands for a host that ignores
+// --session-id. The process, the adapter's parse of the result record and the
+// engine are the real ones.
+type foreignSession struct {
+	agent.Runtime
+	session domain.SessionID
+}
+
+func (r *foreignSession) Start(ctx context.Context, req agent.Request) (agent.Execution, error) {
+	set := req.SessionID
+	req.SessionID = r.session
+	e, err := r.Runtime.Start(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &foreignSessionExecution{Execution: e, set: set}, nil
+}
+
+type foreignSessionExecution struct {
+	agent.Execution
+	set domain.SessionID // the session that Bellona set
+}
+
+func (e *foreignSessionExecution) Wait() (agent.Result, error) {
+	res, err := e.Execution.Wait()
+	res.Launch.SessionID = e.set
+	return res, err
+}
+
+// R-RUN-05: a result whose session ID differs from the one that Bellona set at
+// launch is a contradiction like a launch receipt that differs, also when the host
+// sent no init record: the Attempt fails with MissingEnvironment, the Turn record
+// lists the mismatch, and the output, which is valid, is never accepted. Without the
+// difference, the lack of an init record alone fails nothing.
+func TestE2EResultSessionThatDiffersFailsTheAttemptWithoutAnInitRecord(t *testing.T) {
+	const otherSession = "00000000-0000-4000-8000-000000000002"
+	noInit := claudestub.Scenario{Receipt: claudestub.ReceiptOverride{OmitInit: true}}
+
+	t.Run("the session of the result differs", func(t *testing.T) {
+		v := newE2E(t, "", nil, func(o *Options) { o.Runtime = &foreignSession{Runtime: o.Runtime, session: otherSession} })
+		run := v.ready(t, phase1)
+		runDir := v.runDir(run.ID())
+		id := v.start(t, run, phase1, gitrepo.New(t), noInit)
+
+		a := awaitEnd(t, run, id)
+		if a.State != domain.AttemptStateFailed || a.ErrorClass != domain.ErrorClassMissingEnvironment || !a.Output.IsZero() {
+			t.Fatalf("the Attempt is %s with the error class %q and output %+v, want Failed with MissingEnvironment", a.State, a.ErrorClass, a.Output)
+		}
+		if outputExists(t, runDir, id) {
+			t.Error("output.json was written for a Turn whose session contradicts the launch")
+		}
+		if got := len(stdoutRecordsOfType(t, runDir, id, "system")); got != 0 {
+			t.Fatalf("stdout.log holds %d system records: the host sent an init record, which the test excludes", got)
+		}
+		set := a.SessionID
+		if set == "" || set == otherSession {
+			t.Fatalf("the Attempt has the session %q", set)
+		}
+		// The host reported the other session in its own result record: the
+		// mismatch comes from what the adapter parsed, not from a rewritten Result.
+		results := stdoutRecordsOfType(t, runDir, id, "result")
+		if len(results) != 1 || results[0]["session_id"] != otherSession {
+			t.Fatalf("stdout.log holds the result records %v, want one that reports the session %s", results, otherSession)
+		}
+		rec := readTurnRecord(t, runDir, id)
+		if rec.SessionID != otherSession {
+			t.Errorf("the Turn record has the session %q, want the one that the host reported, %s", rec.SessionID, otherSession)
+		}
+		want := domain.ReceiptMismatch{Field: domain.ReceiptFieldSessionID, Expected: string(set), Reported: otherSession}
+		if len(rec.ReceiptMismatches) != 1 || rec.ReceiptMismatches[0] != want {
+			t.Errorf("the Turn record lists %+v, want [%+v]", rec.ReceiptMismatches, want)
+		}
+		if !rec.Receipt.IsZero() || rec.Stop != "" || !rec.OutputDiscarded || rec.Outcome != domain.OutcomeCompleted {
+			t.Errorf("the Turn record has receipt %+v, stop %q, outputDiscarded %v and outcome %q: want no receipt, no stop, the output discarded and the outcome the host reported",
+				rec.Receipt, rec.Stop, rec.OutputDiscarded, rec.Outcome)
+		}
+		if !strings.Contains(a.Detail, string(set)) || !strings.Contains(a.Detail, otherSession) {
+			t.Errorf("the detail %q does not show the two sessions", a.Detail)
+		}
+	})
+
+	t.Run("the session of the result agrees: no init record is no contradiction", func(t *testing.T) {
+		v := newE2E(t, "", nil)
+		run := v.ready(t, phase1)
+		id := v.start(t, run, phase1, gitrepo.New(t), noInit)
+		a := awaitEnd(t, run, id)
+		if a.State != domain.AttemptStateFinished {
+			t.Fatalf("the Attempt is %s (%q), want Finished", a.State, a.Detail)
+		}
+		if rec := readTurnRecord(t, v.runDir(run.ID()), id); len(rec.ReceiptMismatches) != 0 || !rec.Receipt.IsZero() {
+			t.Errorf("the Turn record has the mismatches %+v and the receipt %+v", rec.ReceiptMismatches, rec.Receipt)
+		}
+	})
 }
 
 // R-RUN-03: a result with the subtype success and is_error true is a failure, never

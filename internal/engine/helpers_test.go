@@ -10,7 +10,6 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -511,17 +510,34 @@ func requireIs(t testing.TB, err, want error) {
 	}
 }
 
-// waitFor polls cond, without sleeping, until it holds or the test context
-// ends. cond must take part in the synchronization that it waits for, for
-// example by asking the control loop.
+// pollDelay returns the pause before the next poll of a condition: 1ms at first,
+// doubling to at most 10ms. A poll that spins without a pause would burn a core for
+// every test that waits, and the pause is the interval of a poll, not an
+// assumption about timing: the wait ends when the condition holds, and the
+// deadline of the test context bounds it.
+func pollDelay(previous time.Duration) time.Duration {
+	if previous <= 0 {
+		return time.Millisecond
+	}
+	return min(2*previous, 10*time.Millisecond)
+}
+
+// waitFor polls cond, with a pause that grows from 1ms to 10ms between the polls
+// (pollDelay), until it holds or the test context ends. cond must take part in
+// the synchronization that it waits for, for example by asking the control loop.
 func waitFor(t testing.TB, what string, cond func() bool) {
 	t.Helper()
 	ctx := testCtx(t)
+	var delay time.Duration
 	for !cond() {
 		if ctx.Err() != nil {
 			t.Fatalf("timed out waiting for %s", what)
 		}
-		runtime.Gosched()
+		delay = pollDelay(delay)
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+		}
 	}
 }
 

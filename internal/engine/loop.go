@@ -648,6 +648,13 @@ func runTimeLimit(limits domain.Limits) (time.Duration, error) {
 // wall-clock rate however many Attempts run: Attempts that run in parallel get
 // deadlines that fall together and do not shorten one another. An Attempt that a
 // crash left Running is charged at most the Turn timeout of the policy.
+//
+// The deadline and the charge agree by construction: the projection charges an
+// Attempt from the commit of its launch intent (AttemptScheduled), which follows
+// now, and startAttempt arms the timer only after that commit. When the deadline
+// cuts the Attempt, its charged interval, from ScheduledAt to the recorded end, is
+// therefore at least the remaining time, so the used time is at or above the limit
+// afterwards, however long the launch took.
 func (l *loop) limitsFor(spec AttemptSpec, tl config.TimeLimits, now time.Time) (launchCut, error) {
 	runLimit, err := runTimeLimit(l.state.Limits)
 	if err != nil {
@@ -1111,9 +1118,14 @@ type verdict struct {
 //  2. An outcome that is not an execution outcome, or a stop cause that is not a
 //     stop cause: AttemptOutcomeUnknown, without a Turn record.
 //  3. agent.CheckReceipt finds a mismatch between the launch receipt and the
-//     launch, or the stop is receipt_mismatch: AttemptFailed with the error class
-//     MissingEnvironment. Its outcome is failed when the host reported completed
-//     and the host's outcome otherwise, and the mismatches are in the detail.
+//     launch, or the session ID that the host reported in its result differs from
+//     the one that Bellona set at launch (both set), or the stop is
+//     receipt_mismatch: AttemptFailed with the error class MissingEnvironment. Its
+//     outcome is failed when the host reported completed and the host's outcome
+//     otherwise, and the mismatches are in the detail. The session of the result
+//     is compared here and not by agent.CheckReceipt, because it does not need a
+//     receipt: a host that sent no init record can still report a session in its
+//     result.
 //  4. The stop is turn_timeout: AttemptTimedOut.
 //  5. The stop is cancelled: AttemptCancelled.
 //  6. The stop is startup_timeout: AttemptFailed without an error class and with
@@ -1152,6 +1164,7 @@ func classify(res agent.Result, c outputContract, t agent.Timeouts) verdict {
 	if res.Receipt != nil {
 		mismatches = agent.CheckReceipt(res.Launch, *res.Receipt)
 	}
+	mismatches = withResultSession(mismatches, res)
 	switch {
 	case len(mismatches) > 0 || res.Stop == domain.StopCauseReceiptMismatch:
 		return verdict{
@@ -1190,6 +1203,27 @@ func classify(res agent.Result, c outputContract, t agent.Timeouts) verdict {
 		v.errorClass = domain.ErrorClassMissingEnvironment
 	}
 	return v
+}
+
+// withResultSession adds to the mismatches the contradiction between the session
+// ID that Bellona set at launch (Result.Launch.SessionID) and the one that the
+// result reports (Result.SessionID), when both are set and differ (R-RUN-05). The
+// receipt is not needed: the check holds also when the host sent no init record.
+// A session mismatch that the receipt already listed with the same reported value
+// is not added twice.
+func withResultSession(ms []domain.ReceiptMismatch, res agent.Result) []domain.ReceiptMismatch {
+	set, reported := res.Launch.SessionID, res.SessionID
+	if set == "" || reported == "" || set == reported {
+		return ms
+	}
+	if slices.ContainsFunc(ms, func(m domain.ReceiptMismatch) bool {
+		return m.Field == domain.ReceiptFieldSessionID && m.Reported == string(reported)
+	}) {
+		return ms
+	}
+	return append(ms, domain.ReceiptMismatch{
+		Field: domain.ReceiptFieldSessionID, Expected: string(set), Reported: string(reported),
+	})
 }
 
 // mismatchDetail describes the contradictions between the launch receipt and the

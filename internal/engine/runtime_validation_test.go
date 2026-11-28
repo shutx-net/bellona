@@ -20,6 +20,7 @@ import (
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/manifest"
 	"github.com/shutx-net/bellona/internal/runtime/fake"
+	"github.com/shutx-net/bellona/roles"
 )
 
 // Run-start validation through the port (R-RUN-04, R-RUN-09, R-CFG-03, R-MAN-04),
@@ -145,6 +146,70 @@ func TestCreateRefusesAdapterOwnedArguments(t *testing.T) {
 		}
 		closeAtEnd(t, run)
 	})
+}
+
+// R-RUN-04, R-RUN-09: args that no launch could use are refused at Run start,
+// before anything is written: an element with a NUL byte (exec would refuse the
+// command line every time) and a first element that is not an option (args are
+// extra options, and the prompt is passed separately). The error names the role
+// and the index.
+func TestCreateRefusesArgsThatCannotBeUsed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args string // the inside of the JSON list
+		want []string
+	}{
+		{"a NUL byte in a later element", `"--keep", "a\u0000b"`, []string{"agents.implementer.args[1]", "NUL"}},
+		{"a NUL byte in the only element", `"-\u0000"`, []string{"agents.implementer.args[0]", "NUL"}},
+		{"a value first", `"value", "--keep"`, []string{"agents.implementer.args[0]", `"value"`, "begin with an option"}},
+		{"a value first, alone", `"value"`, []string{"agents.implementer.args[0]", "begin with an option"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newEnv(t, completing(t))
+			cfg := configWith(t, agentsJSON(map[domain.Role]string{
+				domain.RoleImplementer: `"args": [` + tc.args + `]`,
+			}))
+			err := refuseCreate(t, v, CreateParams{Request: testRequest, Config: cfg}, settingsKinds()...)
+			for _, frag := range tc.want {
+				if !strings.Contains(err.Error(), frag) {
+					t.Errorf("the error does not mention %q: %v", frag, err)
+				}
+			}
+		})
+	}
+
+	t.Run("an option first, with a value after it, is accepted", func(t *testing.T) {
+		v := newEnv(t, completing(t))
+		cfg := configWith(t, agentsJSON(map[domain.Role]string{
+			domain.RoleImplementer: `"args": ["--other", "value", "-x"]`,
+		}))
+		run, err := v.eng.Create(testCtx(t), CreateParams{Request: testRequest, Config: cfg})
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		closeAtEnd(t, run)
+	})
+}
+
+// R-RUN-04: a role definition with a NUL byte is refused by Create before the
+// runtime is described and before anything is written.
+func TestCreateRefusesARoleDefinitionWithANULByte(t *testing.T) {
+	for i, role := range domain.Roles() {
+		t.Run(string(role), func(t *testing.T) {
+			v := newEnv(t, completing(t))
+			defs := roles.Definitions()
+			defs[i].Content = append(defs[i].Content, 0)
+			_, err := v.eng.Create(testCtx(t), CreateParams{Request: testRequest, Config: v.cfg, Roles: defs})
+			requireIs(t, err, domain.ErrInvalidRoleDefinition)
+			if !strings.Contains(err.Error(), string(role)) || !strings.Contains(err.Error(), "NUL") {
+				t.Errorf("the error does not name the role and the NUL byte: %v", err)
+			}
+			requireNoRunDirectory(t, v)
+			if v.rt.Describes() != 0 || v.rt.Starts() != 0 {
+				t.Errorf("the runtime was described %d times and started %d times", v.rt.Describes(), v.rt.Starts())
+			}
+		})
+	}
 }
 
 // R-RUN-04 (T-10): a role setting that needs an absent capability is refused.

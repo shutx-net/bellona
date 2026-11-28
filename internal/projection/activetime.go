@@ -23,22 +23,28 @@ type interval struct{ start, end time.Time }
 // activeInterval returns the interval during which the Attempt may have had a
 // process running, and whether it has one.
 //
-// It starts at StartedAt. An Attempt that has no StartedAt starts at ScheduledAt,
-// because the launch may have happened: that covers an Attempt in Scheduled or in
-// Unknown, and an Attempt that reconciliation took out of Unknown. An Abandoned
-// Attempt that never started has no interval. It ends at EndedAt, or at UpdatedAt
-// for an Attempt that waits for the user. Any other Attempt has no recorded end,
-// and is charged up to now, but at most up to its start plus the Turn timeout when
-// turnTimeout is positive: that is the case of a Run that crashed during the Turn.
-// An interval whose end is not after its start is empty.
+// Every interval starts at ScheduledAt, the commit of the launch intent, and not
+// at StartedAt. The engine measures the deadline of a Run or Phase limit when it
+// commits the launch intent and arms the timer right after, so an Attempt that is
+// cut by its deadline has run for at least the remaining time when it is charged
+// from the same point: the used time is then at or above the limit by
+// construction, however long the launch took. Charging from StartedAt would leave
+// the used time below the limit by the length of the launch, and the Run would not
+// be blocked. The launch itself is charged, which is right too: the process may
+// exist from the moment the intent is durable, and an Attempt in Scheduled or in
+// Unknown, or one that reconciliation took out of Unknown, may have had one.
+//
+// An Abandoned Attempt that never started (no StartedAt) has no interval: it
+// never ran. The interval ends at EndedAt, or at UpdatedAt for an Attempt that
+// waits for the user. Any other Attempt has no recorded end, and is charged up to
+// now, but at most up to its ScheduledAt plus the Turn timeout when turnTimeout is
+// positive: that is the case of a Run that crashed during the Turn. An interval
+// whose end is not after its start is empty.
 func activeInterval(a Attempt, now time.Time, turnTimeout time.Duration) (interval, bool) {
-	start := a.StartedAt
-	if start.IsZero() {
-		if a.State == domain.AttemptStateAbandoned {
-			return interval{}, false
-		}
-		start = a.ScheduledAt
+	if a.StartedAt.IsZero() && a.State == domain.AttemptStateAbandoned {
+		return interval{}, false
 	}
+	start := a.ScheduledAt
 	var end time.Time
 	switch {
 	case !a.EndedAt.IsZero():

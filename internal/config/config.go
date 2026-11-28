@@ -308,6 +308,11 @@ func (a Agent) validate(role domain.Role, path ...string) error {
 	if a.Model != "" && strings.TrimSpace(a.Model) == "" {
 		return invalid(at("model"), "the model name is blank")
 	}
+	if strings.IndexByte(a.Model, 0) >= 0 {
+		// The model is passed to the host on its command line, which cannot
+		// carry a NUL byte, so every launch of the role would fail.
+		return invalid(at("model"), "the model name contains a NUL byte")
+	}
 	if a.Effort != nil {
 		if err := a.Effort.validate(role, at("effort")); err != nil {
 			return err

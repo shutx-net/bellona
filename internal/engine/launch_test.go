@@ -1322,6 +1322,29 @@ func TestLaunchClassifyPrecedence(t *testing.T) {
 		{"a receipt that agrees with the launch", agent.Result{
 			Outcome: domain.OutcomeCompleted, Output: valid, Launch: launch, Receipt: agreeing,
 		}, verdictFinished, domain.OutcomeCompleted, ""},
+		// R-RUN-05: the session in the result is compared with the one that was set,
+		// with no receipt needed.
+		{"a session in the result that differs from the launch, with no receipt", agent.Result{
+			Outcome: domain.OutcomeCompleted, Output: valid, Launch: launch, SessionID: "session-2",
+		}, verdictFailed, domain.OutcomeFailed, domain.ErrorClassMissingEnvironment},
+		{"a session in the result that differs outranks a Turn timeout", agent.Result{
+			Outcome: domain.OutcomeInterrupted, Stop: domain.StopCauseTurnTimeout, Launch: launch, SessionID: "session-2", Output: valid,
+		}, verdictFailed, domain.OutcomeInterrupted, domain.ErrorClassMissingEnvironment},
+		{"a session in the result that differs outranks cancellation", agent.Result{
+			Outcome: domain.OutcomeInterrupted, Stop: domain.StopCauseCancelled, Launch: launch, SessionID: "session-2",
+		}, verdictFailed, domain.OutcomeInterrupted, domain.ErrorClassMissingEnvironment},
+		{"a session in the result that differs outranks the step cap", agent.Result{
+			Outcome: domain.OutcomeLimitReached, Launch: launch, SessionID: "session-2",
+		}, verdictFailed, domain.OutcomeLimitReached, domain.ErrorClassMissingEnvironment},
+		{"the same session in the result", agent.Result{
+			Outcome: domain.OutcomeCompleted, Output: valid, Launch: launch, SessionID: "session-1",
+		}, verdictFinished, domain.OutcomeCompleted, ""},
+		{"a session in the result when the host chose none at launch", agent.Result{
+			Outcome: domain.OutcomeCompleted, Output: valid, Launch: agent.Launch{Workspace: "/work"}, SessionID: "session-9",
+		}, verdictFinished, domain.OutcomeCompleted, ""},
+		{"no session in the result", agent.Result{
+			Outcome: domain.OutcomeCompleted, Output: valid, Launch: launch,
+		}, verdictFinished, domain.OutcomeCompleted, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1356,6 +1379,66 @@ func TestLaunchClassifyPrecedence(t *testing.T) {
 			t.Errorf("tool detail %q", v.detail)
 		}
 	})
+
+	t.Run("the session of the result", func(t *testing.T) {
+		want := domain.ReceiptMismatch{Field: domain.ReceiptFieldSessionID, Expected: "session-1", Reported: "session-2"}
+		v := classify(agent.Result{Outcome: domain.OutcomeCompleted, Output: valid, Launch: launch, SessionID: "session-2"}, contract, timeouts)
+		if !slices.Equal(v.mismatches, []domain.ReceiptMismatch{want}) ||
+			!strings.Contains(v.detail, `sessionId: expected "session-1", reported "session-2"`) {
+			t.Errorf("mismatches %+v, detail %q", v.mismatches, v.detail)
+		}
+		// The receipt and the result report the same other session: listed once.
+		same := &domain.LaunchReceipt{SessionID: "session-2"}
+		v = classify(agent.Result{Outcome: domain.OutcomeCompleted, Launch: launch, Receipt: same, SessionID: "session-2"}, contract, timeouts)
+		if !slices.Equal(v.mismatches, []domain.ReceiptMismatch{want}) {
+			t.Errorf("the same contradiction is listed %d times: %+v", len(v.mismatches), v.mismatches)
+		}
+		// Two different sessions are two facts.
+		other := &domain.LaunchReceipt{SessionID: "session-3"}
+		v = classify(agent.Result{Outcome: domain.OutcomeCompleted, Launch: launch, Receipt: other, SessionID: "session-2"}, contract, timeouts)
+		if len(v.mismatches) != 2 || v.mismatches[0].Reported != "session-3" || v.mismatches[1] != want {
+			t.Errorf("mismatches %+v, want the receipt's and then the result's", v.mismatches)
+		}
+		// A receipt mismatch of another field and the session of the result are both listed.
+		v = classify(agent.Result{Outcome: domain.OutcomeCompleted, Launch: launch, Receipt: contradicting, SessionID: "session-2"}, contract, timeouts)
+		if len(v.mismatches) != 2 || v.mismatches[0].Field != domain.ReceiptFieldWorkingDirectory || v.mismatches[1] != want {
+			t.Errorf("mismatches %+v", v.mismatches)
+		}
+	})
+}
+
+// R-RUN-05: a result whose session differs from the launch fails the Attempt with
+// MissingEnvironment although the runtime reported no receipt and valid output.
+// The Turn record lists the mismatch, keeps the session that the host reported,
+// and discards the output (no output.json).
+func TestLaunchResultSessionThatDiffersFailsTheAttempt(t *testing.T) {
+	output := validOutput(t)
+	rt := fakeRuntime(func(c fake.Call) fake.Behavior {
+		// The fake reports the session of the call in the result; the Launch says
+		// that another one was set.
+		l := agent.Launch{Workspace: c.Request.Workspace, SessionID: "session-set-at-launch", Customization: c.Request.Customization}
+		return fake.Behavior{Output: output, Launch: &l}
+	})
+	v := newEnv(t, rt)
+	run := readyRun(t, v, phase1)
+	runDir := v.runDir(run.ID())
+	id, a := startAndAwait(t, run, implementerSpec(t, phase1))
+	if a.State != domain.AttemptStateFailed || a.ErrorClass != domain.ErrorClassMissingEnvironment || !a.Output.IsZero() {
+		t.Fatalf("the Attempt is %s with the error class %q and output %+v, want Failed with MissingEnvironment", a.State, a.ErrorClass, a.Output)
+	}
+	if !strings.Contains(a.Detail, "sessionId") {
+		t.Errorf("the detail %q does not name the session", a.Detail)
+	}
+	if outputExists(t, runDir, id) {
+		t.Error("output.json was written for a Turn whose session contradicts the launch")
+	}
+	rec := readTurnRecord(t, runDir, id)
+	call := rt.Calls()[0]
+	if len(rec.ReceiptMismatches) != 1 || rec.ReceiptMismatches[0] != (domain.ReceiptMismatch{
+		Field: domain.ReceiptFieldSessionID, Expected: "session-set-at-launch", Reported: string(call.SessionID),
+	}) || !rec.Receipt.IsZero() || !rec.OutputDiscarded || rec.Stop != "" {
+		t.Errorf("the Turn record has the mismatches %+v, receipt %+v, outputDiscarded %v and stop %q", rec.ReceiptMismatches, rec.Receipt, rec.OutputDiscarded, rec.Stop)
+	}
 }
 
 // R-MAN-03: the Turn record keeps the receipt, which holds the version of the

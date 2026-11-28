@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/strictjson"
@@ -405,6 +406,8 @@ func TestAttemptBindingValidateRules(t *testing.T) {
 		{"an effort over the limit", func(b *AttemptBinding) { b.Effort = text(257) }, "/effort", nil},
 		{"invalid UTF-8 in the model", func(b *AttemptBinding) { b.Model = "a\xffb" }, "/model", nil},
 		{"invalid UTF-8 in the effort", func(b *AttemptBinding) { b.Effort = "a\xffb" }, "/effort", nil},
+		{"a NUL byte in the model", func(b *AttemptBinding) { b.Model = "opus\x00" }, "/model", nil},
+		{"a NUL byte in the effort", func(b *AttemptBinding) { b.Effort = "high\x00" }, "/effort", nil},
 		{"a workspace at the limit", func(b *AttemptBinding) { b.Workspace = "/" + text(4095) }, "", nil},
 		{"a workspace over the limit", func(b *AttemptBinding) { b.Workspace = "/" + text(4096) }, "/workspace", nil},
 		{"a relative workspace", func(b *AttemptBinding) { b.Workspace = "work/repo" }, "/workspace", nil},
@@ -1032,8 +1035,11 @@ func TestImplementationResultSchema(t *testing.T) {
 	}
 
 	// The texts and the lists carry the limits of Validate.
-	if got := prop("summary"); got["type"] != "string" || got["minLength"] != float64(1) || got["maxLength"] != float64(MaxTextBytes) {
-		t.Errorf("summary is %v, want a string of 1 to %d characters", got, MaxTextBytes)
+	// The schema counts characters and Validate counts bytes, so maxLength is the
+	// byte limit divided by 4, the worst case of UTF-8 (schemaMaxTextLength).
+	const wantLength = MaxTextBytes / 4
+	if got := prop("summary"); got["type"] != "string" || got["minLength"] != float64(1) || got["maxLength"] != float64(wantLength) {
+		t.Errorf("summary is %v, want a string of 1 to %d characters", got, wantLength)
 	}
 	files := prop("reportedChangedFiles")
 	fileItems, _ := files["items"].(map[string]any)
@@ -1043,8 +1049,43 @@ func TestImplementationResultSchema(t *testing.T) {
 	issues := prop("issues")
 	issueItems, _ := issues["items"].(map[string]any)
 	if issues["type"] != "array" || issueItems["type"] != "string" ||
-		issueItems["minLength"] != float64(1) || issueItems["maxLength"] != float64(MaxTextBytes) {
-		t.Errorf("issues is %v, want an array of strings of 1 to %d characters", issues, MaxTextBytes)
+		issueItems["minLength"] != float64(1) || issueItems["maxLength"] != float64(wantLength) {
+		t.Errorf("issues is %v, want an array of strings of 1 to %d characters", issues, wantLength)
+	}
+	if schemaMaxTextLength != wantLength {
+		t.Errorf("schemaMaxTextLength is %d, want %d", schemaMaxTextLength, wantLength)
+	}
+
+	// Any text that the schema accepts passes the byte limit of Validate: the
+	// longest one, of the widest characters, still fits. A character of 1, 2, 3
+	// and 4 bytes each is tried at the maximal length of the schema.
+	for _, char := range []string{"x", "é", "日", "😀"} {
+		if len(char) > 4 || utf8.RuneCountInString(char) != 1 {
+			t.Fatalf("%q is not one character of at most 4 bytes", char)
+		}
+		for _, field := range []struct {
+			name   string
+			length float64
+			result func(text string) ImplementationResult
+		}{
+			{"summary", prop("summary")["maxLength"].(float64), func(text string) ImplementationResult {
+				return ImplementationResult{SchemaVersion: 1, Status: StatusImplemented, Summary: text}
+			}},
+			{"issue", issueItems["maxLength"].(float64), func(text string) ImplementationResult {
+				return ImplementationResult{SchemaVersion: 1, Status: StatusImplemented, Summary: "s", Issues: []string{text}}
+			}},
+		} {
+			text := strings.Repeat(char, int(field.length))
+			if len(text) > MaxTextBytes {
+				t.Errorf("a %s of %v characters of %q has %d bytes, over the byte limit %d", field.name, field.length, char, len(text), MaxTextBytes)
+			}
+			if err := field.result(text).Validate(); err != nil {
+				t.Errorf("a %s that the schema accepts (%v characters of %q) fails Validate: %v", field.name, field.length, char, err)
+			}
+		}
+	}
+	if got := len(strings.Repeat("😀", wantLength)); got != MaxTextBytes {
+		t.Errorf("the widest text that the schema accepts has %d bytes, want exactly the limit %d", got, MaxTextBytes)
 	}
 
 	// A valid result, encoded as the engine stores it, has exactly the schema's

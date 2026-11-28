@@ -245,6 +245,78 @@ func TestValidateRole(t *testing.T) {
 	}
 }
 
+// R-RUN-04, R-RUN-09: args are extra options for the host, and the prompt is
+// passed separately. The list must begin with an option, and no element may hold
+// a NUL byte, which a command line cannot carry. These violations match
+// ErrInvalidRoleSettings and none of the specific sentinels.
+func TestValidateRoleChecksTheShapeOfArgs(t *testing.T) {
+	d := testDescription()
+	specific := []error{
+		agent.ErrRuntimeUnavailable, agent.ErrOwnedArgument, agent.ErrOwnedEnvironment,
+		agent.ErrCapabilityMissing, agent.ErrRoleDefinitionTooLarge,
+	}
+	tests := []struct {
+		name    string
+		args    []string
+		mention []string // empty: the args are valid
+	}{
+		{name: "no args"},
+		{name: "an option first, with its value after it", args: []string{"--model-hint", "value", "--other"}},
+		{name: "a short option first", args: []string{"-x", "value"}},
+		{name: "an option with an attached value first", args: []string{"--level=3"}},
+		{name: "a value first", args: []string{"value", "--other"}, mention: []string{"agents.implementer.args[0]", `"value"`, "begin with an option"}},
+		{name: "a bare hyphen first", args: []string{"-", "--other"}, mention: []string{"agents.implementer.args[0]", `"-"`}},
+		{name: "a negative number first", args: []string{"-1", "--other"}, mention: []string{"agents.implementer.args[0]", `"-1"`}},
+		{name: "a hyphen and a digit as a long form", args: []string{"--1"}, mention: []string{"args[0]"}},
+		{name: "a value first is refused although an option follows", args: []string{"foo", "--bar", "baz"}, mention: []string{"args[0]"}},
+		{name: "a lone value", args: []string{"value"}, mention: []string{"args[0]"}},
+		{name: "an empty first element", args: []string{"", "--other"}, mention: []string{"args[0]"}},
+		{name: "a NUL byte in the only element", args: []string{"-\x00"}, mention: []string{"agents.implementer.args[0]", "NUL"}},
+		{name: "a NUL byte in a later element", args: []string{"--other", "a\x00b"}, mention: []string{"agents.implementer.args[1]", "NUL"}},
+		{name: "a NUL byte as a whole element", args: []string{"--other", "\x00"}, mention: []string{"args[1]", "NUL"}},
+		{name: "a NUL byte in the first element of a value-first list", args: []string{"v\x00"}, mention: []string{"args[0]", "NUL", "begin with an option"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := agent.ValidateRole(d, domain.RoleImplementer, agent.RoleSettings{Args: tt.args})
+			if len(tt.mention) == 0 {
+				if err != nil {
+					t.Fatalf("ValidateRole = %v, want no error", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("ValidateRole = nil, want an error")
+			}
+			if !errors.Is(err, agent.ErrInvalidRoleSettings) {
+				t.Errorf("the error does not match ErrInvalidRoleSettings: %v", err)
+			}
+			for _, kind := range specific {
+				if errors.Is(err, kind) {
+					t.Errorf("the error matches the specific sentinel %v: %v", kind, err)
+				}
+			}
+			for _, frag := range tt.mention {
+				if !strings.Contains(err.Error(), frag) {
+					t.Errorf("the message does not mention %q: %v", frag, err)
+				}
+			}
+		})
+	}
+
+	// The shape is reported together with the other violations, and the name of
+	// the role comes from the call.
+	err := agent.ValidateRole(d, domain.RolePlanner, agent.RoleSettings{Args: []string{"value", "--fake-owned"}})
+	if !errors.Is(err, agent.ErrOwnedArgument) || !errors.Is(err, agent.ErrInvalidRoleSettings) {
+		t.Errorf("ValidateRole = %v, want the owned argument and the invalid setting reported together", err)
+	}
+	for _, frag := range []string{"agents.planner.args[0]", "agents.planner.args[1]"} {
+		if err == nil || !strings.Contains(err.Error(), frag) {
+			t.Errorf("the message does not mention %q: %v", frag, err)
+		}
+	}
+}
+
 // Each violation matches the general sentinel, and only its own specific one.
 func TestValidateRoleKindsAreSeparate(t *testing.T) {
 	d := testDescription()

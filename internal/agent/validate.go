@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -99,6 +100,12 @@ func isShortOption(o string) bool {
 	return len(o) >= 2 && o[0] == '-' && o[1] != '-' && utf8.RuneCountInString(o) == 2
 }
 
+// optionStart matches the start of a command-line option as option parsers
+// read it: one or two hyphens and a letter. A bare "-" or a negative number
+// such as "-1" is read as a value, and an option that takes several values
+// would absorb it.
+var optionStart = regexp.MustCompile(`^--?[A-Za-z]`)
+
 // ValidateRole checks the settings of one role against what the runtime
 // described. It reports every violation, joined into one error, and it never
 // stops at the first. Each violation matches ErrInvalidRoleSettings and one
@@ -107,6 +114,11 @@ func isShortOption(o string) bool {
 //   - ErrRuntimeUnavailable: the role names a runtime other than d.Name. An
 //     empty name stands for d.Name;
 //   - ErrOwnedArgument: an element of args that OwnsArgument reports;
+//   - no specific sentinel, only ErrInvalidRoleSettings: an element of args that
+//     contains a NUL byte, which no command line can carry, and a first element
+//     of args that does not begin with '-'. Args are extra options for the host
+//     and the prompt is passed separately, so the list must start with an option
+//     and a value can only follow the option that it belongs to;
 //   - ErrOwnedEnvironment: an env name that d.OwnedEnv lists;
 //   - ErrCapabilityMissing: hostCustomization isolated, subagents readOnly or
 //     scopeEnforcement host without the matching capability. Only an explicit
@@ -129,6 +141,17 @@ func ValidateRole(d Description, role domain.Role, s RoleSettings) error {
 		bad(ErrRuntimeUnavailable, "%s.runtime: the runtime %q is not available, this engine has %q", at, s.Runtime, d.Name)
 	}
 	for i, arg := range s.Args {
+		if strings.IndexByte(arg, 0) >= 0 {
+			// exec refuses an argument with a NUL byte, so every launch of the role
+			// would fail with EINVAL (R-RUN-04).
+			bad(ErrInvalidRoleSettings, "%s.args[%d]: the argument contains a NUL byte, which cannot be passed in a command line", at, i)
+		}
+		if i == 0 && !optionStart.MatchString(arg) {
+			// args are extra options for the host, and the prompt is passed
+			// separately: a first element that is a value would be read as the
+			// value of whatever option precedes args, or as the prompt (R-RUN-09).
+			bad(ErrInvalidRoleSettings, "%s.args[0]: %q does not begin with an option ('-' or '--' and a letter): args are extra options for the host and must start with an option", at, arg)
+		}
 		if OwnsArgument(d.OwnedArgs, arg) {
 			bad(ErrOwnedArgument, "%s.args[%d]: %q is an option that the runtime %q sets itself", at, i, arg, d.Name)
 		}

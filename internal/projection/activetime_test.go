@@ -23,6 +23,14 @@ func span(n int, role domain.Role, revision int, phase domain.PhaseID, start, en
 	}
 }
 
+// launched builds an Attempt that was scheduled at scheduled, started at started
+// and ended at end (in minutes after baseTime): its launch took some time.
+func launched(n int, role domain.Role, revision int, phase domain.PhaseID, scheduled, started, end float64) Attempt {
+	a := span(n, role, revision, phase, scheduled, end)
+	a.StartedAt = at(started)
+	return a
+}
+
 func TestActiveTimeIsTheUnionOfTheIntervals(t *testing.T) {
 	const impl = domain.RoleImplementer
 	tests := []struct {
@@ -42,6 +50,9 @@ func TestActiveTimeIsTheUnionOfTheIntervals(t *testing.T) {
 			span(1, impl, 1, phase1, 0, 10), span(2, impl, 1, phase1, 8, 12), span(3, impl, 1, phase1, 30, 33)}, minutes(15)},
 		{"the order of the Attempts does not matter", []Attempt{
 			span(3, impl, 1, phase1, 30, 33), span(2, impl, 1, phase1, 8, 12), span(1, impl, 1, phase1, 0, 10)}, minutes(15)},
+		{"an Attempt is charged from its launch intent, not from its start", []Attempt{launched(1, impl, 1, phase1, 0, 4, 10)}, minutes(10)},
+		{"the launch of one Attempt overlaps the run of another", []Attempt{
+			span(1, impl, 1, phase1, 0, 10), launched(2, impl, 1, phase1, 8, 12, 20)}, minutes(20)},
 		{"an interval whose end is not after its start is empty", []Attempt{span(1, impl, 1, phase1, 5, 5)}, 0},
 		{"an interval that ends before it starts is empty", []Attempt{span(1, impl, 1, phase1, 9, 5)}, 0},
 	}
@@ -89,20 +100,22 @@ func TestActiveTimeChargesAnAttemptWithoutAnEnd(t *testing.T) {
 		timeout time.Duration
 		want    time.Duration
 	}{
-		{"a Running Attempt is charged up to now", running(10), 17, 0, minutes(7)},
-		{"a Running Attempt that crashed three hours ago is charged the Turn timeout, not three hours", running(0), 180, time.Hour, time.Hour},
-		{"without a Turn timeout the whole time is charged", running(0), 180, 0, minutes(180)},
-		{"a Running Attempt within the Turn timeout is charged up to now", running(0), 30, time.Hour, minutes(30)},
+		// running(n) was scheduled at n-1 and started at n: the launch is charged.
+		{"a Running Attempt is charged from ScheduledAt up to now", running(10), 17, 0, minutes(8)},
+		{"a Running Attempt that crashed three hours ago is charged the Turn timeout from ScheduledAt, not three hours", running(0), 180, time.Hour, time.Hour},
+		{"without a Turn timeout the whole time from ScheduledAt is charged", running(0), 180, 0, minutes(181)},
+		{"a Running Attempt within the Turn timeout is charged from ScheduledAt up to now", running(0), 30, time.Hour, minutes(31)},
 		{"a Scheduled Attempt is charged from ScheduledAt", scheduled, 25, 0, minutes(15)},
 		{"a Scheduled Attempt is capped at the Turn timeout too", scheduled, 600, 30 * time.Minute, minutes(30)},
 		{"an Unknown Attempt without StartedAt is charged from ScheduledAt", unknown, 40, 0, minutes(30)},
-		{"an Unknown Attempt that had started is charged from StartedAt", unknownStarted, 40, 0, minutes(29)},
-		{"a WaitingForUser Attempt ends at UpdatedAt", waiting, 500, time.Hour, minutes(7)},
+		{"an Unknown Attempt that had started is charged from ScheduledAt, not from StartedAt", unknownStarted, 40, 0, minutes(30)},
+		{"a WaitingForUser Attempt is charged from ScheduledAt to UpdatedAt", waiting, 500, time.Hour, minutes(8)},
 		{"a reconciled Attempt without StartedAt runs from ScheduledAt to its end", reconciled, 500, time.Hour, minutes(15)},
 		{"an Abandoned Attempt that never started contributes nothing", abandoned, 500, 0, 0},
-		{"an Abandoned Attempt that had started is charged to its end", abandonedAfterStart, 500, 0, minutes(18)},
+		{"an Abandoned Attempt that had started is charged from ScheduledAt to its end", abandonedAfterStart, 500, 0, minutes(20)},
 		{"the Turn timeout does not cut an interval whose end is recorded", span(7, domain.RoleImplementer, 1, phase1, 0, 90), 500, time.Hour, minutes(90)},
-		{"now before the start charges nothing", running(10), 5, 0, 0},
+		{"now before ScheduledAt charges nothing", running(10), 5, 0, 0},
+		{"now between ScheduledAt and StartedAt charges the launch", running(10), 9.5, 0, minutes(0.5)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -150,7 +163,9 @@ func TestActiveTimeOfAPhaseSelectsByRevisionAndPhase(t *testing.T) {
 	}
 }
 
-// TestActiveTimeOfAnEventDrivenRun measures a State that the reducer built.
+// TestActiveTimeOfAnEventDrivenRun measures a State that the reducer built. The
+// Attempt is charged from its launch intent: the stretch between AttemptScheduled
+// and AttemptStarted counts, and AttemptStarted does not change what was charged.
 func TestActiveTimeOfAnEventDrivenRun(t *testing.T) {
 	r := reachPhase(t, domain.PhaseStateRunning) // the Implementer Attempt is Scheduled
 	id := r.lastAttempt()
@@ -161,13 +176,22 @@ func TestActiveTimeOfAnEventDrivenRun(t *testing.T) {
 	}
 	r.do(domain.AttemptStarted{AttemptID: id})
 	started := attemptOf(t, r.state, id)
-	if got, want := r.state.PhaseActiveTime(1, phase1, started.StartedAt.Add(3*time.Minute), 0), 3*time.Minute; got != want {
-		t.Errorf("a Running Attempt: PhaseActiveTime = %v, want %v", got, want)
+	if !started.StartedAt.After(started.ScheduledAt) {
+		t.Fatalf("the Attempt started at %v, not after its launch intent at %v", started.StartedAt, started.ScheduledAt)
+	}
+	if got, want := r.state.PhaseActiveTime(1, phase1, now, 0), 12*time.Minute; got != want {
+		t.Errorf("a Running Attempt at the same time: PhaseActiveTime = %v, want %v: the start changes nothing", got, want)
+	}
+	if got, want := r.state.PhaseActiveTime(1, phase1, started.StartedAt.Add(3*time.Minute), 0), started.StartedAt.Add(3*time.Minute).Sub(started.ScheduledAt); got != want {
+		t.Errorf("a Running Attempt: PhaseActiveTime = %v, want %v, from ScheduledAt", got, want)
 	}
 	r.do(domain.AttemptFinished{AttemptID: id, Output: ref(t, domain.AttemptOutputPath(id, 1))})
 	ended := attemptOf(t, r.state, id)
-	if got, want := r.state.PhaseActiveTime(1, phase1, ended.EndedAt.Add(time.Hour), 0), ended.EndedAt.Sub(ended.StartedAt); got != want {
-		t.Errorf("an ended Attempt: PhaseActiveTime = %v, want %v", got, want)
+	if got, want := r.state.PhaseActiveTime(1, phase1, ended.EndedAt.Add(time.Hour), 0), ended.EndedAt.Sub(ended.ScheduledAt); got != want {
+		t.Errorf("an ended Attempt: PhaseActiveTime = %v, want %v, from ScheduledAt", got, want)
+	}
+	if ended.EndedAt.Sub(ended.ScheduledAt) <= ended.EndedAt.Sub(ended.StartedAt) {
+		t.Fatalf("the test does not tell the two starts apart: scheduled %v, started %v, ended %v", ended.ScheduledAt, ended.StartedAt, ended.EndedAt)
 	}
 }
 

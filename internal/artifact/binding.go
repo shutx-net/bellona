@@ -3,6 +3,7 @@ package artifact
 import (
 	"errors"
 	"path"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/shutx-net/bellona/internal/domain"
@@ -137,6 +138,11 @@ func (b AttemptBinding) Validate() error {
 	} {
 		if err := checkLimitedText(c.pointer, c.value, maxBindingTextBytes); err != nil {
 			return err
+		}
+		if strings.IndexByte(c.value, 0) >= 0 {
+			// The runtime's command line carries these values, and it cannot
+			// carry a NUL byte.
+			return invalid(c.pointer, "contains a NUL byte")
 		}
 	}
 	return checkWorkspace("/workspace", b.Workspace)

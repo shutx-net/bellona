@@ -26,8 +26,14 @@
 // record its state; then the termination of the process group; then a forced
 // kill. Request.Timeouts.Grace is the wait at each of the two waiting stages,
 // between the interrupt and the termination and between the termination and
-// the kill, so the stop takes at most about twice the grace period. A stop
-// leaves a record of its stages in Result.Stages.
+// the kill, so the stages take at most about twice the grace period. That is
+// not the whole bound of a stop. After the forced kill the runtime waits, for a
+// bounded time, for the process group to die; and when a descendant that left
+// the group holds the output pipes open, it waits one more grace period for them
+// before it gives up on the output and reports Result.PipesHeldOpen. An
+// execution therefore ends within about twice the grace period plus those two
+// bounded waits, and a caller that needs a number must add them. A stop leaves
+// a record of its stages in Result.Stages.
 //
 // The runtime enforces the Turn and startup timeouts of the Request. The engine
 // enforces the Phase and Run limits, and does so by calling Cancel. Whoever
@@ -279,7 +285,12 @@ type Request struct {
 
 // Result is what the runtime knows when the execution has ended.
 type Result struct {
-	// SessionID is the Session the Turn ran in.
+	// SessionID is the Session the Turn ran in, as far as the runtime knows it:
+	// the one that the host reported, or else the one that Bellona set. When the
+	// host reports a session ID that differs from Launch.SessionID (both set),
+	// this field carries the reported one, and the engine treats the difference
+	// like a launch receipt that contradicts the launch, with or without a
+	// receipt (R-RUN-05).
 	SessionID domain.SessionID
 	// Outcome comes from the host's own result, never from the exit code
 	// alone, because a host can exit successfully after refusing the calls
@@ -326,7 +337,8 @@ type Result struct {
 }
 
 // Launch is what the runtime applied to the process. The engine compares it
-// with the launch receipt (CheckReceipt) and records it with the Turn.
+// with the launch receipt (CheckReceipt) and with the session ID of the result,
+// and records it with the Turn.
 type Launch struct {
 	// Workspace is the resolved working directory.
 	Workspace string

@@ -18,8 +18,11 @@
 // does everything that needs the group ID, and only then reaps the leader.
 // The signals of a stop come from another goroutine, so they are sent under a
 // lock that the reaping takes too, and none is sent once the leader has been
-// reaped. The cleanup kill is sent by the goroutine that does the reaping, before
-// it reaps. Members of the group are found by their group membership in /proc,
+// reaped. Before it signals, the stop also asks the kernel, without reaping,
+// whether the leader has ended (waitid with WNOHANG and WNOWAIT), because the
+// goroutine that observes the end may not have run yet: a process that ended on
+// its own before the stop began gets no signal and no stage. The cleanup kill is
+// sent by the goroutine that does the reaping, before it reaps. Members of the group are found by their group membership in /proc,
 // never by a remembered PID, and a descendant that left the group is not
 // touched: the supervisor cannot know that a process that it did not start is
 // the one it meant (SPEC §11.2).
@@ -275,8 +278,18 @@ func (p *Process) Wait() Exit {
 // ended after Grace, it sends SIGTERM to the process group and records a
 // terminate stage. After another Grace it sends SIGKILL to the group and
 // records a kill stage. A stage is skipped, and the stop ends, as soon as the
-// leader has ended; whatever remains of the group is then killed by the
-// supervisor itself. Use Wait or Done to learn that the command has ended.
+// leader has ended, also when its end has not been noticed yet (send checks with
+// waitid), so a process that ended on its own before the stop began gets no
+// stage; whatever remains of the group is then killed by the supervisor itself.
+// Use Wait or Done to learn that the command has ended.
+//
+// The stop is bounded, but not by twice the grace period alone. That is the bound
+// of the stages: up to Grace after the interrupt and up to Grace after the
+// termination. After the kill, the supervisor waits for the members of the
+// process group to die for at most groupDeathBound of real time, and then for the
+// output pipes for at most one more Grace, when a descendant that left the group
+// holds them. Wait returns after all of that: in the worst case about three
+// grace periods and groupDeathBound after Stop.
 func (p *Process) Stop() {
 	p.stopOnce.Do(func() {
 		select {
@@ -318,6 +331,15 @@ func (p *Process) graceOrExit() bool {
 // signal was sent. It reports true when nothing was sent because the leader has
 // ended, which stops the stages. A signal that fails for another reason is not
 // recorded and the stages go on.
+//
+// A leader that has ended is a zombie until it is reaped, and a signal to a
+// zombie succeeds. The check of p.exited is not enough for the tie rule (a
+// process that ends on its own before any stop begins has no stop cause): the
+// goroutine that closes p.exited may not have run yet, although the leader has
+// already ended. So send asks the kernel, under the lock that the reaping takes
+// too, with waitid(WNOHANG|WNOWAIT), which does not reap. The leader cannot be
+// reaped while the lock is held, and one that ends after the check began its
+// end after the stop did, so the stage is rightly recorded.
 func (p *Process) send(a Action, sig syscall.Signal, group bool) (ended bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -326,7 +348,7 @@ func (p *Process) send(a Action, sig syscall.Signal, group bool) (ended bool) {
 		return true
 	default:
 	}
-	if p.reaped {
+	if p.reaped || leaderEnded(p.pid) {
 		return true
 	}
 	target := p.pid
@@ -487,6 +509,39 @@ func waitExit(pid int) {
 			uintptr(unsafe.Pointer(&info[0])), syscall.WEXITED|syscall.WNOWAIT, 0, 0)
 		if errno != syscall.EINTR {
 			return
+		}
+	}
+}
+
+// siginfoPIDOffset is the offset of si_pid in the siginfo_t that waitid fills in:
+// a header of three ints, then the union of the signal data, which is aligned
+// like a long.
+const siginfoPIDOffset = (3*4 + int(unsafe.Sizeof(uintptr(0))) - 1) &^ (int(unsafe.Sizeof(uintptr(0))) - 1)
+
+// leaderEnded reports whether the process pid, a child of the caller, has
+// terminated, whether or not anyone has noticed: waitid with WNOHANG and WNOWAIT
+// looks at the child without waiting and without reaping it, so a leader that is
+// a zombie stays one, keeping its PID and its process group ID. A child that is
+// not there any more (ECHILD) has ended too. When the question fails for another
+// reason the leader counts as running, so that a stop is not silently dropped.
+//
+// The caller must hold Process.mu, so that the reaping cannot make the PID
+// available again between this call and the signal that follows it.
+func leaderEnded(pid int) bool {
+	// siginfo_t is 128 bytes and is zeroed first: with WNOHANG the kernel leaves
+	// si_pid at 0 when the child has not changed state.
+	var info [16]uint64
+	for {
+		_, _, errno := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid),
+			uintptr(unsafe.Pointer(&info[0])), syscall.WEXITED|syscall.WNOHANG|syscall.WNOWAIT, 0, 0)
+		switch errno {
+		case 0:
+			return *(*int32)(unsafe.Add(unsafe.Pointer(&info[0]), siginfoPIDOffset)) != 0
+		case syscall.EINTR:
+		case syscall.ECHILD:
+			return true
+		default:
+			return false
 		}
 	}
 }

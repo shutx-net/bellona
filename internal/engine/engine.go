@@ -57,7 +57,8 @@
 //
 //  1. a Wait error ends in AttemptOutcomeUnknown;
 //  2. an outcome that is not an execution outcome ends in AttemptOutcomeUnknown;
-//  3. a launch receipt that contradicts the launch (agent.CheckReceipt), or the
+//  3. a launch receipt that contradicts the launch (agent.CheckReceipt), a
+//     session ID in the result that differs from the one set at launch, or the
 //     stop cause receipt_mismatch, ends in AttemptFailed with the error class
 //     MissingEnvironment;
 //  4. the stop cause turn_timeout ends in AttemptTimedOut;

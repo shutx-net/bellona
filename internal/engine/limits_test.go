@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shutx-net/bellona/internal/agent"
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/projection"
@@ -18,8 +19,12 @@ import (
 // R-FSM-06, R-BUD-01, R-PROC-02 to R-PROC-04; T-01, T-05, T-15). Every test runs
 // on a fakeclock.Clock that the engine uses for both its Clock and its After, so
 // no test sleeps: a test waits for the deadline timer with WaitForDuration and
-// for the Attempt to be Running before it advances the clock, because the active
-// time of an Attempt starts when AttemptStarted is committed.
+// for the Attempt to be Running before it advances the clock. The active time of
+// an Attempt is charged from the commit of its launch intent (AttemptScheduled),
+// and the deadline is measured from the same commit. In most tests the fake clock
+// does not move between AttemptScheduled and AttemptStarted, so the two coincide;
+// the tests with a slow launch (slowLaunch) move it in Start and so tell the start
+// of the charge apart from the commit of AttemptStarted.
 
 // limitsStart is the time at which the fake clock of the limit tests starts.
 var limitsStart = time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
@@ -51,8 +56,10 @@ func (v *limitsEnv) ready(t *testing.T, phases ...domain.PhaseID) *Run {
 }
 
 // start launches an Implementer Attempt for the Phase, waits until its deadline
-// timer is pending, and waits until the Attempt is Running, which is the moment
-// from which its time is charged. It returns the Attempt.
+// timer is pending, and waits until the Attempt is Running, so that the clock is
+// not advanced before the launch is confirmed. The time of the Attempt is charged
+// from its launch intent, which the fake clock has not moved from here unless the
+// runtime is a slowLaunch. It returns the Attempt.
 func (v *limitsEnv) start(t *testing.T, run *Run, phase domain.PhaseID, deadline time.Duration) domain.AttemptID {
 	t.Helper()
 	id, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase))
@@ -163,6 +170,95 @@ func heldRuntime(t *testing.T) (rt *fake.Runtime, release func(call int)) {
 		return fake.Behavior{Gate: gates[c.Seq-1], Output: out}
 	})
 	return rt, func(call int) { close(gates[call-1]) }
+}
+
+// slowLaunch wraps a runtime so that every Start first moves the fake clock of the
+// test forward by delay and then delegates: the launch takes delay of fake time, so
+// AttemptStarted is committed delay after AttemptScheduled. Only Start is wrapped;
+// Describe and Resume are the runtime's own.
+type slowLaunch struct {
+	agent.Runtime
+	fc    *fakeclock.Clock
+	delay time.Duration
+}
+
+func (r *slowLaunch) Start(ctx context.Context, req agent.Request) (agent.Execution, error) {
+	r.fc.Advance(r.delay)
+	return r.Runtime.Start(ctx, req)
+}
+
+// newSlowLaunchEnv makes a limitsEnv whose engine runs rt behind a slowLaunch that
+// takes delay per launch.
+func newSlowLaunchEnv(t *testing.T, rt *fake.Runtime, execution string, delay time.Duration) *limitsEnv {
+	t.Helper()
+	wrapper := &slowLaunch{Runtime: rt, delay: delay}
+	v := newLimitsEnv(t, nil, execution, func(o *Options) { o.Runtime = wrapper })
+	// No launch has happened yet, and the first request to the control loop that
+	// follows is what starts the goroutine that reads fc, so the write is ordered.
+	wrapper.fc = v.fc
+	return v
+}
+
+// R-FSM-06, R-BUD-01, R-PROC-03, SPEC §11.2: the Run time cut leaves the used time
+// at the limit although the launch took time. The deadline is measured when the
+// launch intent is committed; an Attempt that is charged only from AttemptStarted
+// would be charged limit minus the launch, the limit would not be reached, the Run
+// would not be blocked, and the next launch would be accepted.
+func TestRunTimeLimitCutBlocksTheRunAfterASlowLaunch(t *testing.T) {
+	const launch = time.Second
+	rt, _ := heldRuntime(t)
+	v := newSlowLaunchEnv(t, rt, `"timeout": "10m"`, launch)
+	run := v.ready(t, phase1, phase2)
+
+	id := v.start(t, run, phase1, 10*time.Minute) // the clock is now one second past the intent
+	started, ok := stateOf(t, run).Attempt(id)
+	if !ok {
+		t.Fatalf("the state has no Attempt %s", id)
+	}
+	if got := started.StartedAt.Sub(started.ScheduledAt); got != launch {
+		t.Fatalf("the launch took %s between AttemptScheduled and AttemptStarted, want %s", got, launch)
+	}
+	v.fc.Advance(10*time.Minute - launch) // the deadline falls at ScheduledAt + 10m
+	a := v.awaitCut(t, run, id, artifact.CancelCauseRunTimeLimit)
+	if got := a.EndedAt.Sub(a.ScheduledAt); got != 10*time.Minute {
+		t.Fatalf("the Attempt ended %s after its launch intent, want 10m", got)
+	}
+
+	s := stateOf(t, run)
+	if got := s.RunActiveTime(v.fc.Now(), time.Hour); got < 10*time.Minute {
+		t.Errorf("the Run active time is %s after the cut, below the limit of 10m", got)
+	}
+	requireBlockedForRunTime(t, s, "10m0s")
+	// A further launch is refused for the Run time limit and changes nothing.
+	v.requireRefused(t, run, rt, phase2, "Run time limit of 10m0s")
+	equalStates(t, "Replay against the live state", stateOf(t, run), replayed(t, v.runDir(run.ID())))
+}
+
+// R-FSM-06, R-BUD-01, R-PROC-04, SPEC §11.2: the same for the Phase time cut. The
+// Phase's next launch is refused with ErrLimitReached, where a charge from
+// AttemptStarted would leave the Phase one launch short of its limit and accept it.
+func TestPhaseTimeLimitCutRefusesTheNextLaunchAfterASlowLaunch(t *testing.T) {
+	const launch = time.Second
+	rt, _ := heldRuntime(t)
+	v := newSlowLaunchEnv(t, rt, `"phaseTimeout": "10m"`, launch)
+	run := v.ready(t, phase1)
+
+	id := v.start(t, run, phase1, 10*time.Minute)
+	v.fc.Advance(10*time.Minute - launch)
+	a := v.awaitCut(t, run, id, artifact.CancelCausePhaseTimeLimit)
+	if got := a.EndedAt.Sub(a.ScheduledAt); got != 10*time.Minute {
+		t.Fatalf("the Attempt ended %s after its launch intent, want 10m", got)
+	}
+	s := stateOf(t, run)
+	if got := s.PhaseActiveTime(1, phase1, v.fc.Now(), time.Hour); got < 10*time.Minute {
+		t.Errorf("the Phase active time is %s after the cut, below the limit of 10m", got)
+	}
+
+	// The retry decision is the driver's; the test authorizes it, so that the limit
+	// is the only reason for the refusal.
+	mustPropose(t, run, domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseAttemptFailed})
+	mustPropose(t, run, domain.PhaseRetryAuthorized{Revision: 1, PhaseID: phase1})
+	v.requireRefused(t, run, rt, phase1, "Phase time limit of 10m0s")
 }
 
 // R-PROC-02, R-PROC-04, R-FSM-06 (T-05): the Phase time limit cuts the running

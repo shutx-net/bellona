@@ -1264,3 +1264,43 @@ func TestReceiptMismatchAndPermissionDenialValidate(t *testing.T) {
 		t.Error("Decode accepted an unknown receipt field")
 	}
 }
+
+// R-RUN-04: a role definition with a NUL byte is refused, wherever the byte is,
+// because a command line cannot carry it and every launch would fail. The other
+// rules of the validation are not touched.
+func TestValidateRoleDefinitionsRejectsANULByte(t *testing.T) {
+	good := func() []RoleDefinition {
+		defs := make([]RoleDefinition, 0, len(Roles()))
+		for _, r := range Roles() {
+			defs = append(defs, RoleDefinition{Role: r, Content: []byte("the definition of " + string(r) + "\n")})
+		}
+		return defs
+	}
+	if err := ValidateRoleDefinitions(good()); err != nil {
+		t.Fatalf("the definitions of the test are invalid: %v", err)
+	}
+	for _, tt := range []struct {
+		name    string
+		content string
+	}{
+		{"only a NUL byte", "\x00"},
+		{"at the start", "\x00text"},
+		{"in the middle", "text\x00text"},
+		{"at the end", "text\x00"},
+		{"valid UTF-8 around it", "日本語\x00§\n"},
+	} {
+		for i, r := range Roles() {
+			t.Run(tt.name+" for "+string(r), func(t *testing.T) {
+				defs := good()
+				defs[i].Content = []byte(tt.content)
+				err := ValidateRoleDefinitions(defs)
+				if !errors.Is(err, ErrInvalidRoleDefinition) {
+					t.Fatalf("ValidateRoleDefinitions = %v, want ErrInvalidRoleDefinition", err)
+				}
+				if !strings.Contains(err.Error(), string(r)) || !strings.Contains(err.Error(), "NUL") {
+					t.Errorf("the error %q does not name the role %s and the NUL byte", err, r)
+				}
+			})
+		}
+	}
+}

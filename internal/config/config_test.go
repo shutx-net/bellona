@@ -288,6 +288,7 @@ func TestDecodeRejectsInvalidValues(t *testing.T) {
 		{"runtime starts with a digit", agent("planner", `"runtime":"1a"`), strictjson.ErrInvalidValue, "/agents/planner/runtime"},
 		{"runtime underscore", agent("planner", `"runtime":"claude_code"`), strictjson.ErrInvalidValue, "/agents/planner/runtime"},
 		{"blank model", agent("planner", `"model":"  "`), strictjson.ErrInvalidValue, "/agents/planner/model"},
+		{"NUL in model", agent("planner", `"model":"opus\u0000"`), strictjson.ErrInvalidValue, "/agents/planner/model"},
 
 		{"effort unknown mode", agent("planner", `"effort":{"mode":"auto"}`), strictjson.ErrInvalidValue, "/agents/planner/effort/mode"},
 		{"effort blank mode", agent("planner", `"effort":{"mode":""}`), strictjson.ErrInvalidValue, "/agents/planner/effort/mode"},
