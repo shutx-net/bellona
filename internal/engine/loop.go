@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/shutx-net/bellona/internal/agent"
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/domain"
+	"github.com/shutx-net/bellona/internal/manifest"
 	"github.com/shutx-net/bellona/internal/projection"
 	"github.com/shutx-net/bellona/internal/storage"
 	"github.com/shutx-net/bellona/internal/strictjson"
@@ -68,10 +70,11 @@ type exitInfo struct{ err error }
 // calls Store methods or touches the projected state, the waiters, the count of
 // running workers and the flags below (invariants 9 and 14).
 type loop struct {
-	eng   *Engine
-	id    domain.RunID
-	store *storage.Store
-	state projection.State
+	eng      *Engine
+	id       domain.RunID
+	store    *storage.Store
+	state    projection.State
+	manifest manifest.Manifest // the frozen manifest of the Run, read only
 
 	requests chan request
 	results  chan workerResult
@@ -86,19 +89,24 @@ type loop struct {
 	closing bool  // Close was requested: no new work, wait for the workers
 	failed  error // a storage failure stopped the Run handle (fail-stop)
 	waiters []waiter
-	caps    agent.Capabilities
-	hasCaps bool
+	desc    agent.Description // what the runtime reported about itself
+	hasDesc bool              // desc is set
 }
 
 // startRun starts the control loop of a Run that owns store, with state as the
-// state that the journal produces. It returns the handle.
-func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projection.State) *Run {
+// state that the journal produces and m as the manifest that the Run froze. It
+// returns the handle. desc is the description that Create already obtained from
+// the runtime, so that a created Run describes the runtime once; it is nil for
+// a Run that Open resumes, which describes the runtime at its first
+// StartAttempt.
+func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projection.State, m manifest.Manifest, desc *agent.Description) *Run {
 	workCtx, cancel := context.WithCancel(context.Background())
 	l := &loop{
 		eng:        e,
 		id:         id,
 		store:      store,
 		state:      state,
+		manifest:   m,
 		requests:   make(chan request),
 		results:    make(chan workerResult),
 		force:      make(chan struct{}),
@@ -106,6 +114,9 @@ func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projectio
 		exit:       &exitInfo{},
 		workCtx:    workCtx,
 		cancelWork: cancel,
+	}
+	if desc != nil {
+		l.desc, l.hasDesc = *desc, true
 	}
 	go l.run()
 	return newRun(l)
@@ -360,10 +371,14 @@ func (l *loop) await(req request) {
 	}
 }
 
-// startAttempt serves a StartAttempt request. AttemptScheduled is committed
-// before the runtime is called: when that commit fails, nothing is launched. The
-// same commit finalizes the Attempt binding, attempts/<id>/attempt.json, before
-// the event, so the binding is persisted with the launch intent (R-PER-09).
+// startAttempt serves a StartAttempt request. The runtime is described the
+// first time (a created Run already has its description), and the launch is
+// refused with ErrRuntimeMismatch, before an ID is drawn or anything is
+// committed, unless the manifest records this runtime for the role.
+// AttemptScheduled is committed before the runtime is called: when that commit
+// fails, nothing is launched. The same commit finalizes the Attempt binding,
+// attempts/<id>/attempt.json, before the event, so the binding is persisted
+// with the launch intent (R-PER-09).
 func (l *loop) startAttempt(req request) reply {
 	spec := req.spec
 	switch {
@@ -379,19 +394,21 @@ func (l *loop) startAttempt(req request) reply {
 	if rt == nil {
 		return reply{err: ErrNoRuntime}
 	}
-	if !l.hasCaps {
-		caps, err := rt.Capabilities(req.ctx)
-		if err != nil {
-			return reply{err: fmt.Errorf("engine: query the runtime capabilities: %w", err)}
-		}
-		l.caps, l.hasCaps = caps, true
+	desc, err := l.describe(req.ctx, rt)
+	if err != nil {
+		return reply{err: err}
+	}
+	// The runtime must be the one that the Run recorded for the role. Nothing is
+	// drawn or committed before this agreement is checked.
+	if err := l.checkRuntime(spec.Role, desc); err != nil {
+		return reply{err: err}
 	}
 	id, err := domain.NewAttemptID(l.eng.rand)
 	if err != nil {
 		return reply{err: fmt.Errorf("engine: draw an Attempt ID: %w", err)}
 	}
 	var session domain.SessionID
-	if l.caps.SessionIDBeforeLaunch {
+	if desc.Capabilities.SessionIDBeforeLaunch {
 		if session, err = domain.NewSessionID(l.eng.rand); err != nil {
 			return reply{err: fmt.Errorf("engine: draw a session ID: %w", err)}
 		}
@@ -422,6 +439,43 @@ func (l *loop) startAttempt(req request) reply {
 		SessionID:    session,
 	}, l.results, l.done)
 	return reply{id: id}
+}
+
+// describe returns the description of the runtime. It asks the runtime the first
+// time and keeps the answer for the life of the Run handle; a failed answer is
+// not kept. A host version that differs from the one that the Run recorded is a
+// runtime update: it is logged once and never applied (R-MAN-03, T-14).
+func (l *loop) describe(ctx context.Context, rt agent.Runtime) (agent.Description, error) {
+	if l.hasDesc {
+		return l.desc, nil
+	}
+	d, err := rt.Describe(ctx)
+	if err != nil {
+		return agent.Description{}, fmt.Errorf("engine: describe the runtime: %w", err)
+	}
+	l.desc, l.hasDesc = d, true
+	for _, r := range l.manifest.Runtimes {
+		if r.Name == d.Name && r.Version != d.HostVersion {
+			l.eng.logger.Warn("the host version differs from the one the Run recorded",
+				"run", l.id, "runtime", d.Name, "recorded", r.Version, "current", d.HostVersion)
+		}
+	}
+	return d, nil
+}
+
+// checkRuntime refuses the launch of an Attempt of the role when the manifest
+// records no launch settings for the role, or records another runtime than the
+// one that the engine has. The error matches ErrRuntimeMismatch.
+func (l *loop) checkRuntime(role domain.Role, d agent.Description) error {
+	i := slices.IndexFunc(l.manifest.Agents, func(a manifest.AgentRecord) bool { return a.Role == role })
+	switch {
+	case i < 0:
+		return fmt.Errorf("%w: the manifest records no launch settings for the %s", ErrRuntimeMismatch, role)
+	case l.manifest.Agents[i].Runtime != d.Name:
+		return fmt.Errorf("%w: the Run recorded the runtime %q for the %s, the engine has %q",
+			ErrRuntimeMismatch, l.manifest.Agents[i].Runtime, role, d.Name)
+	}
+	return nil
 }
 
 // attemptBindingFile is the Attempt binding of a launch: the file to finalize
@@ -475,7 +529,7 @@ func (l *loop) handleResult(res workerResult) {
 	switch res.kind {
 	case resultLaunched:
 		// The session ID was assigned before launch where the host allows it;
-		// otherwise the draft contract has no way to learn it before Wait.
+		// otherwise the contract has no way to learn it before Wait.
 		l.record(domain.AttemptStarted{AttemptID: res.id})
 	case resultStartFailed:
 		// The launch may have partly happened, so the outcome is unknown and

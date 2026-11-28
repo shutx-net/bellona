@@ -50,7 +50,7 @@ Go with `actions/setup-go` from `go.mod` instead of using Nix.
 | `internal/config` | Configuration layers, validation and the merge into the effective configuration |
 | `internal/manifest` | The Run manifest: freezing, compatibility and change detection |
 | `roles` | Embedded role definitions (placeholders in M0) |
-| `internal/agent` | The provisional `AgentRuntime` contract |
+| `internal/agent` | The `AgentRuntime` contract, frozen in M1a |
 | `internal/runtime/fake` | A scripted fake runtime for tests |
 | `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
@@ -88,7 +88,8 @@ update it deliberately; the test fails for a package that is not listed.
 - Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in.
 - The transition tables in `internal/fsm` must equal the tables in `SPEC.md`. A change needs a `SPEC.md` edit, a
   `WorkflowVersion` bump and a new digest golden value.
-- The `AgentRuntime` contract in `internal/agent` is provisional until M1a.
+- The `AgentRuntime` contract in `internal/agent` is frozen. A change to it updates the fake runtime and every
+  adapter in the same change, and `SPEC.md` §11 with it.
 - Scope follows the milestones of `SPEC.md` §18 and Appendix A; do not build ahead of the current milestone.
 
 ## Contract versions

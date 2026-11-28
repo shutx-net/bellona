@@ -170,9 +170,34 @@ func testCtx(t testing.TB) context.Context {
 // The fake runtime
 // ---------------------------------------------------------------------------
 
-// fakeRuntime is a fake runtime that advertises SessionIDBeforeLaunch.
+// fakeDescription is the description of the fake runtime of the tests: name
+// fake, version 1.0.0, a long and a short owned option, one owned and two
+// baseline variables, and every capability that the engine looks at.
+func fakeDescription() agent.Description {
+	return agent.Description{
+		Name:        "fake",
+		HostVersion: "1.0.0",
+		Capabilities: agent.Capabilities{
+			SessionIDBeforeLaunch: true, Resume: true, StructuredOutput: true, GracefulInterrupt: true,
+			LaunchReceipt: true, RefusedCalls: true, UsageReport: true, StepCap: true, CostCap: true,
+			Isolation: true, DelegationRemoval: true,
+		},
+		OwnedArgs:   []string{"--fake-owned", "-f"},
+		OwnedEnv:    []string{"FAKE_OWNED"},
+		BaselineEnv: []string{"HOME", "PATH"},
+		UsageForm:   domain.UsageFormSessionCumulative,
+	}
+}
+
+// fakeRuntime is a fake runtime with the description of fakeDescription.
 func fakeRuntime(script func(fake.Call) fake.Behavior) *fake.Runtime {
-	return fake.New(agent.Capabilities{SessionIDBeforeLaunch: true, Resume: true}, script)
+	return fakeRuntimeFor(fakeDescription(), script)
+}
+
+// fakeRuntimeFor is a fake runtime with the given description, for the tests of
+// capabilities and names.
+func fakeRuntimeFor(desc agent.Description, script func(fake.Call) fake.Behavior) *fake.Runtime {
+	return fake.New(desc, script)
 }
 
 // validOutput returns the bytes of a valid Implementation result.

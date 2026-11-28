@@ -121,19 +121,21 @@ func (e *Engine) Open(ctx context.Context, id domain.RunID, p OpenParams) (*Run,
 		}
 		return nil, rep, err
 	}
-	state, err := e.resume(store, id, p, &rep)
+	var frozen manifest.Manifest
+	state, err := e.resume(store, id, p, &rep, &frozen)
 	if err != nil {
 		if cerr := store.Close(); cerr != nil {
 			e.logger.Error("releasing a Run that was refused", "run", string(id), "error", cerr)
 		}
 		return nil, rep, err
 	}
-	return e.startRun(id, store, state), rep, nil
+	return e.startRun(id, store, state, frozen, nil), rep, nil
 }
 
 // resume performs steps 2 to 10 of Open on a locked store and returns the
-// replayed state. rep is filled as the steps go.
-func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep *OpenReport) (projection.State, error) {
+// replayed state. rep is filled as the steps go, and man receives the decoded
+// manifest once step 4 has accepted it.
+func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep *OpenReport, man *manifest.Manifest) (projection.State, error) {
 	// 2. The journal.
 	journal, err := store.LoadJournal()
 	if err != nil {
@@ -177,6 +179,7 @@ func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep
 	if err := manifest.CheckCompatible(m, supported); err != nil {
 		return projection.State{}, err
 	}
+	*man = m
 
 	// 5. Replay: pure state reconstruction.
 	state, err := projection.Replay(events)

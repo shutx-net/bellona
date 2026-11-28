@@ -65,8 +65,8 @@ type Agents struct {
 	Evaluator   *Agent `json:"evaluator,omitzero"`
 }
 
-// byRole returns the settings of role r, or nil.
-func (a Agents) byRole(r domain.Role) *Agent {
+// Role returns the settings of role r, or nil when this layer has none for it.
+func (a Agents) Role(r domain.Role) *Agent {
 	switch r {
 	case domain.RoleCoordinator:
 		return a.Coordinator
@@ -275,7 +275,7 @@ func (c Config) Validate() error {
 		return invalid(pointer("schemaVersion"), "schema version %d is not supported, want %d", c.SchemaVersion, SchemaVersion)
 	}
 	for _, r := range domain.Roles() {
-		if a := c.Agents.byRole(r); a != nil {
+		if a := c.Agents.Role(r); a != nil {
 			if err := a.validate(r, "agents", string(r)); err != nil {
 				return err
 			}

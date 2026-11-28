@@ -2,8 +2,11 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 
+	"github.com/shutx-net/bellona/internal/agent"
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/config"
 	"github.com/shutx-net/bellona/internal/domain"
@@ -33,6 +36,15 @@ type CreateParams struct {
 // the contract versions (in manifest.json) by content (R-MAN-01, invariant
 // 12): from then on the Run uses those copies, whatever the configuration and
 // the embedded definitions become. The Run is in Created when Create returns.
+//
+// When the engine has a runtime, Create describes it once, before anything is
+// written, and checks the settings of all four roles against the description
+// (agent.ValidateRole): a runtime other than the engine's, an adapter-owned
+// argument or variable, a setting that needs an absent capability, and a role
+// definition that is too long. Every violation is reported in one error that
+// matches config.ErrInvalidConfig and the agent sentinels. The manifest then
+// records the runtime, with its host version and environment names, and the
+// resolved launch settings of every role (R-MAN-04).
 //
 // Invalid input is refused before anything is written. When a commit fails
 // after the Run directory exists, Create releases the lock and returns the
@@ -67,6 +79,20 @@ func (e *Engine) Create(ctx context.Context, p CreateParams) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
+	// The runtime is described and the roles are checked before anything is
+	// drawn or written. Without a runtime the records are empty lists.
+	var desc *agent.Description
+	runtimes, agents := []manifest.RuntimeRecord{}, []manifest.AgentRecord{}
+	if e.runtime != nil {
+		d, err := e.runtime.Describe(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("engine: describe the runtime: %w", err)
+		}
+		if runtimes, agents, err = runtimeRecords(d, p.Config, defs); err != nil {
+			return nil, err
+		}
+		desc = &d
+	}
 	id, err := domain.NewRunID(e.rand)
 	if err != nil {
 		return nil, fmt.Errorf("engine: draw a Run ID: %w", err)
@@ -75,11 +101,9 @@ func (e *Engine) Create(ctx context.Context, p CreateParams) (*Run, error) {
 	if e.recordVersions != nil {
 		versions = *e.recordVersions
 	}
-	// The runtime and agent records are empty here: the engine fills them from
-	// the description that the runtime gives (phase 3 of M1a).
 	frozen, err := manifest.Build(manifest.BuildInput{
 		RunID: id, Effective: p.Config, Roles: defs, Versions: versions,
-		Runtimes: []manifest.RuntimeRecord{}, Agents: []manifest.AgentRecord{},
+		Runtimes: runtimes, Agents: agents,
 	})
 	if err != nil {
 		return nil, err
@@ -110,7 +134,7 @@ func (e *Engine) Create(ctx context.Context, p CreateParams) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	run := e.startRun(id, store, projection.State{})
+	run := e.startRun(id, store, projection.State{}, frozen.Manifest, desc)
 	if _, err := run.propose(ctx, domain.RunCreated{Task: taskRef}, newFile{Path: domain.TaskPath, Data: taskData}); err != nil {
 		return nil, e.abandonCreate(run, err)
 	}
@@ -127,4 +151,57 @@ func (e *Engine) abandonCreate(run *Run, cause error) error {
 		e.logger.Error("releasing a Run whose creation failed", "run", string(run.ID()), "error", err)
 	}
 	return cause
+}
+
+// runtimeRecords validates the settings of every role against the description d
+// and builds the runtime and agent records of the manifest. defs holds the role
+// definitions in the order of domain.Roles. Every violation of every role is
+// collected; the error matches config.ErrInvalidConfig and, through the joined
+// errors, agent.ErrInvalidRoleSettings and the specific sentinels.
+//
+// The environment of the runtime record is the sorted union of the variables
+// that the adapter passes from Bellona's environment and those that it sets
+// itself. A role has the launch settings of its resolved customization
+// (agent.ResolveCustomization); the adapter removes the tools that start other
+// agents for every role that may not delegate, which is every role unless it
+// is the Planner or the Evaluator with subagents readOnly.
+func runtimeRecords(d agent.Description, cfg config.Config, defs []domain.RoleDefinition) ([]manifest.RuntimeRecord, []manifest.AgentRecord, error) {
+	var errs []error
+	settings := make([]agent.RoleSettings, len(defs))
+	for i, def := range defs {
+		s := agent.RoleSettings{Definition: def.Content}
+		if a := cfg.Agents.Role(def.Role); a != nil {
+			s.Runtime = a.Runtime
+			s.Customization = domain.Customization(a.HostCustomization)
+			s.Subagents = a.Subagents
+			s.ScopeEnforcement = a.ScopeEnforcement
+			s.Args = a.Args
+			s.Env = a.Env
+		}
+		settings[i] = s
+		if err := agent.ValidateRole(d, def.Role, s); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		return nil, nil, fmt.Errorf("%w: %w", config.ErrInvalidConfig, errors.Join(errs...))
+	}
+	env := slices.Concat(d.BaselineEnv, d.OwnedEnv)
+	slices.Sort(env)
+	runtimes := []manifest.RuntimeRecord{{Name: d.Name, Version: d.HostVersion, Environment: slices.Compact(env)}}
+	agents := make([]manifest.AgentRecord, len(defs))
+	for i, def := range defs {
+		s := settings[i]
+		applied, unavailable := agent.ResolveCustomization(d, def.Role, s.Customization)
+		agents[i] = manifest.AgentRecord{
+			Role:                 def.Role,
+			Runtime:              d.Name,
+			HostCustomization:    applied,
+			IsolationUnavailable: unavailable,
+			DelegationEnforced:   s.Subagents != agent.SubagentsReadOnly && d.Capabilities.DelegationRemoval,
+			StepCap:              d.Capabilities.StepCap,
+			CostCap:              d.Capabilities.CostCap,
+		}
+	}
+	return runtimes, agents, nil
 }

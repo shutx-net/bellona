@@ -43,12 +43,24 @@
 // no side effects (invariant 13), and Attempts whose outcome is uncertain are
 // reported, not rerun (invariant 11). Reconciliation is M3.
 //
-// # Scope of M0
+// # The runtime
+//
+// An engine has one agent runtime (M1a; several arrive in M5). Create asks it
+// to describe itself once, before anything is written, and refuses the Run when
+// the settings of a role cannot be honoured: a runtime other than this one, an
+// argument or a variable that the adapter owns, or a setting that needs a
+// capability that the runtime lacks (agent.ValidateRole). It records the
+// resolved runtime and the launch settings of every role in the manifest, so a
+// Run keeps the runtime it started with. StartAttempt refuses to launch with a
+// runtime that the manifest does not record for the role (ErrRuntimeMismatch).
+//
+// # Scope
 //
 // The engine decides no transition on its own. It commits what a caller
 // proposes in package tests and the outcome of the Attempts that it started.
-// The workflow driver, condition guards, verification, worktrees, timeouts,
-// staged cancellation, retries and reconciliation belong to M1a and later.
+// Time limits and staged cancellation of an execution arrive later in M1a; the
+// workflow driver, condition guards, verification, worktrees, retries and
+// reconciliation belong to M1b and later.
 package engine
 
 import (
@@ -78,6 +90,10 @@ var (
 	ErrRunFailed = errors.New("engine: the Run handle stopped after a storage failure; close it and open the Run again")
 	// ErrNoRuntime: StartAttempt was called on an engine without a Runtime.
 	ErrNoRuntime = errors.New("engine: no agent runtime is configured")
+	// ErrRuntimeMismatch: the runtime of the engine is not the one that the Run
+	// recorded for the role, or the manifest records no launch settings for the
+	// role. StartAttempt refuses before it commits or launches anything.
+	ErrRuntimeMismatch = errors.New("engine: the runtime of the engine is not the one the Run recorded for the role")
 	// ErrNoOutputContract: the role has no output contract in M0. Only the
 	// Implementer has one; plans, reviews and decisions arrive in M2 and M3.
 	ErrNoOutputContract = errors.New("engine: the role has no output contract")
@@ -110,7 +126,10 @@ type Options struct {
 	// value of storage.StateRoot: a Run lives in <StateRoot>/runs/<run-id>.
 	// The caller resolves XDG_STATE_HOME. It must be an absolute path.
 	StateRoot string
-	// Runtime starts the agents. It may be nil when no Attempt is started.
+	// Runtime starts the agents. It may be nil when no Attempt is started. In
+	// M1a an engine has one runtime. A role whose configuration names another
+	// runtime fails validation at Create, and a role without a runtime setting
+	// uses this one. The resolution is frozen in the manifest of the Run.
 	Runtime agent.Runtime
 	// Clock gives the time of events. The default is time.Now. It is called
 	// from the control loop of each open Run, so it must be safe for
