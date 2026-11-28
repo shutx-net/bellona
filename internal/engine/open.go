@@ -21,8 +21,8 @@ const (
 	snapshotMismatch   = "mismatch"   // state.json differs from the journal at the same event
 )
 
-// OpenParams is the optional input of Open. Both fields only feed the report
-// of changes: whatever they say, the Run keeps using its frozen copies.
+// OpenParams is the optional input of Open. Every field only feeds the report
+// of changes: whatever it says, the Run keeps using its frozen copies.
 type OpenParams struct {
 	// CurrentConfig is the effective configuration that the caller resolved
 	// now. When set, Open reports whether it differs from the frozen policy.
@@ -31,6 +31,12 @@ type OpenParams struct {
 	// set, they must be one per role in the order of domain.Roles, and Open
 	// reports the roles whose definition differs from the frozen copy.
 	CurrentRoles []domain.RoleDefinition
+	// CurrentRuntimeVersions are the host versions that the caller observed
+	// now, by runtime name. The caller obtains them itself (for example from
+	// the adapter's Describe); Open never calls the runtime, which keeps replay
+	// free of side effects. When it is not nil, Open reports the runtimes whose
+	// version differs from the recorded one or that the manifest does not list.
+	CurrentRuntimeVersions map[string]string
 }
 
 // OpenReport tells what Open found and repaired.
@@ -53,6 +59,12 @@ type OpenReport struct {
 	// ChangedRoles lists, in the order of domain.Roles, the roles whose
 	// CurrentRoles definition differs from the frozen copy.
 	ChangedRoles []domain.Role
+	// RuntimeChanges lists, sorted by runtime name, the runtimes of
+	// CurrentRuntimeVersions whose host version differs from the one that the
+	// manifest records, or that it does not list. A runtime update is reported
+	// and never applied (R-MAN-03, T-14); the version that served each Turn is
+	// recorded with the Turn.
+	RuntimeChanges []manifest.RuntimeChange
 }
 
 // Open resumes an existing Run: it takes the Run lock, recovers the journal
@@ -81,9 +93,9 @@ type OpenReport struct {
 //  8. compare state.json with the replayed state: a missing, unreadable, stale
 //     or mismatching snapshot is rebuilt, a snapshot ahead of the journal is
 //     refused (ErrSnapshotAhead);
-//  9. when the caller gives the current configuration or role definitions,
-//     report what differs from the frozen copies, without applying it
-//     (R-CFG-01, T-14);
+//  9. when the caller gives the current configuration, role definitions or
+//     host versions, report what differs from the frozen copies and from the
+//     recorded versions, without applying it (R-CFG-01, R-MAN-03, T-14);
 //  10. report the uncertain Attempts.
 //
 // Every refusal releases the lock and leaves the Run directory as it was,
@@ -225,6 +237,10 @@ func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep
 		if rep.ChangedRoles, err = manifest.CompareRoles(m, p.CurrentRoles); err != nil {
 			return projection.State{}, err
 		}
+	}
+	// The host versions come from the caller: Open never calls the runtime.
+	if p.CurrentRuntimeVersions != nil {
+		rep.RuntimeChanges = manifest.CompareRuntimes(m, p.CurrentRuntimeVersions)
 	}
 
 	// 10. Uncertain Attempts are reported and left alone.

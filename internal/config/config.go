@@ -36,8 +36,9 @@ import (
 )
 
 // SchemaVersion is the schema version of bellona.json and of the effective
-// configuration that a Run freezes in policy.json.
-const SchemaVersion = 1
+// configuration that a Run freezes in policy.json. Version 2 added the Turn,
+// startup and Phase time limits and the cancellation grace period (M1a).
+const SchemaVersion = 2
 
 // ErrInvalidConfig is wrapped by every error about the content of a
 // configuration: a decode error, a validation error and a failed merge.
@@ -109,8 +110,22 @@ type Effort struct {
 }
 
 // Execution holds the execution strategy and the execution limits (SPEC §10,
-// §14.2). MaxAgentSteps and MaxTurnCostUSD cap one Turn where the host
-// supports it. Timeout is a Go duration such as "2h".
+// §11.2, §14.2). MaxAgentSteps and MaxTurnCostUSD cap one Turn where the host
+// supports it.
+//
+// Every time limit is a positive Go duration such as "90s", "10m" or "1h".
+// Timeout is the limit of the whole Run and the only time limit that a
+// PolicyAmended can change (SPEC §6.3). The other four are frozen with the
+// Run and are not amendable:
+//
+//   - TurnTimeout is the limit of one external execution, a Turn (SPEC §11.2).
+//   - StartupTimeout is the time that the host has to start and give its
+//     initial response, where the adapter can detect it.
+//   - PhaseTimeout is the cumulative active time of one Phase. Unset means that
+//     a Phase has no limit of its own.
+//   - CancelGracePeriod is the time allowed at each waiting stage of a staged
+//     stop: between the graceful interrupt and the termination signal, and
+//     between the termination signal and the forced kill.
 type Execution struct {
 	Strategy            string   `json:"strategy,omitzero"`
 	MaxConcurrency      *int     `json:"maxConcurrency,omitzero"`
@@ -119,6 +134,10 @@ type Execution struct {
 	MaxAgentSteps       *int     `json:"maxAgentSteps,omitzero"`
 	MaxTurnCostUSD      *float64 `json:"maxTurnCostUsd,omitzero"`
 	Timeout             string   `json:"timeout,omitzero"`
+	TurnTimeout         string   `json:"turnTimeout,omitzero"`
+	StartupTimeout      string   `json:"startupTimeout,omitzero"`
+	PhaseTimeout        string   `json:"phaseTimeout,omitzero"`
+	CancelGracePeriod   string   `json:"cancelGracePeriod,omitzero"`
 	RequirePlanApproval *bool    `json:"requirePlanApproval,omitzero"`
 }
 
@@ -419,22 +438,38 @@ func (e Execution) validate() error {
 	if v := e.MaxTurnCostUSD; v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0) || *v <= 0) {
 		return invalid(at("maxTurnCostUsd"), "maxTurnCostUsd is %v, want a finite number above 0", *v)
 	}
-	if e.Timeout != "" {
-		if _, err := parseTimeout(e.Timeout); err != nil {
-			return invalid(at("timeout"), "%v", err)
+	for _, d := range e.durations() {
+		if d.value == "" {
+			continue
+		}
+		if _, err := parseDuration(d.member, d.value); err != nil {
+			return invalid(at(d.member), "%v", err)
 		}
 	}
 	return nil
 }
 
-// parseTimeout parses a positive Go duration.
-func parseTimeout(s string) (time.Duration, error) {
+// durations lists the duration members of the execution settings by their
+// JSON names.
+func (e Execution) durations() []struct{ member, value string } {
+	return []struct{ member, value string }{
+		{"timeout", e.Timeout},
+		{"turnTimeout", e.TurnTimeout},
+		{"startupTimeout", e.StartupTimeout},
+		{"phaseTimeout", e.PhaseTimeout},
+		{"cancelGracePeriod", e.CancelGracePeriod},
+	}
+}
+
+// parseDuration parses the positive Go duration s, the value of the member
+// with the given JSON name. The error text names the member.
+func parseDuration(member, s string) (time.Duration, error) {
 	d, err := time.ParseDuration(s)
 	switch {
 	case err != nil:
-		return 0, fmt.Errorf("timeout %q is not a duration such as \"2h\" or \"90m\": %w", s, err)
+		return 0, fmt.Errorf("%s %q is not a duration such as \"90s\" or \"2h\": %w", member, s, err)
 	case d <= 0:
-		return 0, fmt.Errorf("timeout %q is not positive", s)
+		return 0, fmt.Errorf("%s %q is not positive", member, s)
 	}
 	return d, nil
 }
@@ -506,10 +541,11 @@ func validateNames(names []string, at string) error {
 
 // Defaults returns the built-in defaults, the lowest-priority layer. They are
 // provisional until SPEC §21 settles the formal defaults: strategy phased,
-// maxConcurrency 2, maxPhaseRetries 3, maxReplans 2, timeout 2h, plan
-// approval required, independentReview final, a clean repository required,
-// no required checks, no protected paths, no setup, no agents, no commands,
-// and no step or cost cap. Every call returns a fresh value.
+// maxConcurrency 2, maxPhaseRetries 3, maxReplans 2, timeout 2h, turnTimeout
+// 1h, startupTimeout 2m, cancelGracePeriod 10s, plan approval required,
+// independentReview final, a clean repository required, no required checks,
+// no protected paths, no setup, no agents, no commands, no Phase time limit
+// (phaseTimeout), and no step or cost cap. Every call returns a fresh value.
 func Defaults() Config {
 	return Config{
 		SchemaVersion: SchemaVersion,
@@ -519,6 +555,9 @@ func Defaults() Config {
 			MaxPhaseRetries:     ptr(3),
 			MaxReplans:          ptr(2),
 			Timeout:             "2h",
+			TurnTimeout:         "1h",
+			StartupTimeout:      "2m",
+			CancelGracePeriod:   "10s",
 			RequirePlanApproval: ptr(true),
 		},
 		Verification: Verification{
@@ -539,7 +578,8 @@ func ptr[T any](v T) *T { return &v }
 // Resolve: it passes Validate, the settings that have a built-in default are
 // all set, and every command that requiredChecks, setup and the
 // Implementer's allowedCommands name is defined in commands. The agents and
-// the commands themselves are optional.
+// the commands themselves are optional, and so are timeout and phaseTimeout,
+// which have no default.
 func (c Config) ValidateEffective() error {
 	if err := c.Validate(); err != nil {
 		return err
@@ -553,6 +593,9 @@ func (c Config) ValidateEffective() error {
 		{"maxConcurrency", e.MaxConcurrency != nil},
 		{"maxPhaseRetries", e.MaxPhaseRetries != nil},
 		{"maxReplans", e.MaxReplans != nil},
+		{"turnTimeout", e.TurnTimeout != ""},
+		{"startupTimeout", e.StartupTimeout != ""},
+		{"cancelGracePeriod", e.CancelGracePeriod != ""},
 		{"requirePlanApproval", e.RequirePlanApproval != nil},
 	} {
 		if !s.set {
@@ -599,7 +642,7 @@ func (c Config) Limits() (domain.Limits, error) {
 	}
 	l := domain.Limits{MaxPhaseRetries: *e.MaxPhaseRetries, MaxReplans: *e.MaxReplans}
 	if e.Timeout != "" {
-		d, err := parseTimeout(e.Timeout)
+		d, err := parseDuration("timeout", e.Timeout)
 		if err != nil {
 			return domain.Limits{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 		}
@@ -613,6 +656,65 @@ func (c Config) Limits() (domain.Limits, error) {
 	}
 	if err := l.Validate(); err != nil {
 		return domain.Limits{}, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	return l, nil
+}
+
+// TimeLimits are the time limits of the configuration as durations. Run and
+// Phase are 0 when the configuration sets no such limit. Turn, Startup and
+// Grace are always positive.
+type TimeLimits struct {
+	// Run is execution.timeout, the limit of the whole Run.
+	Run time.Duration
+	// Phase is execution.phaseTimeout, the cumulative active time of one Phase.
+	Phase time.Duration
+	// Turn is execution.turnTimeout, the limit of one external execution.
+	Turn time.Duration
+	// Startup is execution.startupTimeout, the time for the host to start and
+	// give its initial response.
+	Startup time.Duration
+	// Grace is execution.cancelGracePeriod, the wait at each stage of a staged
+	// stop.
+	Grace time.Duration
+}
+
+// TimeLimits returns the time limits of the configuration, the form in which
+// the engine and the runtime use them. Timeout and phaseTimeout may be unset
+// and are then 0. turnTimeout, startupTimeout and cancelGracePeriod must be
+// set, and every value that is set must be a positive duration; otherwise the
+// error is a *strictjson.Error that names the member by its JSON Pointer and
+// wraps ErrInvalidConfig.
+//
+// The limits are read from the frozen policy.json of a Run, so a Run applies
+// the limits that it started with, whatever the configuration becomes. The
+// other execution limits are domain.Limits (see Limits).
+func (c Config) TimeLimits() (TimeLimits, error) {
+	e := c.Execution
+	var l TimeLimits
+	for _, d := range []struct {
+		member   string
+		value    string
+		required bool
+		into     *time.Duration
+	}{
+		{"timeout", e.Timeout, false, &l.Run},
+		{"phaseTimeout", e.PhaseTimeout, false, &l.Phase},
+		{"turnTimeout", e.TurnTimeout, true, &l.Turn},
+		{"startupTimeout", e.StartupTimeout, true, &l.Startup},
+		{"cancelGracePeriod", e.CancelGracePeriod, true, &l.Grace},
+	} {
+		at := pointer("execution", d.member)
+		if d.value == "" {
+			if d.required {
+				return TimeLimits{}, invalid(at, "the configuration does not set %s", d.member)
+			}
+			continue
+		}
+		v, err := parseDuration(d.member, d.value)
+		if err != nil {
+			return TimeLimits{}, invalid(at, "%v", err)
+		}
+		*d.into = v
 	}
 	return l, nil
 }

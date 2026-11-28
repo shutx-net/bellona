@@ -75,7 +75,12 @@ func (e *Engine) Create(ctx context.Context, p CreateParams) (*Run, error) {
 	if e.recordVersions != nil {
 		versions = *e.recordVersions
 	}
-	frozen, err := manifest.Build(manifest.BuildInput{RunID: id, Effective: p.Config, Roles: defs, Versions: versions})
+	// The runtime and agent records are empty here: the engine fills them from
+	// the description that the runtime gives (phase 3 of M1a).
+	frozen, err := manifest.Build(manifest.BuildInput{
+		RunID: id, Effective: p.Config, Roles: defs, Versions: versions,
+		Runtimes: []manifest.RuntimeRecord{}, Agents: []manifest.AgentRecord{},
+	})
 	if err != nil {
 		return nil, err
 	}

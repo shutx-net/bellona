@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/config"
@@ -477,13 +478,13 @@ func TestAwaitAttemptGuards(t *testing.T) {
 // produced, not the embedded definitions or the defaults.
 func TestCreateManifestFreezesSuppliedDefinitionsAndPolicy(t *testing.T) {
 	v := newEnv(t, nil)
-	layer, err := config.Decode([]byte(`{
-  "schemaVersion": 1,
+	layer, err := config.Decode(fmt.Appendf(nil, `{
+  "schemaVersion": %d,
   "agents": {"planner": {"model": "planner-model", "effort": {"mode": "fixed", "value": "high"}}},
-  "execution": {"strategy": "strict", "maxPhaseRetries": 5, "timeout": "45m"},
+  "execution": {"strategy": "strict", "maxPhaseRetries": 5, "timeout": "45m", "turnTimeout": "20m", "phaseTimeout": "50m"},
   "commands": {"build": {"argv": ["go", "build", "./..."]}},
   "verification": {"independentReview": "none", "requiredChecks": ["build"], "protectedPaths": ["Makefile"]}
-}`))
+}`, config.SchemaVersion))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,6 +554,11 @@ func TestCreateManifestFreezesSuppliedDefinitionsAndPolicy(t *testing.T) {
 	if policy.Verification.IndependentReview != "phase" { // Strict raised the review that the layer set to none
 		t.Errorf("independentReview is %q, want phase", policy.Verification.IndependentReview)
 	}
+	// The time limits are frozen with the policy: the layer's, then the defaults.
+	if got, err := policy.TimeLimits(); err != nil ||
+		got != (config.TimeLimits{Run: 45 * time.Minute, Phase: 50 * time.Minute, Turn: 20 * time.Minute, Startup: 2 * time.Minute, Grace: 10 * time.Second}) {
+		t.Errorf("the frozen time limits are %+v (%v)", got, err)
+	}
 
 	// manifest.json refers to exactly these files.
 	manifestData, err := os.ReadFile(filepath.Join(runDir, domain.ManifestPath))
@@ -565,6 +571,20 @@ func TestCreateManifestFreezesSuppliedDefinitionsAndPolicy(t *testing.T) {
 	}
 	if m.Policy != refOf(t, newFile{Path: domain.PolicyPath, Data: policyData}) {
 		t.Errorf("the manifest refers to the policy as %+v", m.Policy)
+	}
+	// It records the contract versions of this engine. An engine without a
+	// runtime has nothing to record about runtimes and agents: both lists are
+	// empty, and present as empty lists in the file.
+	if m.SchemaVersion != manifest.SchemaVersion || m.ConfigSchemaVersion != config.SchemaVersion || m.EventSchemaVersion != domain.EventSchemaVersion {
+		t.Errorf("the manifest records schema versions %d, %d and %d", m.SchemaVersion, m.ConfigSchemaVersion, m.EventSchemaVersion)
+	}
+	if m.Runtimes == nil || len(m.Runtimes) != 0 || m.Agents == nil || len(m.Agents) != 0 {
+		t.Errorf("the manifest records runtimes %#v and agents %#v, want empty lists", m.Runtimes, m.Agents)
+	}
+	for _, member := range []string{`"runtimes": []`, `"agents": []`} {
+		if !strings.Contains(string(manifestData), member) {
+			t.Errorf("manifest.json does not contain %s:\n%s", member, manifestData)
+		}
 	}
 	if len(m.RoleDefinitions) != len(defs) {
 		t.Fatalf("the manifest lists %d role definitions", len(m.RoleDefinitions))

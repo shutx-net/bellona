@@ -125,7 +125,14 @@ var policyTemplate = []policy{
 	{"execution.maxReplans", stricterMin},
 	{"execution.maxAgentSteps", stricterMin},
 	{"execution.maxTurnCostUsd", stricterMin},
+	// A lower time limit is the stricter one (SPEC §14). The grace period of a
+	// staged stop is neither a restriction nor a budget ceiling, so it follows
+	// plain precedence.
 	{"execution.timeout", stricterShortest},
+	{"execution.turnTimeout", stricterShortest},
+	{"execution.startupTimeout", stricterShortest},
+	{"execution.phaseTimeout", stricterShortest},
+	{"execution.cancelGracePeriod", ordinary},
 	{"execution.requirePlanApproval", stricterTrue},
 
 	{"commands", perName},

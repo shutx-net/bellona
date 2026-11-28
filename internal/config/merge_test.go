@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/strictjson"
@@ -154,6 +155,7 @@ func TestPolicyTableRestrictionsArePinned(t *testing.T) {
 	want := []string{
 		"execution.maxConcurrency", "execution.maxPhaseRetries", "execution.maxReplans",
 		"execution.maxAgentSteps", "execution.maxTurnCostUsd", "execution.timeout",
+		"execution.turnTimeout", "execution.startupTimeout", "execution.phaseTimeout",
 		"execution.requirePlanApproval", "workspace.requireCleanRepository",
 		"verification.independentReview", "verification.requiredChecks", "verification.protectedPaths",
 	}
@@ -173,6 +175,8 @@ func TestPolicyTableRestrictionsArePinned(t *testing.T) {
 		"execution.maxConcurrency": stricterMin, "execution.maxPhaseRetries": stricterMin,
 		"execution.maxReplans": stricterMin, "execution.maxAgentSteps": stricterMin,
 		"execution.maxTurnCostUsd": stricterMin, "execution.timeout": stricterShortest,
+		"execution.turnTimeout": stricterShortest, "execution.startupTimeout": stricterShortest,
+		"execution.phaseTimeout": stricterShortest, "execution.cancelGracePeriod": ordinary,
 		"execution.requirePlanApproval": stricterTrue, "workspace.requireCleanRepository": stricterTrue,
 		"verification.independentReview": stricterReview, "verification.requiredChecks": union,
 		"verification.protectedPaths": union, "agents.planner.subagents": stricterSubagents,
@@ -187,6 +191,7 @@ func TestPolicyTableRestrictionsArePinned(t *testing.T) {
 		"agents.implementer.hostCustomization", "agents.implementer.scopeEnforcement",
 		"agents.implementer.allowedCommands", "agents.planner.args", "agents.planner.env",
 		"workspace.setup", "workspace.root", "execution.strategy", "commands",
+		"execution.cancelGracePeriod",
 	} {
 		for _, p := range policies {
 			if p.Path == path && p.Kind.restriction() {
@@ -354,6 +359,110 @@ func TestRestrictionsComparedAsDurationsAndNumbers(t *testing.T) {
 	}
 }
 
+// TestTimeoutsOfTheStagedStop is the merge of the Turn, startup and Phase
+// limits and of the cancellation grace period (M1a): the three limits are
+// stricter-shortest restrictions and the grace period follows plain precedence.
+func TestTimeoutsOfTheStagedStop(t *testing.T) {
+	for _, member := range []string{"turnTimeout", "startupTimeout", "phaseTimeout"} {
+		path := "execution." + member
+		get := func(c Config) string {
+			v, _ := leaf(t, c, path).(string)
+			return v
+		}
+		t.Run(member, func(t *testing.T) {
+			t.Run("the shorter of the user and the project value wins", func(t *testing.T) {
+				for _, tt := range []struct{ user, project, want string }{
+					{"30m", "1h", "30m"},
+					{"1h", "30m", "30m"},
+					{"90s", "2m", "90s"},
+					{"100m", "1.5h", "1.5h"}, // compared as durations, the text of the winner is kept
+				} {
+					in := Inputs{User: layer(t, kv{path, tt.user}), Project: layer(t, kv{path, tt.project})}
+					if got := get(resolve(t, in)); got != tt.want {
+						t.Errorf("%s of %s (user) and %s (project) = %q, want %q", member, tt.user, tt.project, got, tt.want)
+					}
+				}
+			})
+			t.Run("an explicit CLI value wins, even a longer one", func(t *testing.T) {
+				in := Inputs{CLI: layer(t, kv{path, "2h"}), User: layer(t, kv{path, "30m"}), Project: layer(t, kv{path, "1h"})}
+				if got := get(resolve(t, in)); got != "2h" {
+					t.Errorf("%s = %q, want the CLI value 2h", member, got)
+				}
+				in = Inputs{CLI: layer(t, kv{path, "5m"}), User: layer(t, kv{path, "30m"})}
+				if got := get(resolve(t, in)); got != "5m" {
+					t.Errorf("%s = %q, want the CLI value 5m", member, got)
+				}
+			})
+			t.Run("one layer alone is used as it is, even above the default", func(t *testing.T) {
+				if got := get(resolve(t, Inputs{User: layer(t, kv{path, "10h"})})); got != "10h" {
+					t.Errorf("a lone user %s of 10h = %q", member, got)
+				}
+				if got := get(resolve(t, Inputs{Project: layer(t, kv{path, "10h"})})); got != "10h" {
+					t.Errorf("a lone project %s of 10h = %q", member, got)
+				}
+			})
+			t.Run("the default applies only when no layer sets the field", func(t *testing.T) {
+				want := get(Defaults())
+				if got := get(resolve(t, Inputs{})); got != want {
+					t.Errorf("no layer: %s = %q, want the default %q", member, got, want)
+				}
+				other := layer(t, kv{"execution.strategy", "standard"}, kv{"execution.cancelGracePeriod", "1m"})
+				if got := get(resolve(t, Inputs{User: other, Project: layer(t)})); got != want {
+					t.Errorf("layers that set other fields: %s = %q, want the default %q", member, got, want)
+				}
+				// A default is never compared with a layer: a layer above the default keeps its value.
+				if want != "" {
+					if got := get(resolve(t, Inputs{User: layer(t, kv{path, "100h"})})); got != "100h" {
+						t.Errorf("%s = %q, a value above the default must not be lowered", member, got)
+					}
+				}
+			})
+		})
+	}
+
+	t.Run("phaseTimeout stays unset unless a layer sets it", func(t *testing.T) {
+		if got := resolve(t, Inputs{User: layer(t), Project: layer(t)}).Execution.PhaseTimeout; got != "" {
+			t.Errorf("phaseTimeout = %q, want it unset", got)
+		}
+	})
+
+	t.Run("cancelGracePeriod follows plain precedence", func(t *testing.T) {
+		grace := func(in Inputs) string { return resolve(t, in).Execution.CancelGracePeriod }
+		const path = "execution.cancelGracePeriod"
+		// The user wins over the project even with the longer value: this is not a restriction.
+		if got := grace(Inputs{User: layer(t, kv{path, "1m"}), Project: layer(t, kv{path, "5s"})}); got != "1m" {
+			t.Errorf("user 1m over project 5s = %q", got)
+		}
+		if got := grace(Inputs{User: layer(t, kv{path, "5s"}), Project: layer(t, kv{path, "1m"})}); got != "5s" {
+			t.Errorf("user 5s over project 1m = %q", got)
+		}
+		if got := grace(Inputs{Project: layer(t, kv{path, "1m"})}); got != "1m" {
+			t.Errorf("project alone = %q", got)
+		}
+		if got := grace(Inputs{CLI: layer(t, kv{path, "3s"}), User: layer(t, kv{path, "1m"}), Project: layer(t, kv{path, "5s"})}); got != "3s" {
+			t.Errorf("CLI over user over project = %q", got)
+		}
+		if got := grace(Inputs{}); got != "10s" {
+			t.Errorf("default = %q", got)
+		}
+	})
+
+	t.Run("the merged limits are valid and readable", func(t *testing.T) {
+		in := Inputs{
+			User:    layer(t, kv{"execution.turnTimeout", "30m"}, kv{"execution.phaseTimeout", "1h"}),
+			Project: layer(t, kv{"execution.turnTimeout", "1h"}, kv{"execution.startupTimeout", "1m"}),
+		}
+		got, err := resolve(t, in).TimeLimits()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := TimeLimits{Run: 2 * time.Hour, Phase: time.Hour, Turn: 30 * time.Minute, Startup: time.Minute, Grace: 10 * time.Second}
+		if got != want {
+			t.Errorf("TimeLimits = %+v, want %+v", got, want)
+		}
+	})
+}
+
 func TestUnionRestrictions(t *testing.T) {
 	commands := kv{"commands", map[string]Command{
 		"a": {Argv: []string{"a"}}, "b": {Argv: []string{"b"}}, "c": {Argv: []string{"c"}}, "z": {Argv: []string{"z"}},
@@ -447,8 +556,11 @@ var ordinarySamples = map[string][]any{
 	"agents.scopeEnforcement":  {"detect", "host"},
 	"agents.allowedCommands":   {[]string{"x1"}, []string{"x2", "x3"}, []string{}},
 	"execution.strategy":       {"standard", "phased", "strict"},
-	"workspace.setup":          {[]string{"x1"}, []string{"x2", "x3"}, []string{}},
-	"workspace.root":           {"/r/a", "/r/b", "/r/c"},
+	// The grace period is not a restriction: a longer value of a higher layer
+	// wins over a shorter one of a lower layer.
+	"execution.cancelGracePeriod": {"30s", "5s", "1m"},
+	"workspace.setup":             {[]string{"x1"}, []string{"x2", "x3"}, []string{}},
+	"workspace.root":              {"/r/a", "/r/b", "/r/c"},
 }
 
 func sampleKey(path string) string {

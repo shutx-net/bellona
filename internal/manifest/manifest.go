@@ -9,13 +9,22 @@
 // The package is pure: it builds the bytes of the files and checks bytes that
 // were read back, and it writes nothing. The engine writes the files.
 //
+// Since M1a the manifest also records what the engine knows about the runtimes
+// at Run start: for each runtime the host version that was observed and the
+// names of the environment variables that its adapter passes (never their
+// values, R-RUN-07), and for each role the runtime it uses and the host
+// customization, delegation enforcement and caps that were applied
+// (R-MAN-04, R-CFG-03). The engine fills them from the description that the
+// runtime gives; this package only validates and records them.
+//
 // On resume, CheckCompatible refuses a Run that was recorded under different
-// engine or event contracts. M0 has no migration procedure, so every
+// engine or event contracts. No migration procedure exists yet, so every
 // incompatible Run is refused. When a migration is first needed it will be a
 // separate, explicitly invoked user procedure that rewrites a Run to the
-// current contracts; M0 does not model one. Compare detects that the
-// configuration or a role definition now differs from the frozen copy; it
-// never applies a change (R-MAN-01, T-14).
+// current contracts; the engine does not model one. Compare detects that the
+// configuration or a role definition now differs from the frozen copy, and
+// CompareRuntimes that a host version now differs from the recorded one; they
+// never apply a change (R-MAN-01, R-MAN-03, T-14).
 package manifest
 
 import (
@@ -24,7 +33,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -38,8 +49,9 @@ import (
 	"github.com/shutx-net/bellona/internal/version"
 )
 
-// SchemaVersion is the schema version of manifest.json.
-const SchemaVersion = 1
+// SchemaVersion is the schema version of manifest.json. Version 2 added the
+// runtimes and agents members (M1a).
+const SchemaVersion = 2
 
 // ErrInvalidManifest is wrapped by every error about the content of a
 // manifest that is not an incompatibility: a decode error, a validation error
@@ -51,12 +63,26 @@ var ErrInvalidManifest = errors.New("invalid Run manifest")
 var ErrIncompatible = errors.New("the Run was recorded under incompatible contracts")
 
 var (
-	digestPattern     = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	workflowIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	digestPattern      = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	workflowIDPattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	runtimeNamePattern = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	envNamePattern     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )
 
-// maxEngineVersionBytes bounds the recorded engine version.
-const maxEngineVersionBytes = 128
+// Bounds of the recorded texts and lists.
+const (
+	// maxEngineVersionBytes bounds the recorded engine version.
+	maxEngineVersionBytes = 128
+	// maxRuntimeNameBytes bounds the name of a runtime.
+	maxRuntimeNameBytes = 64
+	// maxHostVersionBytes bounds the recorded version of a host.
+	maxHostVersionBytes = 128
+	// maxEnvironmentNames bounds the list of the environment variable names of
+	// one runtime, and maxEnvironmentNameBytes each name. They equal the bounds
+	// of the Turn record, which lists the names that one launch used.
+	maxEnvironmentNames     = 1024
+	maxEnvironmentNameBytes = 256
+)
 
 // Versions are the contract versions that decide whether a Run can be
 // resumed. The engine version string is not among them: it is informative.
@@ -89,8 +115,49 @@ type RoleDefinitionRef struct {
 	Definition domain.ArtifactRef `json:"definition"`
 }
 
-// Manifest is the content of manifest.json. The runtimes section of the SPEC
-// example joins in M1a.
+// RuntimeRecord is what the Run records about one runtime at its start.
+type RuntimeRecord struct {
+	// Name is the name of the runtime, the value that agents.<role>.runtime
+	// takes: lower case letters, digits and hyphens, starting with a letter.
+	Name string `json:"name"`
+	// Version is the host version that was observed at Run start. It is absent
+	// when the host did not report one. A later Turn records the version that
+	// served it (R-MAN-03).
+	Version string `json:"version,omitzero"`
+	// Environment lists the names, never the values, of the variables that the
+	// adapter passes from Bellona's environment when they are set, and of those
+	// that it sets itself (SPEC §11, R-RUN-07). It is sorted, without
+	// duplicates, and may be empty.
+	Environment []string `json:"environment"`
+}
+
+// AgentRecord is what the Run records about the launch settings of one role:
+// the runtime that serves it and what the adapter applied (R-MAN-04,
+// R-CFG-03).
+type AgentRecord struct {
+	Role domain.Role `json:"role"`
+	// Runtime names an entry of Manifest.Runtimes.
+	Runtime string `json:"runtime"`
+	// HostCustomization is the scope that will be applied.
+	HostCustomization domain.Customization `json:"hostCustomization"`
+	// IsolationUnavailable is true only when the default of the role was
+	// isolated but the runtime cannot isolate, so that the Run records that
+	// isolation was not applied (SPEC §14).
+	IsolationUnavailable bool `json:"isolationUnavailable"`
+	// DelegationEnforced is true when the adapter removes the tools that start
+	// other agents for this role. It is false for a role that may not delegate
+	// when the host cannot remove them, and then records that the contract is
+	// not enforced (SPEC §11.1).
+	DelegationEnforced bool `json:"delegationEnforced"`
+	// StepCap is true when the host can apply maxAgentSteps.
+	StepCap bool `json:"stepCap"`
+	// CostCap is true when the host can apply maxTurnCostUsd.
+	CostCap bool `json:"costCap"`
+}
+
+// Manifest is the content of manifest.json. Runtimes and Agents are lists, not
+// maps: a list is required and has one deterministic order. Both are empty for
+// a Run created by an engine without a runtime.
 type Manifest struct {
 	SchemaVersion         int                 `json:"schemaVersion"`
 	RunID                 domain.RunID        `json:"runId"`
@@ -103,6 +170,8 @@ type Manifest struct {
 	Policy                domain.ArtifactRef  `json:"policy"`
 	RoleDefinitions       []RoleDefinitionRef `json:"roleDefinitions"`
 	RoleDefinitionsDigest string              `json:"roleDefinitionsDigest"`
+	Runtimes              []RuntimeRecord     `json:"runtimes"`
+	Agents                []AgentRecord       `json:"agents"`
 }
 
 // Versions returns the contract versions that the manifest records.
@@ -132,8 +201,11 @@ func invalid(pointer, format string, args ...any) error {
 // a valid Run ID, a non-empty engine version, a valid workflow identifier,
 // positive versions, digests of the form "sha256:" and 64 lowercase hex
 // characters, the policy at domain.PolicyPath, exactly one definition per
-// role in the order of domain.Roles at domain.RoleDefinitionPath, and a role
-// definitions digest that agrees with the references. It never compares a
+// role in the order of domain.Roles at domain.RoleDefinitionPath, a role
+// definitions digest that agrees with the references, runtimes sorted by name
+// without duplicates with valid names, versions and environment names, and
+// agents that are either empty or one entry per role in the order of
+// domain.Roles, each naming a listed runtime. It never compares a
 // version with the version that this engine supports: that is
 // CheckCompatible. The first violation is returned as a *strictjson.Error
 // that names the member by its JSON Pointer.
@@ -188,6 +260,68 @@ func (m Manifest) Validate() error {
 	if want := roleDefinitionsDigest(m.RoleDefinitions); m.RoleDefinitionsDigest != want {
 		return invalid("/roleDefinitionsDigest", "the digest does not agree with the role definitions, want %s", want)
 	}
+	if err := validateRuntimes(m.Runtimes); err != nil {
+		return err
+	}
+	return validateAgents(m.Agents, m.Runtimes)
+}
+
+// validateRuntimes checks the list of runtime records: valid names in strictly
+// increasing order, valid versions and valid environment names in strictly
+// increasing order.
+func validateRuntimes(runtimes []RuntimeRecord) error {
+	for i, r := range runtimes {
+		at := "/runtimes/" + strconv.Itoa(i)
+		switch {
+		case len(r.Name) > maxRuntimeNameBytes || !runtimeNamePattern.MatchString(r.Name):
+			return invalid(at+"/name", "%q is not a runtime name (%s, at most %d bytes)", r.Name, runtimeNamePattern, maxRuntimeNameBytes)
+		case i > 0 && runtimes[i-1].Name == r.Name:
+			return invalid(at+"/name", "runtime %q is listed twice", r.Name)
+		case i > 0 && runtimes[i-1].Name > r.Name:
+			return invalid(at+"/name", "runtime %q is listed after %q; the runtimes are sorted by name", r.Name, runtimes[i-1].Name)
+		case len(r.Version) > maxHostVersionBytes || !utf8.ValidString(r.Version) ||
+			strings.ContainsFunc(r.Version, func(c rune) bool { return c < ' ' || c == 0x7f }):
+			return invalid(at+"/version", "the host version is too long (more than %d bytes), is not valid UTF-8 or contains control characters", maxHostVersionBytes)
+		case len(r.Environment) > maxEnvironmentNames:
+			return invalid(at+"/environment", "%d names exceed the limit of %d", len(r.Environment), maxEnvironmentNames)
+		}
+		for j, name := range r.Environment {
+			ej := at + "/environment/" + strconv.Itoa(j)
+			switch {
+			case len(name) > maxEnvironmentNameBytes || !envNamePattern.MatchString(name):
+				return invalid(ej, "%q is not an environment variable name (%s, at most %d bytes)", name, envNamePattern, maxEnvironmentNameBytes)
+			case j > 0 && r.Environment[j-1] == name:
+				return invalid(ej, "environment variable %q is listed twice", name)
+			case j > 0 && r.Environment[j-1] > name:
+				return invalid(ej, "environment variable %q is listed after %q; the names are sorted", name, r.Environment[j-1])
+			}
+		}
+	}
+	return nil
+}
+
+// validateAgents checks the list of agent records against the roles and the
+// listed runtimes. An empty list is valid: the Run was created without a
+// runtime, or before the runtime was described.
+func validateAgents(agents []AgentRecord, runtimes []RuntimeRecord) error {
+	if len(agents) == 0 {
+		return nil
+	}
+	roles := domain.Roles()
+	if len(agents) != len(roles) {
+		return invalid("/agents", "%d agent records, want none or one for each of the %d roles", len(agents), len(roles))
+	}
+	for i, a := range agents {
+		at := "/agents/" + strconv.Itoa(i)
+		switch {
+		case a.Role != roles[i]:
+			return invalid(at+"/role", "role %q at position %d, want %q (one per role, in the order of the roles)", string(a.Role), i, string(roles[i]))
+		case !slices.ContainsFunc(runtimes, func(r RuntimeRecord) bool { return r.Name == a.Runtime }):
+			return invalid(at+"/runtime", "the runtime %q of the %s is not listed in runtimes", a.Runtime, a.Role)
+		case !a.HostCustomization.Valid():
+			return invalid(at+"/hostCustomization", "%q is not a host customization scope", string(a.HostCustomization))
+		}
+	}
 	return nil
 }
 
@@ -218,6 +352,11 @@ type BuildInput struct {
 	// Current(). They are recorded as given, so that a test can create a Run
 	// whose versions this engine does not support.
 	Versions Versions
+	// Runtimes are the runtime records, sorted by name. Nil means none.
+	Runtimes []RuntimeRecord
+	// Agents are the agent records: none, or one per role in the order of
+	// domain.Roles. Nil means none.
+	Agents []AgentRecord
 }
 
 // File is a file that the engine writes into the Run directory.
@@ -243,7 +382,8 @@ type Frozen struct {
 // in the indented form of strictjson.EncodeIndent; definitions/roles/<role>.md
 // holds a copy of each definition, byte for byte, in the order of
 // domain.Roles; manifest.json comes last. The result is deterministic, and
-// shares no memory with the input.
+// shares no memory with the input: the runtime and agent records are copied,
+// and an absent list becomes an empty one.
 func Build(in BuildInput) (Frozen, error) {
 	if err := in.RunID.Validate(); err != nil {
 		return Frozen{}, fmt.Errorf("%w: %w", ErrInvalidManifest, err)
@@ -295,6 +435,8 @@ func Build(in BuildInput) (Frozen, error) {
 		Policy:                policyRef,
 		RoleDefinitions:       refs,
 		RoleDefinitionsDigest: roleDefinitionsDigest(refs),
+		Runtimes:              copyRuntimes(in.Runtimes),
+		Agents:                append([]AgentRecord{}, in.Agents...),
 	}
 	if err := m.Validate(); err != nil {
 		return Frozen{}, err
@@ -305,6 +447,18 @@ func Build(in BuildInput) (Frozen, error) {
 	}
 	files = append(files, File{Path: domain.ManifestPath, Data: data})
 	return Frozen{Manifest: m, Files: files}, nil
+}
+
+// copyRuntimes returns a copy of the runtime records that shares no memory
+// with them. An absent list and an absent environment become empty ones, so
+// that they are encoded as [] and decode to the same value.
+func copyRuntimes(in []RuntimeRecord) []RuntimeRecord {
+	out := make([]RuntimeRecord, len(in))
+	for i, r := range in {
+		out[i] = r
+		out[i].Environment = append([]string{}, r.Environment...)
+	}
+	return out
 }
 
 // Decode strictly decodes and validates manifest.json. It first reads the
@@ -356,7 +510,7 @@ func (e *IncompatibleError) Error() string {
 	for i, m := range e.Mismatches {
 		parts[i] = fmt.Sprintf("%s was recorded as %s, this engine supports %s", m.Field, m.Recorded, m.Supported)
 	}
-	return fmt.Sprintf("%s: %s; resumption is refused because no migration procedure exists in M0",
+	return fmt.Sprintf("%s: %s; resumption is refused because no migration procedure exists yet",
 		ErrIncompatible, strings.Join(parts, "; "))
 }
 
@@ -457,4 +611,39 @@ func CompareRoles(m Manifest, roles []domain.RoleDefinition) ([]domain.Role, err
 		}
 	}
 	return changed, nil
+}
+
+// RuntimeChange reports that the host version of a runtime now differs from
+// the version that the manifest recorded.
+type RuntimeChange struct {
+	// Runtime is the name of the runtime.
+	Runtime string
+	// Recorded is the version that the manifest records. It is empty when the
+	// manifest records no version for the runtime or does not list it.
+	Recorded string
+	// Current is the version that the caller observed now.
+	Current string
+}
+
+// CompareRuntimes detects host updates since the Run was frozen (R-MAN-03,
+// T-14). current maps runtime names to the host versions that the caller
+// observed now. It returns, sorted by runtime name, one RuntimeChange for
+// every runtime of current that the manifest does not list or whose recorded
+// version differs; nil when there is none. A runtime that the manifest lists
+// and current omits is not reported: the caller did not observe it. The
+// function is pure: it never runs a host, and a change is reported, never
+// applied. The Turns of the Run record the version that served each of them.
+func CompareRuntimes(m Manifest, current map[string]string) []RuntimeChange {
+	var changes []RuntimeChange
+	for _, name := range slices.Sorted(maps.Keys(current)) {
+		i := slices.IndexFunc(m.Runtimes, func(r RuntimeRecord) bool { return r.Name == name })
+		recorded := ""
+		if i >= 0 {
+			recorded = m.Runtimes[i].Version
+		}
+		if i < 0 || recorded != current[name] {
+			changes = append(changes, RuntimeChange{Runtime: name, Recorded: recorded, Current: current[name]})
+		}
+	}
+	return changes
 }
