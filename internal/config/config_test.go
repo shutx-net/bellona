@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,15 +15,8 @@ import (
 	"github.com/shutx-net/bellona/internal/strictjson"
 )
 
-// specSchemaVersion matches the schemaVersion member of the example of
-// SPEC §14.
-var specSchemaVersion = regexp.MustCompile(`"schemaVersion":\s*\d+`)
-
 // specExample returns the JSON example of SPEC §14: the first json block
-// after the heading "## 14. Configuration". The example's schemaVersion is
-// replaced with SchemaVersion: the version moves with the change that adds
-// members, and the edit of the SPEC follows it, so the tests that use the
-// example check its members and settings, not the number.
+// after the heading "## 14. Configuration".
 func specExample(t *testing.T) []byte {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "SPEC.md"))
@@ -43,7 +35,7 @@ func specExample(t *testing.T) []byte {
 	if !ok {
 		t.Fatal("the json block of SPEC §14 is not closed")
 	}
-	return specSchemaVersion.ReplaceAll([]byte(block), []byte(`"schemaVersion": `+strconv.Itoa(SchemaVersion)))
+	return []byte(block)
 }
 
 func mustDecode(t *testing.T, doc string) Config {
@@ -89,7 +81,7 @@ func TestDecodeSpecExample(t *testing.T) {
 	if !reflect.DeepEqual(im.Effort, wantEffort) {
 		t.Errorf("implementer effort = %+v", im.Effort)
 	}
-	if !slices.Equal(im.Args, []string{"<host arguments that permit edits in the worktree>"}) {
+	if !slices.Equal(im.Args, []string{"--host-option-that-permits-edits-in-the-worktree"}) {
 		t.Errorf("implementer args = %q", im.Args)
 	}
 
