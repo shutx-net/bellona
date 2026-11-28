@@ -321,15 +321,21 @@ func TestCrashDuringArtifactCommit(t *testing.T) {
 }
 
 // TestCrashDuringLaunchIntent is scenario B: AttemptScheduled, the launch
-// intent, crashes while the event is appended or the snapshot updated. This is
-// T-12 "immediately after synchronizing AttemptScheduled" and "after event
-// synchronization but before snapshot update": the Attempt is Scheduled, the
-// snapshot is rebuilt, and the runtime is never called, before or after Open.
+// intent, crashes while the Attempt binding is finalized, the event is appended
+// or the snapshot updated. This is T-12 "immediately after synchronizing
+// AttemptScheduled" and "after event synchronization but before snapshot
+// update": the Attempt is Scheduled, the snapshot is rebuilt, and the runtime is
+// never called, before or after Open. A crash while the binding is finalized
+// comes before the event, so the intent is not in the journal and the binding
+// file, if it exists, is an orphan that no event refers to.
 func TestCrashDuringLaunchIntent(t *testing.T) {
 	cases := []struct {
 		point storage.CrashPoint
 		want  outcome
 	}{
+		{storage.CrashArtifactTempSynced, outcome{orphan: true}},
+		{storage.CrashArtifactRenamed, outcome{orphan: true}},
+		{storage.CrashArtifactDirSynced, outcome{orphan: true}},
 		{storage.CrashEventTorn, outcome{tail: true}},
 		{storage.CrashEventWritten, outcome{attempt: domain.AttemptStateScheduled, rebuilt: snapshotStale, committed: true}},
 		{storage.CrashEventSynced, outcome{attempt: domain.AttemptStateScheduled, rebuilt: snapshotStale, committed: true}},
@@ -351,6 +357,20 @@ func TestCrashDuringLaunchIntent(t *testing.T) {
 				t.Fatalf("the runtime was started %d times although AttemptScheduled was not committed", f.rt.Starts())
 			}
 			before := f.crashed(err)
+			if tc.want.orphan {
+				// The binding was being finalized: a file of the new Attempt is
+				// there that no event refers to.
+				found := false
+				for p := range before {
+					if strings.HasPrefix(p, "attempts/") && !strings.HasSuffix(p, "/") &&
+						!strings.HasPrefix(p, domain.AttemptDir(plannerAttempt)+"/") {
+						found = true
+					}
+				}
+				if !found {
+					t.Error("the crash left no file of the launch intent that no event refers to")
+				}
+			}
 
 			run, rep := f.recoverRun(before)
 			checkOutcome(t, f, run, rep, tc.want, journalBefore)

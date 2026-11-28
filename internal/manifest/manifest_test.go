@@ -270,7 +270,7 @@ func TestBuildRecordsGivenVersionsVerbatim(t *testing.T) {
 	in := input(t)
 	in.EngineVersion = "9.9.9-test"
 	v := Current()
-	v.EventSchema = 2
+	v.EventSchema = domain.EventSchemaVersion + 1
 	v.WorkflowVersion = 7
 	v.WorkflowDigest = "sha256:" + strings.Repeat("ab", 32)
 	v.ConfigSchema = 5

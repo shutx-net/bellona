@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,11 +55,11 @@ func TestApplyIllegalTransitions(t *testing.T) {
 			func(r *run) domain.Payload { return domain.PhaseSuperseded{Revision: 1, PhaseID: phase1} }},
 		{"a second Implementer Attempt on a Running Phase", func(t *testing.T) *run { return reachPhase(t, domain.PhaseStateRunning) },
 			func(r *run) domain.Payload {
-				return domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1}
+				return withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1})
 			}},
 		{"an Implementer Attempt on a Pending Phase", func(t *testing.T) *run { return reachPhase(t, domain.PhaseStatePending) },
 			func(r *run) domain.Payload {
-				return domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1}
+				return withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1})
 			}},
 		{"AttemptReconciled on a Running Attempt", func(t *testing.T) *run { return reachAttempt(t, domain.AttemptStateRunning) },
 			func(r *run) domain.Payload {
@@ -108,7 +109,7 @@ func TestApplyUnknownEntities(t *testing.T) {
 			domain.PhaseSuperseded{Revision: 2, PhaseID: phase1},
 			domain.PhaseSuperseded{Revision: 1, PhaseID: "phase-99"},
 			domain.PhaseFailed{Revision: 1, PhaseID: "phase-99"},
-			domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: "phase-99"},
+			withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: "phase-99"}),
 		} {
 			r.reject(p, inv)
 		}
@@ -138,9 +139,9 @@ func TestApplyOldRevision(t *testing.T) {
 	// Phase events other than PhaseSuperseded must name the current revision,
 	// and so must the Attempts that work for a Phase.
 	r.reject(domain.PhaseReady{Revision: 1, PhaseID: phase1}, inv)
-	r.reject(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1}, inv)
-	r.reject(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleEvaluator, Revision: 1, PhaseID: phase1}, inv)
-	r.reject(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RolePlanner, Revision: 1}, inv)
+	r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1}), inv)
+	r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleEvaluator, Revision: 1, PhaseID: phase1}), inv)
+	r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RolePlanner, Revision: 1}), inv)
 	// The current revision works, and an old Phase can still be superseded.
 	r.do(domain.PhaseReady{Revision: 2, PhaseID: phase1})
 	r.do(domain.PhaseSuperseded{Revision: 1, PhaseID: phase1})
@@ -166,24 +167,24 @@ func TestApplyAttemptScheduled(t *testing.T) {
 			domain.RunStateCreated, domain.RunStateBlocked, domain.RunStateWaitingForUser, domain.RunStateRecoveryRequired,
 		} {
 			r := reachRun(t, state)
-			r.reject(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleCoordinator}, inv)
+			r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleCoordinator}), inv)
 		}
 	})
 	t.Run("a new Attempt ID", func(t *testing.T) {
 		r := reachAttempt(t, domain.AttemptStateScheduled)
-		r.reject(domain.AttemptScheduled{AttemptID: r.lastAttempt(), Role: domain.RoleCoordinator}, inv)
+		r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.lastAttempt(), Role: domain.RoleCoordinator}), inv)
 	})
 	t.Run("a revision that is not the current one", func(t *testing.T) {
 		r := reachRun(t, domain.RunStatePlanning)
-		r.reject(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RolePlanner, Revision: 1}, inv)
+		r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RolePlanner, Revision: 1}), inv)
 		r = reachRun(t, domain.RunStateExecuting)
-		r.reject(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RolePlanner, Revision: 2}, inv)
-		r.do(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleCoordinator, Revision: 1})
+		r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RolePlanner, Revision: 2}), inv)
+		r.do(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleCoordinator, Revision: 1}))
 	})
 	t.Run("a phase review needs an Evaluating Phase", func(t *testing.T) {
 		for _, state := range []domain.PhaseState{domain.PhaseStateRunning, domain.PhaseStateVerifying, domain.PhaseStateIntegrationPending, domain.PhaseStateRecovering} {
 			r := reachPhase(t, state)
-			r.reject(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleEvaluator, Revision: 1, PhaseID: phase1}, inv)
+			r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleEvaluator, Revision: 1, PhaseID: phase1}), inv)
 		}
 		r := reachPhase(t, domain.PhaseStateEvaluating)
 		before := phaseOf(t, r.state, phase1)
@@ -202,7 +203,7 @@ func TestApplyAttemptScheduled(t *testing.T) {
 	t.Run("the final evaluation needs a FinalEvaluation Run", func(t *testing.T) {
 		for _, state := range []domain.RunState{domain.RunStateExecuting, domain.RunStateFinalVerification, domain.RunStatePlanning} {
 			r := reachRun(t, state)
-			r.reject(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleEvaluator}, inv)
+			r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleEvaluator}), inv)
 		}
 		r := reachRun(t, domain.RunStateFinalEvaluation)
 		id := r.schedule(domain.RoleEvaluator, 0, "")
@@ -213,14 +214,14 @@ func TestApplyAttemptScheduled(t *testing.T) {
 	t.Run("a planner, a coordinator and the payload fields", func(t *testing.T) {
 		r := reachRun(t, domain.RunStatePlanning)
 		id := r.newAttempt()
-		r.do(domain.AttemptScheduled{AttemptID: id, Role: domain.RolePlanner, SessionID: session1})
+		r.do(withBinding(domain.AttemptScheduled{AttemptID: id, Role: domain.RolePlanner, SessionID: session1}))
 		got := attemptOf(t, r.state, id)
-		want := Attempt{ID: id, Role: domain.RolePlanner, SessionID: session1, State: domain.AttemptStateScheduled,
+		want := Attempt{ID: id, Role: domain.RolePlanner, SessionID: session1, Binding: bindingRef(id), State: domain.AttemptStateScheduled,
 			ScheduledAt: timeAt(r.state.LastSeq), UpdatedAt: timeAt(r.state.LastSeq)}
 		if got != want {
 			t.Errorf("got %+v, want %+v", got, want)
 		}
-		r.do(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleCoordinator})
+		r.do(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleCoordinator}))
 	})
 }
 
@@ -386,7 +387,7 @@ func TestApplyFinalEvaluationRetried(t *testing.T) {
 	r.reject(domain.FinalEvaluationRetried{FailedAttemptID: attemptID(70)}, inv)
 	planner := reachRun(t, domain.RunStateExecuting)
 	pid := planner.newAttempt()
-	planner.do(domain.AttemptScheduled{AttemptID: pid, Role: domain.RoleCoordinator})
+	planner.do(withBinding(domain.AttemptScheduled{AttemptID: pid, Role: domain.RoleCoordinator}))
 	planner.do(domain.AttemptStarted{AttemptID: pid}).do(domain.AttemptFailed{AttemptID: pid, Outcome: domain.OutcomeFailed})
 	planner.do(domain.FinalVerificationStarted{}).do(domain.FinalEvaluationStarted{})
 	planner.reject(domain.FinalEvaluationRetried{FailedAttemptID: pid}, inv) // not an evaluator
@@ -538,7 +539,7 @@ func TestApplyAttemptRules(t *testing.T) {
 	t.Run("a session reported at launch is recorded", func(t *testing.T) {
 		r := reachRun(t, domain.RunStatePlanning)
 		id := r.newAttempt()
-		r.do(domain.AttemptScheduled{AttemptID: id, Role: domain.RolePlanner})
+		r.do(withBinding(domain.AttemptScheduled{AttemptID: id, Role: domain.RolePlanner}))
 		r.do(domain.AttemptStarted{AttemptID: id, SessionID: "host-session-1"})
 		if got := attemptOf(t, r.state, id).SessionID; got != "host-session-1" {
 			t.Errorf("SessionID is %q", got)
@@ -754,7 +755,7 @@ func TestApplyGlobalRules(t *testing.T) {
 	t.Run("envelope", func(t *testing.T) {
 		e := nextEvent(s, good)
 		bad := e
-		bad.SchemaVersion = 2
+		bad.SchemaVersion = domain.EventSchemaVersion + 1
 		mustRejectEvent(t, s, bad, inv)
 		bad = e
 		bad.Payload = nil
@@ -800,7 +801,7 @@ func TestApplyGlobalRules(t *testing.T) {
 		first := apply(t, State{}, domain.RunCreated{Task: ref(t, domain.TaskPath)})
 		mustReject(t, first, domain.RunPrepared{}, inv)
 		mustReject(t, first, domain.PhaseReady{Revision: 1, PhaseID: phase1}, inv)
-		mustReject(t, first, domain.AttemptScheduled{AttemptID: attemptID(1), Role: domain.RoleCoordinator}, inv)
+		mustReject(t, first, withBinding(domain.AttemptScheduled{AttemptID: attemptID(1), Role: domain.RoleCoordinator}), inv)
 		second := apply(t, first, mf)
 		if second.Run.State != domain.RunStateCreated || second.Run.Manifest != mf.Manifest || second.Run.Policy != mf.Policy || second.Limits != mf.Limits {
 			t.Errorf("state after ManifestFrozen: %+v", second.Run)
@@ -860,7 +861,7 @@ func catalogueSamples(tb testing.TB) []domain.Payload {
 		domain.RunCreated{Task: ref(tb, domain.TaskPath)},
 		domain.ManifestFrozen{Manifest: ref(tb, domain.ManifestPath), Policy: ref(tb, domain.PolicyPath), Limits: domain.Limits{MaxPhaseRetries: 1, MaxReplans: 1}},
 		domain.PolicyAmended{Changes: []domain.LimitChange{{Limit: domain.LimitMaxReplans, Previous: "1", New: "2"}}},
-		domain.AttemptScheduled{AttemptID: a2, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1},
+		withBinding(domain.AttemptScheduled{AttemptID: a2, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1}),
 
 		domain.RunPrepared{},
 		domain.StrategySelected{Decision: ref(tb, domain.AttemptOutputPath(a2, 1))},
@@ -1024,7 +1025,7 @@ func TestApplyArtifactReferences(t *testing.T) {
 		}
 		want := []string{
 			domain.TaskPath, domain.ManifestPath, domain.PolicyPath,
-			domain.AttemptOutputPath(attemptID(1), 1), domain.PlanPath(1),
+			domain.AttemptBindingPath(attemptID(1)), domain.AttemptOutputPath(attemptID(1), 1), domain.PlanPath(1),
 		}
 		if !reflect.DeepEqual(paths, want) {
 			t.Errorf("artifacts %v, want %v", paths, want)
@@ -1091,6 +1092,8 @@ func richState(t *testing.T) State {
 	r.do(domain.PhaseReady{Revision: 1, PhaseID: phase1})
 	id := r.implement(phase1)
 	r.do(domain.AttemptStarted{AttemptID: id, SessionID: session1})
+	r.do(domain.AttemptFinished{AttemptID: id, Output: ref(t, domain.AttemptOutputPath(id, 1)),
+		Turn: ref(t, domain.TurnRecordPath(id, 1)), Usage: fullUsage()})
 	r.do(domain.PhaseSuspended{Revision: 1, PhaseID: phase1, To: domain.PhaseStateWaitingForUser,
 		ResumeState: domain.PhaseStateRunning, RequestID: r.newRequest()})
 	r.suspend(domain.RunStateBlocked)
@@ -1101,8 +1104,17 @@ func richState(t *testing.T) State {
 	return r.state
 }
 
+// fullUsage is a usage in which every member is set, so that every pointer of
+// the type has a target to share.
+func fullUsage() domain.Usage {
+	in, out, creation, read, cost := int64(100), int64(40), int64(7), int64(0), 0.5
+	return domain.Usage{InputTokens: &in, OutputTokens: &out, CacheCreationInputTokens: &creation, CacheReadInputTokens: &read,
+		CostUSD: &cost, Form: domain.UsageFormTurn}
+}
+
 // slicePaths lists the path of every slice in the type tree of t, and of every
-// struct type in a slice, in the form "Revisions[].Phases[].DependsOn".
+// struct type in a slice, in the form "Revisions[].Phases[].DependsOn". A path
+// that ends in a star is a pointer.
 func slicePaths(t reflect.Type, path string, out map[string]bool) {
 	switch t.Kind() {
 	case reflect.Struct:
@@ -1119,7 +1131,10 @@ func slicePaths(t reflect.Type, path string, out map[string]bool) {
 	case reflect.Slice:
 		out[path] = true
 		slicePaths(t.Elem(), path+"[]", out)
-	case reflect.Map, reflect.Pointer, reflect.Interface, reflect.Chan, reflect.Func, reflect.Array:
+	case reflect.Pointer:
+		out[path+"*"] = true
+		slicePaths(t.Elem(), path+"*", out)
+	case reflect.Map, reflect.Interface, reflect.Chan, reflect.Func, reflect.Array:
 		out["unsupported kind "+t.Kind().String()+" at "+path] = true
 	}
 }
@@ -1163,6 +1178,18 @@ func TestCloneSharesNothing(t *testing.T) {
 			for i := range a.Len() {
 				walk(path+"[]", a.Index(i), b.Index(i))
 			}
+		case reflect.Pointer:
+			if a.IsNil() != b.IsNil() {
+				t.Errorf("%s: nil-ness differs", path)
+			}
+			if a.IsNil() {
+				return
+			}
+			found[path+"*"] = true
+			if a.Pointer() == b.Pointer() {
+				t.Errorf("%s: the clone shares the pointer target", path)
+			}
+			walk(path+"*", a.Elem(), b.Elem())
 		}
 	}
 	walk("", reflect.ValueOf(s), reflect.ValueOf(c))
@@ -1177,8 +1204,8 @@ func TestCloneSharesNothing(t *testing.T) {
 			t.Errorf("the fixture leaves %s empty, so Clone is not tested for it", path)
 		}
 	}
-	if len(want) != 9 {
-		t.Errorf("State has %d slices %v, want 9; update Clone and this test together", len(want), want)
+	if len(want) != 14 {
+		t.Errorf("State has %d slices and pointers %v, want 14; update Clone and this test together", len(want), want)
 	}
 
 	// And a change of the clone does not reach the original.
@@ -1189,6 +1216,14 @@ func TestCloneSharesNothing(t *testing.T) {
 	c.Revisions[0].Phases[1].DependsOn[0] = "changed"
 	c.Attempts[0].Detail = "changed"
 	c.Artifacts[0].Size++
+	// A change through a pointer of the usage must not reach the original: the
+	// clone has its own targets.
+	u := &c.Attempts[len(c.Attempts)-1].Usage
+	*u.InputTokens++
+	*u.OutputTokens++
+	*u.CacheCreationInputTokens++
+	*u.CacheReadInputTokens++
+	*u.CostUSD++
 	if after := canon(t, s); string(before) != string(after) {
 		t.Errorf("a change of the clone reached the original")
 	}
@@ -1230,4 +1265,143 @@ func TestCanonicalAndEqual(t *testing.T) {
 	if _, err := Canonical(partial); err == nil {
 		t.Error("Canonical accepted a State with a sequence number and no Run ID")
 	}
+}
+
+// ---------------------------------------------------------------------------
+// M1a: the Attempt binding, the Turn record and the usage
+// ---------------------------------------------------------------------------
+
+func TestApplyStoresTheBindingTheTurnAndTheUsage(t *testing.T) {
+	t.Run("AttemptScheduled stores the binding", func(t *testing.T) {
+		r := reachRun(t, domain.RunStatePlanning)
+		id := r.schedule(domain.RolePlanner, 0, "")
+		if got, want := attemptOf(t, r.state, id).Binding, bindingRef(id); got != want {
+			t.Errorf("Binding is %+v, want %+v", got, want)
+		}
+		// The binding is registered as an artifact, in the order of the commit.
+		if n := len(r.state.Artifacts); r.state.Artifacts[n-1] != bindingRef(id) {
+			t.Errorf("the last artifact is %+v, want the binding", r.state.Artifacts[n-1])
+		}
+	})
+
+	kinds := []struct {
+		name  string
+		state domain.AttemptState
+		build func(id domain.AttemptID, turn domain.ArtifactRef, usage domain.Usage) domain.Payload
+	}{
+		{"AttemptFinished", domain.AttemptStateFinished, func(id domain.AttemptID, turn domain.ArtifactRef, usage domain.Usage) domain.Payload {
+			return domain.AttemptFinished{AttemptID: id, Output: ref(t, domain.AttemptOutputPath(id, 1)), Turn: turn, Usage: usage}
+		}},
+		{"AttemptFailed", domain.AttemptStateFailed, func(id domain.AttemptID, turn domain.ArtifactRef, usage domain.Usage) domain.Payload {
+			return domain.AttemptFailed{AttemptID: id, Outcome: domain.OutcomeFailed, Turn: turn, Usage: usage}
+		}},
+		{"AttemptTimedOut", domain.AttemptStateTimedOut, func(id domain.AttemptID, turn domain.ArtifactRef, usage domain.Usage) domain.Payload {
+			return domain.AttemptTimedOut{AttemptID: id, Turn: turn, Usage: usage}
+		}},
+		{"AttemptCancelled", domain.AttemptStateCancelled, func(id domain.AttemptID, turn domain.ArtifactRef, usage domain.Usage) domain.Payload {
+			return domain.AttemptCancelled{AttemptID: id, Turn: turn, Usage: usage}
+		}},
+	}
+	for _, kind := range kinds {
+		t.Run(kind.name+" stores the Turn record and the usage", func(t *testing.T) {
+			r := reachAttempt(t, domain.AttemptStateRunning)
+			id := r.lastAttempt()
+			turn := ref(t, domain.TurnRecordPath(id, 1))
+			usage := fullUsage()
+			r.do(kind.build(id, turn, usage))
+			got := attemptOf(t, r.state, id)
+			if got.State != kind.state || got.Turn != turn || !reflect.DeepEqual(got.Usage, usage) {
+				t.Errorf("Attempt %+v, want state %s, Turn %+v, usage %+v", got, kind.state, turn, usage)
+			}
+			// The Turn record is registered as an artifact.
+			if !slices.Contains(r.state.Artifacts, turn) {
+				t.Errorf("the Turn record %+v is not registered", turn)
+			}
+			// The state does not alias the payload: changing a pointer target of
+			// the event does not reach the state.
+			*usage.InputTokens = 99999
+			if got := attemptOf(t, r.state, id); *got.Usage.InputTokens == 99999 {
+				t.Error("the state shares a pointer target with the event")
+			}
+		})
+		t.Run(kind.name+" without a Turn record or usage leaves them absent", func(t *testing.T) {
+			r := reachAttempt(t, domain.AttemptStateRunning)
+			id := r.lastAttempt()
+			r.do(kind.build(id, domain.ArtifactRef{}, domain.Usage{}))
+			if got := attemptOf(t, r.state, id); !got.Turn.IsZero() || !got.Usage.IsZero() {
+				t.Errorf("Attempt %+v has a Turn record or usage", got)
+			}
+		})
+		t.Run(kind.name+" refuses a Turn record that is not valid for the Attempt", func(t *testing.T) {
+			r := reachAttempt(t, domain.AttemptStateRunning)
+			id := r.lastAttempt()
+			for _, p := range []string{
+				domain.TurnRecordPath(attemptID(99), 1),     // another Attempt
+				domain.TurnLogPath(id, 1, domain.LogStdout), // a reserved Turn log
+				domain.TurnLogPath(id, 1, domain.LogEvents),
+				domain.AttemptOutputPath(id, 1),
+			} {
+				r.reject(kind.build(id, ref(t, p), domain.Usage{}), inv)
+			}
+			r.reject(kind.build(id, ref(t, domain.TurnRecordPath(id, 1)), domain.Usage{InputTokens: i64(-1), Form: domain.UsageFormTurn}), inv)
+			r.reject(kind.build(id, ref(t, domain.TurnRecordPath(id, 1)), domain.Usage{InputTokens: i64(1)}), inv)
+			if got := attemptOf(t, r.state, id); got.State != domain.AttemptStateRunning || !got.Turn.IsZero() {
+				t.Errorf("a rejected event changed the Attempt: %+v", got)
+			}
+		})
+	}
+
+	t.Run("a path that another artifact already uses with other content is refused", func(t *testing.T) {
+		// The report of a failed plan validation may name any path. It takes the
+		// path of the Turn record that the next Attempt will report.
+		r := reachRun(t, domain.RunStatePlanValidation)
+		next := attemptID(r.attempts + 1)
+		r.do(domain.PlanValidationFailed{Summary: "invalid", Report: refWith(t, domain.TurnRecordPath(next, 1), "something else")})
+		id := r.schedule(domain.RoleCoordinator, 0, "")
+		if id != next {
+			t.Fatalf("the Attempt is %s, want %s", id, next)
+		}
+		r.do(domain.AttemptStarted{AttemptID: id})
+		r.reject(domain.AttemptTimedOut{AttemptID: id, Turn: ref(t, domain.TurnRecordPath(id, 1))}, inv)
+		// The same reference is accepted and registered once.
+		r.do(domain.AttemptTimedOut{AttemptID: id, Turn: refWith(t, domain.TurnRecordPath(id, 1), "something else")})
+		if got := countRef(r.state.Artifacts, refWith(t, domain.TurnRecordPath(id, 1), "something else")); got != 1 {
+			t.Errorf("the Turn record is listed %d times", got)
+		}
+	})
+
+	t.Run("the reducer refuses to register a Turn log as an artifact", func(t *testing.T) {
+		r := reachRun(t, domain.RunStatePlanValidation)
+		for _, name := range []domain.LogName{domain.LogStdout, domain.LogStderr, domain.LogEvents} {
+			r.reject(domain.PlanValidationFailed{Summary: "invalid", Report: ref(t, domain.TurnLogPath(attemptID(1), 1, name))}, inv)
+		}
+		// The other files of a Turn directory are ordinary artifacts.
+		r.do(domain.PlanValidationFailed{Summary: "invalid", Report: ref(t, domain.TurnRecordPath(attemptID(1), 1))})
+	})
+
+	t.Run("the Attempt accessor returns a copy of the usage", func(t *testing.T) {
+		r := reachAttempt(t, domain.AttemptStateRunning)
+		id := r.lastAttempt()
+		r.do(domain.AttemptTimedOut{AttemptID: id, Turn: ref(t, domain.TurnRecordPath(id, 1)), Usage: fullUsage()})
+		got := attemptOf(t, r.state, id)
+		*got.Usage.InputTokens = 99999
+		*got.Usage.CostUSD = 99999
+		if again := attemptOf(t, r.state, id); *again.Usage.InputTokens == 99999 || *again.Usage.CostUSD == 99999 {
+			t.Error("a change of the returned Attempt reached the state")
+		}
+	})
+
+	t.Run("a later report keeps the latest Turn that reported it", func(t *testing.T) {
+		// recordTurn leaves what the Attempt has when an event carries nothing.
+		a := Attempt{Turn: ref(t, domain.TurnRecordPath(attemptID(1), 1)), Usage: fullUsage()}
+		a.recordTurn(domain.ArtifactRef{}, domain.Usage{})
+		if a.Turn.IsZero() || a.Usage.IsZero() {
+			t.Error("an event without a Turn record or usage cleared them")
+		}
+		next := ref(t, domain.TurnRecordPath(attemptID(1), 2))
+		a.recordTurn(next, perTurn(2, 20))
+		if a.Turn != next || *a.Usage.CostUSD != 2 {
+			t.Errorf("Attempt %+v did not take the later Turn", a)
+		}
+	})
 }

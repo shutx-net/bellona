@@ -2,6 +2,7 @@ package engine
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -395,7 +396,7 @@ func TestOpenJournal(t *testing.T) {
 	t.Run("a record of another event schema", func(t *testing.T) {
 		v := fx.copy(t)
 		runDir := v.runDir(fx.id)
-		appendJournal(t, runDir, []byte(`{"schemaVersion":2,"seq":99,"type":"FutureEvent","runId":"`+string(fx.id)+`","payload":{}}`+"\n")...)
+		appendJournal(t, runDir, []byte(fmt.Sprintf(`{"schemaVersion":%d,"seq":99,"type":"FutureEvent","runId":"%s","payload":{}}`, domain.EventSchemaVersion+1, fx.id)+"\n")...)
 		requireRefusal(t, v, fx.id, OpenParams{}, ErrIncompatible, domain.ErrUnsupportedEventSchema)
 	})
 

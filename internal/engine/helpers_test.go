@@ -212,6 +212,37 @@ func refOf(t testing.TB, f newFile) domain.ArtifactRef {
 	return ref
 }
 
+// withBinding returns p with its binding reference set, and the binding file
+// that must be committed with it: the canonical encoding of an
+// artifact.AttemptBinding for the same Attempt, role, revision, Phase and
+// session. A proposal of AttemptScheduled needs both. The binding is not
+// validated here, so that a test can propose a payload that is invalid on
+// purpose.
+func withBinding(t testing.TB, p domain.AttemptScheduled) (domain.AttemptScheduled, newFile) {
+	t.Helper()
+	data, err := strictjson.EncodeIndent(artifact.AttemptBinding{
+		SchemaVersion: artifact.AttemptBindingSchemaVersion,
+		AttemptID:     p.AttemptID,
+		Role:          p.Role,
+		PlanRevision:  p.Revision,
+		PhaseID:       p.PhaseID,
+		SessionID:     p.SessionID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFile{Path: domain.AttemptBindingPath(p.AttemptID), Data: data}
+	p.Binding = refOf(t, f)
+	return p, f
+}
+
+// proposeScheduled commits AttemptScheduled for p with its binding file.
+func proposeScheduled(t testing.TB, run *Run, p domain.AttemptScheduled) domain.Event {
+	t.Helper()
+	p, f := withBinding(t, p)
+	return mustPropose(t, run, p, f)
+}
+
 // mustPropose commits p and fails the test when it is rejected.
 func mustPropose(t testing.TB, run *Run, p domain.Payload, files ...newFile) domain.Event {
 	t.Helper()
@@ -240,7 +271,7 @@ func driveToExecuting(t testing.TB, run *Run, phaseIDs ...domain.PhaseID) {
 	t.Helper()
 	mustPropose(t, run, domain.RunPrepared{})
 	mustPropose(t, run, domain.StrategySelected{})
-	mustPropose(t, run, domain.AttemptScheduled{AttemptID: plannerAttempt, Role: domain.RolePlanner})
+	proposeScheduled(t, run, domain.AttemptScheduled{AttemptID: plannerAttempt, Role: domain.RolePlanner})
 	mustPropose(t, run, domain.AttemptStarted{AttemptID: plannerAttempt})
 	candidate := newFile{Path: domain.AttemptOutputPath(plannerAttempt, 1), Data: []byte("{\"candidate\":true}\n")}
 	candidateRef := refOf(t, candidate)

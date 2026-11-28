@@ -37,9 +37,15 @@ func TestPropertyRandomEvents(t *testing.T) {
 	edgesSeen := make(map[oracleKey]bool)
 	for seed := uint64(1); seed <= propertySeeds; seed++ {
 		w := &walker{
-			t:             t,
-			o:             o,
-			g:             &gen{rng: rand.New(rand.NewPCG(seed, 0x5eed0000+seed)), o: o, t: t, chaos: 0.08},
+			t: t,
+			o: o,
+			g: &gen{
+				rng: rand.New(rand.NewPCG(seed, 0x5eed0000+seed)), o: o, t: t, chaos: 0.08,
+				// aux draws the turn references and the usage of the completion
+				// events from a stream of its own, so that adding them did not
+				// change the walks of the other events.
+				aux: rand.New(rand.NewPCG(seed, 0xa0c00000+seed)),
+			},
 			acceptedTypes: acceptedTypes,
 			edgesSeen:     edgesSeen,
 		}
@@ -534,6 +540,7 @@ func runCounters(fail func(string, ...any), typ domain.EventType, before, after 
 // accepted and rejected events are frequent.
 type gen struct {
 	rng     *rand.Rand
+	aux     *rand.Rand // see TestPropertyRandomEvents
 	o       *oracle
 	t       testing.TB
 	chaos   float64
@@ -835,7 +842,53 @@ func (g *gen) attemptScheduled() domain.Payload {
 	if g.p(0.5) {
 		p.SessionID = g.session()
 	}
+	// The binding is finalized with the launch intent, at the path of the
+	// Attempt. The payload rules that reject a binding at another path are
+	// tested in package domain, so the reference is plain here: a plain
+	// reference neither draws from the generator nor adds a rejection, and the
+	// walks of the other events stay what they were.
+	p.Binding = ref(g.t, domain.AttemptBindingPath(p.AttemptID))
 	return p
+}
+
+// usage returns what a host may report, drawn from the aux stream: nothing, or a
+// mix of reported and absent members in either form, with reported zeros among
+// them. The usage is always valid; the payload rules that reject an invalid one
+// are tested in package domain.
+func (g *gen) usage() domain.Usage {
+	aux := g.aux
+	if aux.Float64() < 0.4 {
+		return domain.Usage{}
+	}
+	count := func() *int64 {
+		if aux.Float64() < 0.3 {
+			return nil
+		}
+		v := int64(aux.IntN(4) * 100) // includes 0, a reported zero
+		return &v
+	}
+	u := domain.Usage{
+		InputTokens: count(), OutputTokens: count(), CacheCreationInputTokens: count(), CacheReadInputTokens: count(),
+		Form: domain.UsageForms()[aux.IntN(len(domain.UsageForms()))],
+	}
+	if aux.Float64() < 0.6 {
+		cost := float64(aux.IntN(5)) / 4
+		u.CostUSD = &cost
+	}
+	if u.InputTokens == nil && u.OutputTokens == nil && u.CacheCreationInputTokens == nil &&
+		u.CacheReadInputTokens == nil && u.CostUSD == nil {
+		zero := int64(0)
+		u.InputTokens = &zero
+	}
+	return u
+}
+
+// turnRecord returns a reference to a Turn record of the Attempt, or nothing.
+func (g *gen) turnRecord(id domain.AttemptID) domain.ArtifactRef {
+	if g.aux.Float64() < 0.5 {
+		return domain.ArtifactRef{}
+	}
+	return ref(g.t, domain.TurnRecordPath(id, 1+g.aux.IntN(2)))
 }
 
 func (g *gen) planAccepted() domain.Payload {
@@ -1096,7 +1149,7 @@ func (g *gen) fill(typ domain.EventType) domain.Payload {
 		return domain.AttemptAbandoned{AttemptID: id, Reason: reason}
 	case domain.EventAttemptFinished:
 		id := g.attemptFor(typ)
-		return domain.AttemptFinished{AttemptID: id, Output: g.ref(domain.AttemptOutputPath(id, 1+g.n(2)))}
+		return domain.AttemptFinished{AttemptID: id, Output: g.ref(domain.AttemptOutputPath(id, 1+g.n(2))), Turn: g.turnRecord(id), Usage: g.usage()}
 	case domain.EventAttemptFailed:
 		p := domain.AttemptFailed{AttemptID: g.attemptFor(typ), Outcome: pick(g, domain.ExecutionOutcomes()[1:])}
 		if g.p(0.5) {
@@ -1105,11 +1158,14 @@ func (g *gen) fill(typ domain.EventType) domain.Payload {
 		if g.p(0.3) {
 			p.Detail = "the host reported an error"
 		}
+		p.Turn, p.Usage = g.turnRecord(p.AttemptID), g.usage()
 		return p
 	case domain.EventAttemptTimedOut:
-		return domain.AttemptTimedOut{AttemptID: g.attemptFor(typ)}
+		id := g.attemptFor(typ)
+		return domain.AttemptTimedOut{AttemptID: id, Turn: g.turnRecord(id), Usage: g.usage()}
 	case domain.EventAttemptCancelled:
-		return domain.AttemptCancelled{AttemptID: g.attemptFor(typ)}
+		id := g.attemptFor(typ)
+		return domain.AttemptCancelled{AttemptID: id, Turn: g.turnRecord(id), Usage: g.usage()}
 	case domain.EventAttemptAwaitingInput:
 		return domain.AttemptAwaitingInput{AttemptID: g.attemptFor(typ), RequestID: requestID(g.fresh())}
 	case domain.EventAttemptResumed:

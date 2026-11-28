@@ -16,8 +16,10 @@ import (
 const (
 	// EventSchemaVersion is the schema version of the event envelope and of
 	// every payload in the catalogue (SPEC §12.2). A record with another
-	// version is reported as incompatible, never as corrupt.
-	EventSchemaVersion = 1
+	// version is reported as incompatible, never as corrupt. Version 2 adds
+	// the Attempt binding of AttemptScheduled and the Turn record reference
+	// and the usage of the four completion events (M1a).
+	EventSchemaVersion = 2
 	// MaxEventSize is the largest encoded record in bytes, the newline that
 	// ends a journal line excluded (R-PER-07). Events carry small data and
 	// artifact references; plans, diffs and logs are artifacts.

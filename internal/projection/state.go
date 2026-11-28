@@ -130,11 +130,19 @@ type Attempt struct {
 	PhaseID   domain.PhaseID      `json:"phaseId,omitzero"`
 	SessionID domain.SessionID    `json:"sessionId,omitzero"`
 	State     domain.AttemptState `json:"state"`
+	// Binding is the Attempt binding that the engine finalized with the launch
+	// intent (SPEC §8). Every Attempt has one.
+	Binding domain.ArtifactRef `json:"binding"`
 	// Output is the validated output of a Finished Attempt.
 	Output     domain.ArtifactRef      `json:"output,omitzero"`
 	Outcome    domain.ExecutionOutcome `json:"outcome,omitzero"`
 	ErrorClass domain.ErrorClass       `json:"errorClass,omitzero"`
 	Detail     string                  `json:"detail,omitzero"`
+	// Turn is the Turn record of the latest Turn that ended, and Usage is what
+	// the host reported for that Turn. Both are absent until a completion
+	// event carries them; an unreported usage member is absent, never zero.
+	Turn  domain.ArtifactRef `json:"turn,omitzero"`
+	Usage domain.Usage       `json:"usage,omitzero"`
 	// RequestID is the request that the Attempt last waited for.
 	RequestID     domain.RequestID     `json:"requestId,omitzero"`
 	AbandonReason domain.AbandonReason `json:"abandonReason,omitzero"`
@@ -151,9 +159,11 @@ func (s State) empty() bool {
 		len(s.Attempts) == 0 && len(s.Artifacts) == 0
 }
 
-// Clone returns a deep copy of s that shares no memory with it. Nil and empty
-// slices stay what they are. The copy is written out by hand, so a field added
-// to a type must be added here as well; a test fails when a slice is shared.
+// Clone returns a deep copy of s that shares no memory with it: no slice and no
+// pointer target, including the pointers of the usage of an Attempt. Nil and
+// empty slices stay what they are. The copy is written out by hand, so a field
+// added to a type must be added here as well; a test fails when a slice or a
+// pointer is shared.
 func (s State) Clone() State {
 	c := s
 	c.Run.Suspensions = slices.Clone(s.Run.Suspensions)
@@ -171,7 +181,13 @@ func (s State) Clone() State {
 			c.Revisions[i] = r
 		}
 	}
-	c.Attempts = slices.Clone(s.Attempts)
+	if s.Attempts != nil {
+		c.Attempts = make([]Attempt, len(s.Attempts))
+		for i, a := range s.Attempts {
+			a.Usage = a.Usage.Clone()
+			c.Attempts[i] = a
+		}
+	}
 	c.Artifacts = slices.Clone(s.Artifacts)
 	return c
 }
@@ -189,10 +205,12 @@ func clonePhases(phases []Phase) []Phase {
 	return out
 }
 
-// Attempt returns a copy of the Attempt with the given ID.
+// Attempt returns a copy of the Attempt with the given ID. The copy does not
+// share the pointers of its usage with s.
 func (s State) Attempt(id domain.AttemptID) (Attempt, bool) {
 	for _, a := range s.Attempts {
 		if a.ID == id {
+			a.Usage = a.Usage.Clone()
 			return a, true
 		}
 	}

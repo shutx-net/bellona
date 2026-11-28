@@ -220,6 +220,7 @@ func (s *State) apply(e domain.Event) error {
 		err = s.attemptMove(e, p.AttemptID, domain.AttemptStateFinished, func(a *Attempt, _ domain.AttemptState) error {
 			a.Output = p.Output
 			a.EndedAt = e.Time
+			a.recordTurn(p.Turn, p.Usage)
 			return nil
 		})
 	case domain.AttemptFailed:
@@ -228,16 +229,19 @@ func (s *State) apply(e domain.Event) error {
 			a.ErrorClass = p.ErrorClass
 			a.Detail = p.Detail
 			a.EndedAt = e.Time
+			a.recordTurn(p.Turn, p.Usage)
 			return nil
 		})
 	case domain.AttemptTimedOut:
 		err = s.attemptMove(e, p.AttemptID, domain.AttemptStateTimedOut, func(a *Attempt, _ domain.AttemptState) error {
 			a.EndedAt = e.Time
+			a.recordTurn(p.Turn, p.Usage)
 			return nil
 		})
 	case domain.AttemptCancelled:
 		err = s.attemptMove(e, p.AttemptID, domain.AttemptStateCancelled, func(a *Attempt, _ domain.AttemptState) error {
 			a.EndedAt = e.Time
+			a.recordTurn(p.Turn, p.Usage)
 			return nil
 		})
 	case domain.AttemptAwaitingInput:
@@ -652,6 +656,7 @@ func (s *State) attemptScheduled(e domain.Event, p domain.AttemptScheduled) erro
 		Revision:    p.Revision,
 		PhaseID:     p.PhaseID,
 		SessionID:   p.SessionID,
+		Binding:     p.Binding,
 		State:       domain.AttemptStateScheduled,
 		ScheduledAt: e.Time,
 		UpdatedAt:   e.Time,
@@ -662,6 +667,19 @@ func (s *State) attemptScheduled(e domain.Event, p domain.AttemptScheduled) erro
 // ---------------------------------------------------------------------------
 // Attempt
 // ---------------------------------------------------------------------------
+
+// recordTurn stores the Turn record and the usage that a completion event
+// carries. An absent member leaves what the Attempt already has, so that the
+// Attempt keeps the latest Turn that reported them. The usage is copied, so the
+// state shares no pointer with the event.
+func (a *Attempt) recordTurn(turn domain.ArtifactRef, usage domain.Usage) {
+	if !turn.IsZero() {
+		a.Turn = turn
+	}
+	if !usage.IsZero() {
+		a.Usage = usage.Clone()
+	}
+}
 
 // attemptMove applies an event of the Attempt table to one Attempt: the
 // Attempt must exist and the Attempt table must allow the event to move it

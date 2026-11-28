@@ -9,9 +9,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/shutx-net/bellona/internal/agent"
+	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/projection"
 	"github.com/shutx-net/bellona/internal/storage"
+	"github.com/shutx-net/bellona/internal/strictjson"
 )
 
 // newFile is an artifact that a commit finalizes before it appends its event.
@@ -359,7 +361,9 @@ func (l *loop) await(req request) {
 }
 
 // startAttempt serves a StartAttempt request. AttemptScheduled is committed
-// before the runtime is called: when that commit fails, nothing is launched.
+// before the runtime is called: when that commit fails, nothing is launched. The
+// same commit finalizes the Attempt binding, attempts/<id>/attempt.json, before
+// the event, so the binding is persisted with the launch intent (R-PER-09).
 func (l *loop) startAttempt(req request) reply {
 	spec := req.spec
 	switch {
@@ -396,7 +400,17 @@ func (l *loop) startAttempt(req request) reply {
 	if spec.Role.PhaseBound() {
 		scheduled.Revision = l.state.Run.PlanRevision
 	}
-	if _, err := l.commit(scheduled, nil); err != nil {
+	// The Attempt binding is finalized in the same commit as the launch intent,
+	// before the event (SPEC §8, R-PER-09, R-REC-01). It is built from the same
+	// values as the event, so the two cannot disagree. A binding that does not
+	// validate is a rejected proposal like an event that does not validate: the
+	// error matches projection.ErrInvalidEvent, and nothing was committed.
+	binding, err := l.attemptBinding(scheduled, spec)
+	if err != nil {
+		return reply{err: err}
+	}
+	scheduled.Binding = binding.ref
+	if _, err := l.commit(scheduled, []newFile{binding.file}); err != nil {
 		return reply{err: err}
 	}
 	l.active++
@@ -408,6 +422,44 @@ func (l *loop) startAttempt(req request) reply {
 		SessionID:    session,
 	}, l.results, l.done)
 	return reply{id: id}
+}
+
+// attemptBindingFile is the Attempt binding of a launch: the file to finalize
+// and its reference.
+type attemptBindingFile struct {
+	file newFile
+	ref  domain.ArtifactRef
+}
+
+// attemptBinding builds the Attempt binding of the Attempt that scheduled
+// describes: schema version, Attempt ID, role, Plan Revision and Phase, session
+// ID, and the model and effort of the spec, and encodes it canonically. It
+// validates the binding itself, because encoding does not, and wraps a failure in
+// projection.ErrInvalidEvent.
+func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, spec AttemptSpec) (attemptBindingFile, error) {
+	binding := artifact.AttemptBinding{
+		SchemaVersion: artifact.AttemptBindingSchemaVersion,
+		AttemptID:     scheduled.AttemptID,
+		Role:          scheduled.Role,
+		PlanRevision:  scheduled.Revision,
+		PhaseID:       scheduled.PhaseID,
+		SessionID:     scheduled.SessionID,
+		Model:         spec.Model,
+		Effort:        spec.Effort,
+	}
+	if err := binding.Validate(); err != nil {
+		return attemptBindingFile{}, fmt.Errorf("%w: the Attempt binding: %w", projection.ErrInvalidEvent, err)
+	}
+	data, err := strictjson.EncodeIndent(binding)
+	if err != nil {
+		return attemptBindingFile{}, fmt.Errorf("%w: encode the Attempt binding: %w", projection.ErrInvalidEvent, err)
+	}
+	path := domain.AttemptBindingPath(scheduled.AttemptID)
+	ref, err := domain.NewArtifactRef(path, data)
+	if err != nil {
+		return attemptBindingFile{}, fmt.Errorf("%w: the Attempt binding path: %w", projection.ErrInvalidEvent, err)
+	}
+	return attemptBindingFile{file: newFile{Path: path, Data: data}, ref: ref}, nil
 }
 
 // handleResult turns a report of a worker into an event. A rejected event is

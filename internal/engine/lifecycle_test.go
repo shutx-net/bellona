@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -84,6 +86,38 @@ func TestLifecycleCompletes(t *testing.T) {
 	}
 	if ref := refOf(t, newFile{Path: outputPath, Data: stored}); attempt.Output != ref {
 		t.Errorf("AttemptFinished refers to %+v, the file is %+v", attempt.Output, ref)
+	}
+
+	// The Attempt binding was written with the launch intent (R-PER-09): attempt.json
+	// is the canonical encoding of the binding, names the Attempt, the role, the
+	// revision, the Phase, the session and what was requested, and AttemptScheduled
+	// and the projected Attempt refer to exactly that file.
+	bindingData, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(domain.AttemptBindingPath(id))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := artifact.DecodeAttemptBinding(bindingData)
+	if err != nil {
+		t.Fatalf("attempt.json does not decode: %v\n%s", err, bindingData)
+	}
+	wantBinding := artifact.AttemptBinding{
+		SchemaVersion: artifact.AttemptBindingSchemaVersion, AttemptID: id, Role: domain.RoleImplementer,
+		PlanRevision: 1, PhaseID: phase1, SessionID: attempt.SessionID, Model: "m-1", Effort: "high",
+	}
+	if binding != wantBinding || attempt.SessionID == "" {
+		t.Errorf("the binding is %+v, want %+v", binding, wantBinding)
+	}
+	if canonical, err := strictjson.EncodeIndent(binding); err != nil || !bytes.Equal(canonical, bindingData) {
+		t.Errorf("attempt.json is not the canonical encoding: %s %v", bindingData, err)
+	}
+	bindingRef := refOf(t, newFile{Path: domain.AttemptBindingPath(id), Data: bindingData})
+	if attempt.Binding != bindingRef {
+		t.Errorf("the projected Attempt refers to %+v, the file is %+v", attempt.Binding, bindingRef)
+	}
+	for _, e := range readEvents(t, runDir) {
+		if p, ok := e.Payload.(domain.AttemptScheduled); ok && p.AttemptID == id && p.Binding != bindingRef {
+			t.Errorf("AttemptScheduled refers to %+v, the file is %+v", p.Binding, bindingRef)
+		}
 	}
 
 	// The runtime saw what StartAttempt was given and the session ID that the
@@ -275,9 +309,17 @@ func TestAttemptOutcomes(t *testing.T) {
 			if !slices.Equal(types, wantTypes) {
 				t.Errorf("events %v, want %v", types, wantTypes)
 			}
-			// No output file, and no orphan either.
-			if _, err := os.Stat(filepath.Join(runDir, "attempts", string(id))); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("the attempt directory exists for a failed Attempt: %v", err)
+			// The launch intent wrote the binding, so the Attempt directory
+			// exists; there is no output file, and no orphan either.
+			files := fileSet(t, filepath.Join(runDir, "attempts", string(id)))
+			if len(files) != 1 || files["attempt.json"] == nil {
+				t.Errorf("the attempt directory of a failed Attempt holds %v, want attempt.json alone", slices.Sorted(maps.Keys(files)))
+			}
+			if _, err := artifact.DecodeAttemptBinding(files["attempt.json"]); err != nil {
+				t.Errorf("attempt.json of the failed Attempt: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(runDir, filepath.FromSlash(domain.AttemptOutputPath(id, 1)))); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a failed Attempt has an output file: %v", err)
 			}
 			if ph, _ := stateOf(t, run).Phase(1, phase1); ph.State != domain.PhaseStateRunning {
 				t.Errorf("the Phase is %s, want Running", ph.State)
@@ -344,6 +386,41 @@ func TestStartAttemptGuards(t *testing.T) {
 		}
 		if rt.Starts() != 0 {
 			t.Errorf("the runtime was started %d times", rt.Starts())
+		}
+	})
+
+	t.Run("a request that the Attempt binding cannot hold", func(t *testing.T) {
+		rt := completing(t)
+		v := newEnv(t, rt)
+		run := v.create()
+		driveToExecuting(t, run, phase1)
+		readyPhase(t, run, phase1)
+		before := fileSet(t, v.runDir(run.ID()))
+		events := len(readEvents(t, v.runDir(run.ID())))
+		for _, spec := range []AttemptSpec{
+			{Role: domain.RoleImplementer, PhaseID: phase1, Model: strings.Repeat("m", 257)},
+			{Role: domain.RoleImplementer, PhaseID: phase1, Effort: strings.Repeat("e", 257)},
+			{Role: domain.RoleImplementer, PhaseID: phase1, Model: "bad\xffmodel"},
+		} {
+			_, err := run.StartAttempt(testCtx(t), spec)
+			requireIs(t, err, projection.ErrInvalidEvent)
+			requireIs(t, err, strictjson.ErrInvalidValue)
+		}
+		// Nothing was committed or written, and nothing was launched.
+		sameFiles(t, "a refused StartAttempt", before, fileSet(t, v.runDir(run.ID())))
+		if got := len(readEvents(t, v.runDir(run.ID()))); got != events {
+			t.Errorf("the journal has %d events, was %d", got, events)
+		}
+		if rt.Starts() != 0 {
+			t.Errorf("the runtime was started %d times", rt.Starts())
+		}
+		// The longest model name that the binding holds is accepted.
+		id, err := run.StartAttempt(testCtx(t), AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1, Model: strings.Repeat("m", 256)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := run.AwaitAttempt(testCtx(t), id); err != nil {
+			t.Fatal(err)
 		}
 	})
 
