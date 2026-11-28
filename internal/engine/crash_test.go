@@ -90,7 +90,7 @@ func (f *crashFixture) crashed(err error) map[string][]byte {
 	if _, err := f.run.propose(ctx, domain.PhaseReady{Revision: 1, PhaseID: "phase-02"}); !isRunFailed(err) {
 		t.Errorf("propose after the crash: %v", err)
 	}
-	if _, err := f.run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1}); !isRunFailed(err) {
+	if _, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1)); !isRunFailed(err) {
 		t.Errorf("StartAttempt after the crash: %v", err)
 	}
 	if _, err := f.run.AwaitAttempt(ctx, plannerAttempt); !isRunFailed(err) {
@@ -261,7 +261,7 @@ func TestCrashDuringArtifactCommit(t *testing.T) {
 				return fake.Behavior{Gate: gate, Started: started, Output: output}
 			})
 			ctx := testCtx(t)
-			id, err := f.run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+			id, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -349,7 +349,7 @@ func TestCrashDuringLaunchIntent(t *testing.T) {
 			journalBefore := len(readEvents(t, f.runDir))
 
 			f.armed.Store(true)
-			_, err := f.run.StartAttempt(testCtx(t), AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+			_, err := f.run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
 			if err == nil {
 				t.Fatal("StartAttempt succeeded although the commit of AttemptScheduled crashed")
 			}
@@ -394,7 +394,7 @@ func TestCrashDuringLaunchIntent(t *testing.T) {
 			// nothing is launched. When the intent is not in the journal, no
 			// launch can have happened, and the Phase can be started once.
 			ctx := testCtx(t)
-			spec := AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1}
+			spec := implementerSpec(t, phase1)
 			if tc.want.committed {
 				_, err := run.StartAttempt(ctx, spec)
 				requireIs(t, err, fsm.ErrIllegalTransition)
@@ -443,7 +443,7 @@ func TestCrashAfterLaunch(t *testing.T) {
 			// AttemptScheduled is committed when StartAttempt returns. The worker
 			// is held inside Start, so arming now makes the next commit,
 			// AttemptStarted, the one that crashes.
-			id, err := f.run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+			id, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1))
 			if err != nil {
 				t.Fatal(err)
 			}

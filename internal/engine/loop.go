@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/shutx-net/bellona/internal/agent"
 	"github.com/shutx-net/bellona/internal/artifact"
+	"github.com/shutx-net/bellona/internal/config"
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/manifest"
 	"github.com/shutx-net/bellona/internal/projection"
@@ -32,6 +37,7 @@ const (
 	reqPropose
 	reqStart
 	reqAwait
+	reqCancel
 	reqClose
 )
 
@@ -41,10 +47,10 @@ type request struct {
 	kind    reqKind
 	ctx     context.Context
 	reply   chan reply
-	payload domain.Payload // reqPropose
-	files   []newFile      // reqPropose
-	spec    AttemptSpec    // reqStart
-	attempt domain.AttemptID
+	payload domain.Payload   // reqPropose
+	files   []newFile        // reqPropose
+	spec    AttemptSpec      // reqStart
+	attempt domain.AttemptID // reqAwait, reqCancel
 }
 
 // reply is the answer to a request.
@@ -75,6 +81,7 @@ type loop struct {
 	store    *storage.Store
 	state    projection.State
 	manifest manifest.Manifest // the frozen manifest of the Run, read only
+	policy   config.Config     // the frozen policy of the Run (policy.json), read only
 
 	requests chan request
 	results  chan workerResult
@@ -91,15 +98,38 @@ type loop struct {
 	waiters []waiter
 	desc    agent.Description // what the runtime reported about itself
 	hasDesc bool              // desc is set
+
+	// workers has the data of every Attempt whose worker has not delivered its
+	// last result, by Attempt ID. Only the loop reads or writes it.
+	workers map[domain.AttemptID]*attemptWork
+	// roleDefs caches the role definitions that were read from their frozen
+	// copies and verified by their hashes, by role.
+	roleDefs map[domain.Role][]byte
+}
+
+// attemptWork is what the control loop keeps for the worker of one Attempt
+// until that worker's last result arrives: the channel that asks it to cancel
+// and what is needed to build the Turn record from its result.
+type attemptWork struct {
+	cancel    chan struct{} // closed to ask the worker to cancel the execution
+	cancelled bool          // cancel is closed
+	runtime   string        // the name of the runtime that serves the Attempt
+	session   domain.SessionID
+	// request is what is known about the request before the launch. The
+	// environment, the removed tools and the caps come from the Launch that the
+	// runtime reports and are filled when the Turn record is built.
+	request  artifact.TurnRequest
+	limits   domain.Limits // the per-Turn caps that the request carried
+	timeouts agent.Timeouts
 }
 
 // startRun starts the control loop of a Run that owns store, with state as the
-// state that the journal produces and m as the manifest that the Run froze. It
-// returns the handle. desc is the description that Create already obtained from
-// the runtime, so that a created Run describes the runtime once; it is nil for
-// a Run that Open resumes, which describes the runtime at its first
-// StartAttempt.
-func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projection.State, m manifest.Manifest, desc *agent.Description) *Run {
+// state that the journal produces, m as the manifest and policy as the
+// configuration that the Run froze (policy.json). It returns the handle. desc is
+// the description that Create already obtained from the runtime, so that a
+// created Run describes the runtime once; it is nil for a Run that Open resumes,
+// which describes the runtime at its first StartAttempt.
+func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projection.State, m manifest.Manifest, policy config.Config, desc *agent.Description) *Run {
 	workCtx, cancel := context.WithCancel(context.Background())
 	l := &loop{
 		eng:        e,
@@ -107,6 +137,9 @@ func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projectio
 		store:      store,
 		state:      state,
 		manifest:   m,
+		policy:     policy,
+		workers:    make(map[domain.AttemptID]*attemptWork),
+		roleDefs:   make(map[domain.Role][]byte),
 		requests:   make(chan request),
 		results:    make(chan workerResult),
 		force:      make(chan struct{}),
@@ -210,6 +243,8 @@ func (l *loop) handle(req request) {
 		req.reply <- l.startAttempt(req)
 	case reqAwait:
 		l.await(req)
+	case reqCancel:
+		req.reply <- reply{err: l.cancelAttempt(req.attempt)}
 	}
 }
 
@@ -371,14 +406,35 @@ func (l *loop) await(req request) {
 	}
 }
 
-// startAttempt serves a StartAttempt request. The runtime is described the
-// first time (a created Run already has its description), and the launch is
-// refused with ErrRuntimeMismatch, before an ID is drawn or anything is
-// committed, unless the manifest records this runtime for the role.
-// AttemptScheduled is committed before the runtime is called: when that commit
-// fails, nothing is launched. The same commit finalizes the Attempt binding,
-// attempts/<id>/attempt.json, before the event, so the binding is persisted
-// with the launch intent (R-PER-09).
+// turnNumber is the number of the only Turn of an Attempt in M1a. The
+// continuation of a Turn, with a new process for the same session, arrives with
+// M2.
+const turnNumber = 1
+
+// maxWorkspaceBytes is the longest workspace path that the Attempt binding and
+// the Turn record hold.
+const maxWorkspaceBytes = 4096
+
+// startAttempt serves a StartAttempt request, in this order:
+//
+//  1. the guards: the handle is open and has not failed, the role has an output
+//     contract, the engine has a runtime;
+//  2. the workspace is an absolute, clean path of an existing directory
+//     (ErrInvalidAttemptSpec);
+//  3. the runtime is described, the first time (a created Run already has its
+//     description), and the manifest records this runtime for the role
+//     (ErrRuntimeMismatch);
+//  4. the frozen role definition is read and verified by its hash;
+//  5. the Attempt ID and, where the runtime assigns it, the session ID are drawn;
+//  6. the Attempt binding and the request are built from frozen sources only;
+//  7. AttemptScheduled and the binding file are committed: nothing is launched
+//     before the intent is durable;
+//  8. the three Turn logs are created, and a failure stops the Run handle;
+//  9. the data of the worker is registered;
+//  10. the worker starts.
+//
+// Every refusal before step 7 leaves the Run directory, the journal and the state
+// as they were.
 func (l *loop) startAttempt(req request) reply {
 	spec := req.spec
 	switch {
@@ -387,12 +443,16 @@ func (l *loop) startAttempt(req request) reply {
 	case l.closing:
 		return reply{err: ErrClosed}
 	}
-	if _, ok := contractFor(spec.Role); !ok {
+	contract, ok := contractFor(spec.Role)
+	if !ok {
 		return reply{err: fmt.Errorf("%w: %q", ErrNoOutputContract, string(spec.Role))}
 	}
 	rt := l.eng.runtime
 	if rt == nil {
 		return reply{err: ErrNoRuntime}
+	}
+	if err := checkWorkspace(spec.Workspace); err != nil {
+		return reply{err: err}
 	}
 	desc, err := l.describe(req.ctx, rt)
 	if err != nil {
@@ -400,7 +460,16 @@ func (l *loop) startAttempt(req request) reply {
 	}
 	// The runtime must be the one that the Run recorded for the role. Nothing is
 	// drawn or committed before this agreement is checked.
-	if err := l.checkRuntime(spec.Role, desc); err != nil {
+	record, err := l.checkRuntime(spec.Role, desc)
+	if err != nil {
+		return reply{err: err}
+	}
+	timeouts, err := l.policy.TimeLimits()
+	if err != nil {
+		return reply{err: fmt.Errorf("%w: %s: %w", ErrInconsistentRun, domain.PolicyPath, err)}
+	}
+	definition, err := l.roleDefinition(spec.Role)
+	if err != nil {
 		return reply{err: err}
 	}
 	id, err := domain.NewAttemptID(l.eng.rand)
@@ -417,12 +486,49 @@ func (l *loop) startAttempt(req request) reply {
 	if spec.Role.PhaseBound() {
 		scheduled.Revision = l.state.Run.PlanRevision
 	}
+
+	// The request is built from the frozen policy, the manifest and the limits in
+	// force. The settings of the role come from the policy; the spec overrides the
+	// model and the effort.
+	settings := l.policy.Agents.Role(spec.Role) // nil when the policy sets nothing for the role
+	model, effort := spec.Model, spec.Effort
+	var env, args []string
+	if settings != nil {
+		if model == "" {
+			model = settings.Model
+		}
+		// A fixed effort has a value and an adaptive one has none (config.Validate).
+		if effort == "" && settings.Effort != nil {
+			effort = settings.Effort.Value
+		}
+		env, args = slices.Clone(settings.Env), slices.Clone(settings.Args)
+	}
+	caps := l.state.Limits // a policy amendment applies to the next Attempt
+	areq := agent.Request{
+		Role:           spec.Role,
+		Model:          model,
+		Effort:         effort,
+		RoleDefinition: slices.Clone(definition),
+		Instructions:   spec.Instructions,
+		Workspace:      spec.Workspace,
+		OutputSchema:   contract.schema,
+		SessionID:      session,
+		Limits:         agent.TurnLimits{MaxAgentSteps: caps.MaxAgentSteps, MaxTurnCostUSD: caps.MaxTurnCostUSD},
+		Timeouts:       agent.Timeouts{Turn: timeouts.Turn, Startup: timeouts.Startup, Grace: timeouts.Grace},
+		Customization:  record.HostCustomization,
+		MayDelegate:    mayDelegate(spec.Role, settings),
+		Env:            env,
+		ExtraArgs:      args,
+	}
+
 	// The Attempt binding is finalized in the same commit as the launch intent,
 	// before the event (SPEC §8, R-PER-09, R-REC-01). It is built from the same
 	// values as the event, so the two cannot disagree. A binding that does not
 	// validate is a rejected proposal like an event that does not validate: the
 	// error matches projection.ErrInvalidEvent, and nothing was committed.
-	binding, err := l.attemptBinding(scheduled, spec)
+	binding, err := l.attemptBinding(scheduled, bindingValues{
+		runtime: desc.Name, model: model, effort: effort, workspace: spec.Workspace,
+	})
 	if err != nil {
 		return reply{err: err}
 	}
@@ -430,21 +536,166 @@ func (l *loop) startAttempt(req request) reply {
 	if _, err := l.commit(scheduled, []newFile{binding.file}); err != nil {
 		return reply{err: err}
 	}
+
+	// The launch intent is durable. The logs come next, and a failure to create
+	// one stops the handle: the Attempt stays Scheduled, nothing is launched, and
+	// the next Open reports the Attempt as uncertain.
+	logs, err := l.createLogs(id)
+	if err != nil {
+		return reply{err: l.fail("create the Turn logs of "+string(id), err)}
+	}
+	areq.Stdout, areq.Stderr = logs.stdout, logs.stderr
+	cancel := make(chan struct{})
+	l.workers[id] = &attemptWork{
+		cancel:  cancel,
+		runtime: desc.Name,
+		session: session,
+		request: artifact.TurnRequest{
+			Model:          model,
+			Effort:         effort,
+			Workspace:      spec.Workspace,
+			Customization:  record.HostCustomization,
+			TurnTimeout:    durationText(timeouts.Turn),
+			StartupTimeout: durationText(timeouts.Startup),
+			GracePeriod:    durationText(timeouts.Grace),
+		},
+		limits:   caps,
+		timeouts: areq.Timeouts,
+	}
 	l.active++
-	go runAttempt(l.workCtx, rt, id, agent.Request{
-		Role:         spec.Role,
-		Model:        spec.Model,
-		Effort:       spec.Effort,
-		Instructions: spec.Instructions,
-		SessionID:    session,
+	go runAttempt(l.workCtx, rt, workerParams{
+		runID: l.id, attemptID: id, sessionID: session, turn: turnNumber, request: areq,
+		stdout: logs.stdout, stderr: logs.stderr, events: logs.events, cancel: cancel,
 	}, l.results, l.done)
 	return reply{id: id}
+}
+
+// mayDelegate reports whether a role may start host subagents: only the Planner
+// and the Evaluator may, and only with agents.<role>.subagents set to readOnly
+// (SPEC §11.1). Configuration validation rejects readOnly for the other roles;
+// the check says so again. settings is nil when the policy sets nothing for the
+// role.
+func mayDelegate(role domain.Role, settings *config.Agent) bool {
+	return settings != nil && settings.Subagents == agent.SubagentsReadOnly &&
+		(role == domain.RolePlanner || role == domain.RoleEvaluator)
+}
+
+// checkWorkspace checks that ws is an absolute path in clean form of an existing
+// directory. Every refusal matches ErrInvalidAttemptSpec; a directory that does
+// not exist or cannot be examined also matches the operating-system error.
+func checkWorkspace(ws string) error {
+	bad := func(format string, args ...any) error {
+		return fmt.Errorf("%w: the workspace %s", ErrInvalidAttemptSpec, fmt.Sprintf(format, args...))
+	}
+	switch {
+	case ws == "":
+		return fmt.Errorf("%w: the workspace is required", ErrInvalidAttemptSpec)
+	case !utf8.ValidString(ws):
+		return bad("is not valid UTF-8")
+	case len(ws) > maxWorkspaceBytes:
+		return bad("has %d bytes, the limit is %d", len(ws), maxWorkspaceBytes)
+	case !filepath.IsAbs(ws):
+		return bad("%q is not an absolute path", ws)
+	case filepath.Clean(ws) != ws:
+		return bad("%q is not in clean form", ws)
+	}
+	fi, err := os.Stat(ws)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: the workspace cannot be used: %w", ErrInvalidAttemptSpec, err)
+	case !fi.IsDir():
+		return bad("%q is not a directory", ws)
+	}
+	return nil
+}
+
+// roleDefinition returns the frozen definition of the role. It reads the copy
+// that the manifest names through the store, which verifies its size and hash,
+// the first time, and keeps the verified bytes for the life of the Run handle.
+// The caller must not modify the result.
+func (l *loop) roleDefinition(role domain.Role) ([]byte, error) {
+	if def, ok := l.roleDefs[role]; ok {
+		return def, nil
+	}
+	i := slices.IndexFunc(l.manifest.RoleDefinitions, func(r manifest.RoleDefinitionRef) bool { return r.Role == role })
+	if i < 0 {
+		return nil, fmt.Errorf("%w: the manifest freezes no definition of the %s", ErrInconsistentRun, role)
+	}
+	def, err := l.store.ReadArtifact(l.manifest.RoleDefinitions[i].Definition)
+	if err != nil {
+		return nil, fmt.Errorf("engine: read the frozen definition of the %s: %w", role, err)
+	}
+	l.roleDefs[role] = def
+	return def, nil
+}
+
+// turnLogs are the three logs of a Turn, created by the loop and handed to the
+// worker.
+type turnLogs struct {
+	stdout, stderr, events *storage.LogFile
+}
+
+// createLogs creates the three logs of the first Turn of the Attempt through the
+// store, exclusively. When one fails, the logs that were created are closed and
+// the error is returned.
+func (l *loop) createLogs(id domain.AttemptID) (turnLogs, error) {
+	var created []*storage.LogFile
+	create := func(name domain.LogName) (*storage.LogFile, error) {
+		rel := domain.TurnLogPath(id, turnNumber, name)
+		if hook := l.eng.createLogErr; hook != nil {
+			if err := hook(rel); err != nil {
+				return nil, fmt.Errorf("create %s: %w", rel, err)
+			}
+		}
+		f, err := l.store.CreateLog(rel, l.eng.maxLog)
+		if err != nil {
+			return nil, err
+		}
+		created = append(created, f)
+		return f, nil
+	}
+	var logs turnLogs
+	var err error
+	if logs.stdout, err = create(domain.LogStdout); err == nil {
+		if logs.stderr, err = create(domain.LogStderr); err == nil {
+			logs.events, err = create(domain.LogEvents)
+		}
+	}
+	if err != nil {
+		for _, f := range created {
+			_ = f.Close()
+		}
+		return turnLogs{}, err
+	}
+	return logs, nil
+}
+
+// cancelAttempt serves a reqCancel request: it asks the worker of the Attempt to
+// cancel the execution. The Attempt must exist, and this handle must run it.
+func (l *loop) cancelAttempt(id domain.AttemptID) error {
+	if l.failed != nil {
+		return l.failedErr()
+	}
+	if _, ok := l.state.Attempt(id); !ok {
+		return fmt.Errorf("%w: %s", ErrUnknownAttempt, id)
+	}
+	w, ok := l.workers[id]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrAttemptNotRunning, id)
+	}
+	if !w.cancelled {
+		w.cancelled = true
+		close(w.cancel)
+	}
+	return nil
 }
 
 // describe returns the description of the runtime. It asks the runtime the first
 // time and keeps the answer for the life of the Run handle; a failed answer is
 // not kept. A host version that differs from the one that the Run recorded is a
-// runtime update: it is logged once and never applied (R-MAN-03, T-14).
+// runtime update: it is logged once and never applied (R-MAN-03, T-14). The
+// version that actually served each Turn is the one in its receipt, which the
+// Turn record keeps.
 func (l *loop) describe(ctx context.Context, rt agent.Runtime) (agent.Description, error) {
 	if l.hasDesc {
 		return l.desc, nil
@@ -465,17 +716,18 @@ func (l *loop) describe(ctx context.Context, rt agent.Runtime) (agent.Descriptio
 
 // checkRuntime refuses the launch of an Attempt of the role when the manifest
 // records no launch settings for the role, or records another runtime than the
-// one that the engine has. The error matches ErrRuntimeMismatch.
-func (l *loop) checkRuntime(role domain.Role, d agent.Description) error {
+// one that the engine has. The error matches ErrRuntimeMismatch. It returns the
+// manifest's record of the role otherwise.
+func (l *loop) checkRuntime(role domain.Role, d agent.Description) (manifest.AgentRecord, error) {
 	i := slices.IndexFunc(l.manifest.Agents, func(a manifest.AgentRecord) bool { return a.Role == role })
 	switch {
 	case i < 0:
-		return fmt.Errorf("%w: the manifest records no launch settings for the %s", ErrRuntimeMismatch, role)
+		return manifest.AgentRecord{}, fmt.Errorf("%w: the manifest records no launch settings for the %s", ErrRuntimeMismatch, role)
 	case l.manifest.Agents[i].Runtime != d.Name:
-		return fmt.Errorf("%w: the Run recorded the runtime %q for the %s, the engine has %q",
+		return manifest.AgentRecord{}, fmt.Errorf("%w: the Run recorded the runtime %q for the %s, the engine has %q",
 			ErrRuntimeMismatch, l.manifest.Agents[i].Runtime, role, d.Name)
 	}
-	return nil
+	return l.manifest.Agents[i], nil
 }
 
 // attemptBindingFile is the Attempt binding of a launch: the file to finalize
@@ -485,12 +737,19 @@ type attemptBindingFile struct {
 	ref  domain.ArtifactRef
 }
 
+// bindingValues are the members of the Attempt binding that the launch resolves:
+// the runtime that serves the Attempt, the model and effort after the settings of
+// the role were applied, and the workspace.
+type bindingValues struct {
+	runtime, model, effort, workspace string
+}
+
 // attemptBinding builds the Attempt binding of the Attempt that scheduled
 // describes: schema version, Attempt ID, role, Plan Revision and Phase, session
-// ID, and the model and effort of the spec, and encodes it canonically. It
-// validates the binding itself, because encoding does not, and wraps a failure in
-// projection.ErrInvalidEvent.
-func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, spec AttemptSpec) (attemptBindingFile, error) {
+// ID, and the runtime, model, effort and workspace of v, and encodes it
+// canonically. It validates the binding itself, because encoding does not, and
+// wraps a failure in projection.ErrInvalidEvent.
+func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, v bindingValues) (attemptBindingFile, error) {
 	binding := artifact.AttemptBinding{
 		SchemaVersion: artifact.AttemptBindingSchemaVersion,
 		AttemptID:     scheduled.AttemptID,
@@ -498,8 +757,10 @@ func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, spec AttemptSpe
 		PlanRevision:  scheduled.Revision,
 		PhaseID:       scheduled.PhaseID,
 		SessionID:     scheduled.SessionID,
-		Model:         spec.Model,
-		Effort:        spec.Effort,
+		Runtime:       v.runtime,
+		Model:         v.model,
+		Effort:        v.effort,
+		Workspace:     v.workspace,
 	}
 	if err := binding.Validate(); err != nil {
 		return attemptBindingFile{}, fmt.Errorf("%w: the Attempt binding: %w", projection.ErrInvalidEvent, err)
@@ -520,8 +781,10 @@ func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, spec AttemptSpe
 // logged and dropped: the worker has nothing more to say, and a Run that has
 // stopped drops every result.
 func (l *loop) handleResult(res workerResult) {
+	work := l.workers[res.id]
 	if res.final() {
 		l.active--
+		delete(l.workers, res.id)
 	}
 	if l.failed != nil {
 		return
@@ -533,70 +796,408 @@ func (l *loop) handleResult(res workerResult) {
 		l.record(domain.AttemptStarted{AttemptID: res.id})
 	case resultStartFailed:
 		// The launch may have partly happened, so the outcome is unknown and
-		// the Attempt is never retried here (invariant 11).
+		// the Attempt is never retried here (invariant 11). There is no Result and
+		// so no Turn record.
 		l.eng.logger.Warn("starting the agent failed", "run", l.id, "attempt", res.id, "error", res.err)
+		l.warnAboutLogs(res.id, res.logs)
 		l.record(domain.AttemptOutcomeUnknown{AttemptID: res.id})
 	case resultDone:
-		l.finishAttempt(res)
+		l.finishAttempt(res, work)
 	}
 }
 
-// finishAttempt commits the outcome of an execution that has ended.
-func (l *loop) finishAttempt(res workerResult) {
+// warnAboutLogs logs the Turn logs that could not be written completely. Their
+// sizes, with the bytes that were dropped, are in the Turn record.
+func (l *loop) warnAboutLogs(id domain.AttemptID, s logStats) {
+	for _, c := range []struct {
+		name  domain.LogName
+		stats storage.LogStats
+	}{{domain.LogStdout, s.stdout}, {domain.LogStderr, s.stderr}, {domain.LogEvents, s.events}} {
+		if c.stats.Err != nil {
+			l.eng.logger.Warn("a Turn log was not written completely", "run", l.id, "attempt", id,
+				"log", string(c.name), "bytes", c.stats.Bytes, "dropped", c.stats.Dropped, "error", c.stats.Err)
+		}
+	}
+}
+
+// finishAttempt commits the outcome of an execution that has ended: it
+// classifies the Result (see classify), records the Turn in a Turn record, and
+// commits the completion event with the record and the usage, and for a Finished
+// Attempt the validated output. The Turn record and the output are finalized in
+// the same commit as the event that refers to them.
+func (l *loop) finishAttempt(res workerResult, work *attemptWork) {
 	id := res.id
+	l.warnAboutLogs(id, res.logs)
 	if res.err != nil {
 		l.eng.logger.Warn("waiting for the agent failed", "run", l.id, "attempt", id, "error", res.err)
 		l.record(domain.AttemptOutcomeUnknown{AttemptID: id})
 		return
 	}
-	switch outcome := res.result.Outcome; outcome {
-	case domain.OutcomeCompleted:
-		l.finishCompleted(id, res.result.Output)
-	case domain.OutcomeOutputInvalid:
-		l.record(domain.AttemptFailed{AttemptID: id, Outcome: outcome, ErrorClass: domain.ErrorClassInvalidAgentOutput})
-	case domain.OutcomeLimitReached:
-		l.record(domain.AttemptFailed{AttemptID: id, Outcome: outcome, ErrorClass: domain.ErrorClassTurnLimitReached})
-	case domain.OutcomeFailed, domain.OutcomeInterrupted:
-		l.record(domain.AttemptFailed{AttemptID: id, Outcome: outcome})
-	default:
-		// The host reported an outcome that the contract does not know.
-		l.eng.logger.Warn("the agent reported an unknown outcome", "run", l.id, "attempt", id, "outcome", string(outcome))
+	a, ok := l.state.Attempt(id)
+	if !ok || work == nil {
+		l.eng.logger.Error("a result arrived for an Attempt that this handle does not run", "run", l.id, "attempt", id)
+		return
+	}
+	contract, ok := contractFor(a.Role)
+	if !ok {
+		l.eng.logger.Error("a result arrived for a role without an output contract", "run", l.id, "attempt", id, "role", string(a.Role))
 		l.record(domain.AttemptOutcomeUnknown{AttemptID: id})
+		return
+	}
+	v := classify(res.result, contract, work.timeouts)
+	if v.kind == verdictUnknown {
+		l.eng.logger.Warn("the agent reported a result that the contract does not know", "run", l.id, "attempt", id, "reason", v.detail)
+		l.record(domain.AttemptOutcomeUnknown{AttemptID: id})
+		return
+	}
+
+	// What the host reported as usage is validated before anything uses it: an
+	// invalid report is logged and left out, as an unreported one.
+	usage := res.result.Usage
+	if !usage.IsZero() {
+		if err := usage.Validate(); err != nil {
+			l.eng.logger.Warn("the usage that the agent reported is invalid and is left out", "run", l.id, "attempt", id, "error", err)
+			usage = domain.Usage{}
+		}
+	}
+	usage = usage.Clone()
+
+	var files []newFile
+	var turn domain.ArtifactRef
+	if file, ok := l.turnRecordFile(id, work, res, v, usage); ok {
+		files = append(files, file)
+		turn = refOfFile(file)
+	}
+	switch v.kind {
+	case verdictFinished:
+		path := domain.AttemptOutputPath(id, turnNumber)
+		ref, err := domain.NewArtifactRef(path, v.stored)
+		if err != nil {
+			l.eng.logger.Error("the output path is invalid", "run", l.id, "attempt", id, "error", err)
+			return
+		}
+		l.record(domain.AttemptFinished{AttemptID: id, Output: ref, Turn: turn, Usage: usage},
+			slices.Insert(files, 0, newFile{Path: path, Data: v.stored})...)
+	case verdictFailed:
+		l.record(domain.AttemptFailed{
+			AttemptID: id, Outcome: v.outcome, ErrorClass: v.errorClass, Detail: shorten(v.detail, domain.MaxTextBytes),
+			Turn: turn, Usage: usage,
+		}, files...)
+	case verdictTimedOut:
+		l.record(domain.AttemptTimedOut{AttemptID: id, Turn: turn, Usage: usage}, files...)
+	case verdictCancelled:
+		l.record(domain.AttemptCancelled{AttemptID: id, Turn: turn, Usage: usage}, files...)
 	}
 }
 
-// finishCompleted validates the output of a completed execution with the output
-// contract of the Attempt's role. Valid output is stored and referenced by
-// AttemptFinished; invalid output fails the Attempt as output_invalid.
-func (l *loop) finishCompleted(id domain.AttemptID, output []byte) {
-	a, ok := l.state.Attempt(id)
-	if !ok {
-		l.eng.logger.Error("a result arrived for an unknown Attempt", "run", l.id, "attempt", id)
-		return
-	}
-	var stored []byte
-	var err error
-	if c, ok := contractFor(a.Role); ok {
-		stored, err = c.validate(output)
-	} else {
-		err = fmt.Errorf("%w: %q", ErrNoOutputContract, string(a.Role))
-	}
+// refOfFile returns the reference of a file whose path is known to be valid.
+func refOfFile(f newFile) domain.ArtifactRef {
+	ref, err := domain.NewArtifactRef(f.Path, f.Data)
 	if err != nil {
-		l.record(domain.AttemptFailed{
-			AttemptID:  id,
-			Outcome:    domain.OutcomeOutputInvalid,
-			ErrorClass: domain.ErrorClassInvalidAgentOutput,
-			Detail:     detailText(err),
+		return domain.ArtifactRef{}
+	}
+	return ref
+}
+
+// verdictKind is the kind of completion that classify chooses.
+type verdictKind int
+
+const (
+	// verdictUnknown: the outcome of the execution cannot be determined
+	// (AttemptOutcomeUnknown). There is no Turn record.
+	verdictUnknown verdictKind = iota + 1
+	verdictFinished
+	verdictFailed
+	verdictTimedOut
+	verdictCancelled
+)
+
+// verdict is the result of classify.
+type verdict struct {
+	kind verdictKind
+	// outcome is the execution outcome that the Attempt ends with. For a failed
+	// Attempt it is never completed: it is the host's outcome, or failed when the
+	// host reported completed. The Turn record keeps what the host reported
+	// (Result.Outcome) beside it.
+	outcome domain.ExecutionOutcome
+	// errorClass is the error class of a failed Attempt, if it has one.
+	errorClass domain.ErrorClass
+	// detail explains a failed Attempt, or says why the outcome is unknown. It is
+	// not yet shortened to what an event holds.
+	detail string
+	// mismatches are the contradictions of the receipt with the launch.
+	mismatches []domain.ReceiptMismatch
+	// stored is the canonical output of a finished Attempt.
+	stored []byte
+}
+
+// classify decides how an execution that ended with the Result res ends the
+// Attempt. The first rule that applies decides:
+//
+//  1. A Wait error: AttemptOutcomeUnknown, without a Turn record. (The loop
+//     decides this one before it calls classify.)
+//  2. An outcome that is not an execution outcome, or a stop cause that is not a
+//     stop cause: AttemptOutcomeUnknown, without a Turn record.
+//  3. agent.CheckReceipt finds a mismatch between the launch receipt and the
+//     launch, or the stop is receipt_mismatch: AttemptFailed with the error class
+//     MissingEnvironment. Its outcome is failed when the host reported completed
+//     and the host's outcome otherwise, and the mismatches are in the detail.
+//  4. The stop is turn_timeout: AttemptTimedOut.
+//  5. The stop is cancelled: AttemptCancelled.
+//  6. The stop is startup_timeout: AttemptFailed without an error class and with
+//     a detail that names the startup timeout.
+//  7. The outcome is completed: the output is validated with the output contract
+//     of the role. Valid output gives AttemptFinished with the stored output;
+//     invalid output gives AttemptFailed with the outcome output_invalid and the
+//     error class InvalidAgentOutput.
+//  8. The outcome is limit_reached: AttemptFailed with TurnLimitReached.
+//  9. The outcome is output_invalid: AttemptFailed with InvalidAgentOutput.
+//  10. The outcome is failed or interrupted: AttemptFailed with MissingEnvironment
+//     when the host reported refused calls (a list that is not empty), and
+//     without an error class otherwise.
+//
+// Rules 3 to 6 apply to a Turn that was stopped, or whose receipt contradicts the
+// launch. Whatever output the Result carries for such a Turn is never accepted,
+// even when it is valid: the Turn record says so (outputDiscarded) and the raw
+// bytes stay in the logs. A refused call never fails an Attempt that produced
+// valid output (rule 7 comes first); refusals are recorded in the Turn record
+// (SPEC §11). The function is pure: it reads only its arguments.
+func classify(res agent.Result, c outputContract, t agent.Timeouts) verdict {
+	switch {
+	case !res.Outcome.Valid():
+		return verdict{kind: verdictUnknown, detail: fmt.Sprintf("the outcome %q is not an execution outcome", string(res.Outcome))}
+	case res.Stop != "" && !res.Stop.Valid():
+		return verdict{kind: verdictUnknown, detail: fmt.Sprintf("the stop cause %q is not a stop cause", string(res.Stop))}
+	}
+	// A host that reports completed for a Turn that failed anyway is recorded as
+	// failed: an Attempt that failed cannot have completed.
+	failedOutcome := res.Outcome
+	if failedOutcome == domain.OutcomeCompleted {
+		failedOutcome = domain.OutcomeFailed
+	}
+
+	var mismatches []domain.ReceiptMismatch
+	if res.Receipt != nil {
+		mismatches = agent.CheckReceipt(res.Launch, *res.Receipt)
+	}
+	switch {
+	case len(mismatches) > 0 || res.Stop == domain.StopCauseReceiptMismatch:
+		return verdict{
+			kind: verdictFailed, outcome: failedOutcome, errorClass: domain.ErrorClassMissingEnvironment,
+			detail: mismatchDetail(mismatches), mismatches: mismatches,
+		}
+	case res.Stop == domain.StopCauseTurnTimeout:
+		return verdict{kind: verdictTimedOut, outcome: res.Outcome}
+	case res.Stop == domain.StopCauseCancelled:
+		return verdict{kind: verdictCancelled, outcome: res.Outcome}
+	case res.Stop == domain.StopCauseStartupTimeout:
+		detail := "the host did not start in time"
+		if t.Startup > 0 {
+			detail = fmt.Sprintf("the host did not start within the startup timeout of %s", t.Startup)
+		}
+		return verdict{kind: verdictFailed, outcome: failedOutcome, detail: detail}
+	}
+
+	switch res.Outcome {
+	case domain.OutcomeCompleted:
+		stored, err := c.validate(res.Output)
+		if err != nil {
+			return verdict{
+				kind: verdictFailed, outcome: domain.OutcomeOutputInvalid,
+				errorClass: domain.ErrorClassInvalidAgentOutput, detail: err.Error(),
+			}
+		}
+		return verdict{kind: verdictFinished, outcome: domain.OutcomeCompleted, stored: stored}
+	case domain.OutcomeLimitReached:
+		return verdict{kind: verdictFailed, outcome: res.Outcome, errorClass: domain.ErrorClassTurnLimitReached, detail: res.Detail}
+	case domain.OutcomeOutputInvalid:
+		return verdict{kind: verdictFailed, outcome: res.Outcome, errorClass: domain.ErrorClassInvalidAgentOutput, detail: res.Detail}
+	}
+	v := verdict{kind: verdictFailed, outcome: res.Outcome, detail: res.Detail}
+	if len(res.PermissionDenials) > 0 {
+		v.errorClass = domain.ErrorClassMissingEnvironment
+	}
+	return v
+}
+
+// mismatchDetail describes the contradictions between the launch receipt and the
+// launch in one sentence. It names the fields and shows the values that
+// disagree; none of them is a credential.
+func mismatchDetail(ms []domain.ReceiptMismatch) string {
+	if len(ms) == 0 {
+		return "the runtime stopped the Turn because the launch receipt contradicts the launch"
+	}
+	parts := make([]string, len(ms))
+	for i, m := range ms {
+		switch m.Field {
+		case domain.ReceiptFieldTools:
+			parts[i] = fmt.Sprintf("tools: the removed tool %q is still listed", m.Reported)
+		default:
+			parts[i] = fmt.Sprintf("%s: expected %q, reported %q", m.Field, m.Expected, m.Reported)
+		}
+	}
+	return "the launch receipt contradicts the launch: " + strings.Join(parts, "; ")
+}
+
+// The limits of a Turn record that the engine keeps when it builds the record
+// from what the runtime reports. They repeat the limits of artifact.TurnRecord,
+// whose Validate has the last word.
+const (
+	maxRecordedMismatches = 64
+	maxRecordedNames      = 1024
+	maxRecordedNameBytes  = 256
+	maxRecordedDetail     = 4096
+)
+
+// environmentName is the form of an environment variable name that the Turn
+// record accepts.
+var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// turnRecordFile builds the Turn record of the Turn that ended and returns the
+// file to finalize with the completion event. It reports false, after logging
+// why, when no valid record can be made; the completion event is then committed
+// without a Turn member, because an Attempt must end whatever the runtime
+// reported.
+//
+// The record holds what the engine knows and what the runtime reported. What the
+// runtime reported is sanitized as it is copied: the exit code only when the
+// process had one, the names of the environment and of the removed tools only
+// when they are valid, sorted and bounded, and the cancel cause only when the
+// stop is cancelled. When the record still does not validate, the optional
+// members that the runtime reported (receipt, mismatches, refused calls, models,
+// usage, stages, signal) are left out, the detail says so, and the record is
+// checked again.
+func (l *loop) turnRecordFile(id domain.AttemptID, work *attemptWork, res workerResult, v verdict, usage domain.Usage) (newFile, bool) {
+	r := res.result
+	rec := artifact.TurnRecord{
+		SchemaVersion:     artifact.TurnRecordSchemaVersion,
+		AttemptID:         id,
+		Turn:              turnNumber,
+		Runtime:           work.runtime,
+		SessionID:         work.session,
+		Request:           work.request,
+		Outcome:           r.Outcome,
+		Stop:              r.Stop,
+		Signal:            r.Signal,
+		Stages:            r.Stages,
+		Detail:            shorten(firstNonEmpty(v.detail, r.Detail), maxRecordedDetail),
+		ReceiptMismatches: v.mismatches,
+		PermissionDenials: r.PermissionDenials,
+		Models:            r.Models,
+		Usage:             usage,
+		SubagentsSpawned:  r.SubagentsSpawned,
+		OutputDiscarded:   len(r.Output) > 0 && v.kind != verdictFinished,
+		PipesHeldOpen:     r.PipesHeldOpen,
+		Logs: artifact.TurnLogs{
+			Stdout: logRecord(id, domain.LogStdout, res.logs.stdout),
+			Stderr: logRecord(id, domain.LogStderr, res.logs.stderr),
+			Events: logRecord(id, domain.LogEvents, res.logs.events),
+		},
+	}
+	if r.SessionID.Validate() == nil {
+		rec.SessionID = r.SessionID
+	}
+	if r.Receipt != nil {
+		rec.Receipt = r.Receipt.Clone()
+	}
+	if len(rec.ReceiptMismatches) > maxRecordedMismatches {
+		rec.ReceiptMismatches = rec.ReceiptMismatches[:maxRecordedMismatches]
+	}
+	if r.Signal == "" && r.ExitCode >= 0 && r.ExitCode <= 255 {
+		code := r.ExitCode
+		rec.ExitCode = &code
+	}
+	if r.Stop == domain.StopCauseCancelled && res.cancelCause.Valid() {
+		rec.CancelCause = res.cancelCause
+	}
+	rec.Request.Environment = recordedNames(r.Launch.Environment, true)
+	rec.Request.DelegationToolsRemoved = recordedNames(r.Launch.RemovedTools, false)
+	if r.Launch.Customization.Valid() {
+		rec.Request.Customization = r.Launch.Customization
+	}
+	if work.limits.MaxAgentSteps > 0 {
+		rec.Request.Caps = append(rec.Request.Caps, artifact.CapRecord{
+			Limit: domain.LimitMaxAgentSteps, Value: work.limits.Value(domain.LimitMaxAgentSteps), Applied: r.Launch.StepCapApplied,
 		})
-		return
 	}
-	path := domain.AttemptOutputPath(id, 1)
-	ref, err := domain.NewArtifactRef(path, stored)
+	if work.limits.MaxTurnCostUSD > 0 {
+		rec.Request.Caps = append(rec.Request.Caps, artifact.CapRecord{
+			Limit: domain.LimitMaxTurnCostUSD, Value: work.limits.Value(domain.LimitMaxTurnCostUSD), Applied: r.Launch.CostCapApplied,
+		})
+	}
+
+	if err := rec.Validate(); err != nil {
+		l.eng.logger.Warn("the Turn record does not validate; the runtime's report is left out of it",
+			"run", l.id, "attempt", id, "error", err)
+		rec.Receipt, rec.ReceiptMismatches, rec.PermissionDenials, rec.Models = domain.LaunchReceipt{}, nil, nil, nil
+		rec.Usage, rec.Stages, rec.Signal, rec.CancelCause = domain.Usage{}, nil, "", ""
+		note := "the report of the runtime did not validate and is left out of this record"
+		if rec.Detail != "" {
+			note += "; " + rec.Detail
+		}
+		rec.Detail = shorten(note, maxRecordedDetail)
+		if err := rec.Validate(); err != nil {
+			l.eng.logger.Error("the Turn record does not validate; the Attempt ends without one",
+				"run", l.id, "attempt", id, "error", err)
+			return newFile{}, false
+		}
+	}
+	data, err := strictjson.EncodeIndent(rec)
 	if err != nil {
-		l.eng.logger.Error("the output path is invalid", "run", l.id, "attempt", id, "error", err)
-		return
+		l.eng.logger.Error("encoding the Turn record failed; the Attempt ends without one", "run", l.id, "attempt", id, "error", err)
+		return newFile{}, false
 	}
-	l.record(domain.AttemptFinished{AttemptID: id, Output: ref}, newFile{Path: path, Data: stored})
+	return newFile{Path: domain.TurnRecordPath(id, turnNumber), Data: data}, true
+}
+
+// firstNonEmpty returns a unless it is empty, and b otherwise.
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// logRecord describes one Turn log in the Turn record.
+func logRecord(id domain.AttemptID, name domain.LogName, s storage.LogStats) artifact.LogRecord {
+	return artifact.LogRecord{Path: domain.TurnLogPath(id, turnNumber, name), Bytes: s.Bytes, Dropped: s.Dropped}
+}
+
+// recordedNames returns the names that fit a Turn record: valid UTF-8 of at most
+// 256 bytes, at most 1024 of them, and without empty ones. With variables, a
+// name must also be the name of an environment variable, and the result is
+// sorted without duplicates, as the record requires of the environment. The
+// result is never nil, because the record requires the member.
+func recordedNames(names []string, variables bool) []string {
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		switch {
+		case n == "" || len(n) > maxRecordedNameBytes || !utf8.ValidString(n):
+		case variables && !environmentName.MatchString(n):
+		default:
+			out = append(out, n)
+		}
+	}
+	if variables {
+		slices.Sort(out)
+		out = slices.Compact(out)
+	}
+	if len(out) > maxRecordedNames {
+		out = out[:maxRecordedNames]
+	}
+	if !variables && len(out) == 0 {
+		return nil // an absent member
+	}
+	return out
+}
+
+// durationText returns d in the canonical form of the Turn record, and "" for a
+// duration that is not set.
+func durationText(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	return d.String()
 }
 
 // record commits an event that a worker result caused. A commit that was
@@ -607,12 +1208,11 @@ func (l *loop) record(p domain.Payload, files ...newFile) {
 	}
 }
 
-// detailText shortens an error message to what an event may hold: valid UTF-8
-// of at most domain.MaxTextBytes bytes.
-func detailText(err error) string {
-	s := strings.ToValidUTF8(err.Error(), "�")
-	if len(s) > domain.MaxTextBytes {
-		s = s[:domain.MaxTextBytes]
+// shorten cuts s to valid UTF-8 of at most limit bytes.
+func shorten(s string, limit int) string {
+	s = strings.ToValidUTF8(s, "�")
+	if len(s) > limit {
+		s = s[:limit]
 		for !utf8.ValidString(s) {
 			s = s[:len(s)-1]
 		}

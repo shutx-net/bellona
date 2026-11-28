@@ -9,12 +9,14 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/shutx-net/bellona/internal/agent"
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/config"
 	"github.com/shutx-net/bellona/internal/domain"
@@ -32,7 +34,19 @@ import (
 // events). The live state, the replay of events.jsonl, the decoded state.json
 // and the state after reopening the Run must all be equal.
 func TestLifecycleCompletes(t *testing.T) {
-	rt := completing(t)
+	const scriptedStdout, scriptedStderr = "the scripted standard output\n", "the scripted standard error\n"
+	eventTime := time.Date(2026, 11, 28, 9, 30, 0, 500, time.UTC)
+	output := validOutput(t)
+	rt := fakeRuntime(func(fake.Call) fake.Behavior {
+		return fake.Behavior{
+			Output: output, Stdout: []byte(scriptedStdout), Stderr: []byte(scriptedStderr),
+			Events: []agent.Event{
+				{Kind: agent.EventLaunched, Time: eventTime, Data: []byte(`{"pid":4242}`)},
+				{Kind: agent.EventToolUse, Time: eventTime.Add(time.Second), Data: []byte(`{"tool":"Bash"}`)},
+				{Kind: agent.EventExited, Time: eventTime.Add(2 * time.Second), Data: []byte(`{"exitCode":0}`)},
+			},
+		}
+	})
 	v := newEnv(t, rt)
 	ctx := testCtx(t)
 	run := v.create()
@@ -52,7 +66,9 @@ func TestLifecycleCompletes(t *testing.T) {
 	readyPhase(t, run, phase1)
 	check("after PhaseReady")
 
-	id, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1, Instructions: "do it", Model: "m-1", Effort: "high"})
+	spec := implementerSpec(t, phase1)
+	spec.Instructions, spec.Model, spec.Effort = "do it", "m-1", "high"
+	id, err := run.StartAttempt(ctx, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +119,8 @@ func TestLifecycleCompletes(t *testing.T) {
 	}
 	wantBinding := artifact.AttemptBinding{
 		SchemaVersion: artifact.AttemptBindingSchemaVersion, AttemptID: id, Role: domain.RoleImplementer,
-		PlanRevision: 1, PhaseID: phase1, SessionID: attempt.SessionID, Model: "m-1", Effort: "high",
+		PlanRevision: 1, PhaseID: phase1, SessionID: attempt.SessionID, Runtime: "fake", Model: "m-1", Effort: "high",
+		Workspace: spec.Workspace,
 	}
 	if binding != wantBinding || attempt.SessionID == "" {
 		t.Errorf("the binding is %+v, want %+v", binding, wantBinding)
@@ -118,6 +135,75 @@ func TestLifecycleCompletes(t *testing.T) {
 	for _, e := range readEvents(t, runDir) {
 		if p, ok := e.Payload.(domain.AttemptScheduled); ok && p.AttemptID == id && p.Binding != bindingRef {
 			t.Errorf("AttemptScheduled refers to %+v, the file is %+v", p.Binding, bindingRef)
+		}
+	}
+
+	// The Turn record is referenced by AttemptFinished and the projected Attempt,
+	// and holds what the engine requested and what the runtime reported.
+	recordData, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(domain.TurnRecordPath(id, 1))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordRef := refOf(t, newFile{Path: domain.TurnRecordPath(id, 1), Data: recordData})
+	if attempt.Turn != recordRef {
+		t.Errorf("the projected Attempt refers to the Turn record %+v, the file is %+v", attempt.Turn, recordRef)
+	}
+	for _, e := range readEvents(t, runDir) {
+		if p, ok := e.Payload.(domain.AttemptFinished); ok && p.AttemptID == id {
+			if p.Turn != recordRef || p.Output != attempt.Output || !p.Usage.IsZero() {
+				t.Errorf("AttemptFinished carries the Turn record %+v, the output %+v and the usage %+v", p.Turn, p.Output, p.Usage)
+			}
+		}
+	}
+	exitCode := 0
+	wantRecord := artifact.TurnRecord{
+		SchemaVersion: artifact.TurnRecordSchemaVersion, AttemptID: id, Turn: 1, Runtime: "fake", SessionID: attempt.SessionID,
+		Request: artifact.TurnRequest{
+			Model: "m-1", Effort: "high", Workspace: spec.Workspace, Customization: domain.CustomizationInherit,
+			Environment: []string{}, DelegationToolsRemoved: []string{"fake-delegate"},
+			TurnTimeout: "1h0m0s", StartupTimeout: "2m0s", GracePeriod: "10s",
+		},
+		Outcome:  domain.OutcomeCompleted,
+		ExitCode: &exitCode,
+		Logs: artifact.TurnLogs{
+			Stdout: artifact.LogRecord{Path: domain.TurnLogPath(id, 1, domain.LogStdout), Bytes: int64(len(scriptedStdout))},
+			Stderr: artifact.LogRecord{Path: domain.TurnLogPath(id, 1, domain.LogStderr), Bytes: int64(len(scriptedStderr))},
+			Events: artifact.LogRecord{
+				Path: domain.TurnLogPath(id, 1, domain.LogEvents), Bytes: int64(len(readTurnLog(t, runDir, id, domain.LogEvents))),
+			},
+		},
+	}
+	if got := readTurnRecord(t, runDir, id); !reflect.DeepEqual(got, wantRecord) {
+		t.Errorf("the Turn record is\n%+v\nwant\n%+v", got, wantRecord)
+	}
+	if canonical, err := strictjson.EncodeIndent(wantRecord); err != nil || !bytes.Equal(canonical, recordData) {
+		t.Errorf("turn.json is not the canonical encoding: %s %v", recordData, err)
+	}
+
+	// The runtime wrote the raw output of the process to the logs through the
+	// writers of the request, and the worker wrote one line for each agent event.
+	if got := readTurnLog(t, runDir, id, domain.LogStdout); string(got) != scriptedStdout {
+		t.Errorf("stdout.log holds %q, want %q", got, scriptedStdout)
+	}
+	if got := readTurnLog(t, runDir, id, domain.LogStderr); string(got) != scriptedStderr {
+		t.Errorf("stderr.log holds %q, want %q", got, scriptedStderr)
+	}
+	lines := eventLines(t, runDir, id)
+	wantKinds := []string{"launched", "tool_use", "exited"}
+	wantData := []string{`{"pid":4242}`, `{"tool":"Bash"}`, `{"exitCode":0}`}
+	if len(lines) != len(wantKinds) {
+		t.Fatalf("events.jsonl has %d lines, want %d", len(lines), len(wantKinds))
+	}
+	for i, line := range lines {
+		if line["runId"] != string(run.ID()) || line["attemptId"] != string(id) || line["sessionId"] != string(attempt.SessionID) ||
+			line["turn"] != float64(1) || line["kind"] != wantKinds[i] {
+			t.Errorf("events.jsonl line %d is %v", i+1, line)
+		}
+		if at, err := time.Parse(time.RFC3339Nano, fmt.Sprint(line["time"])); err != nil || !at.Equal(eventTime.Add(time.Duration(i)*time.Second)) {
+			t.Errorf("events.jsonl line %d has the time %v (%v)", i+1, line["time"], err)
+		}
+		if data, err := strictjson.Encode(line["data"]); err != nil || string(data) != wantData[i] {
+			t.Errorf("events.jsonl line %d has the data %v", i+1, line["data"])
 		}
 	}
 
@@ -157,7 +243,7 @@ func TestLifecycleCompletes(t *testing.T) {
 	if _, err := run.propose(ctx, domain.PhaseReady{Revision: 1, PhaseID: phase1}); !errors.Is(err, projection.ErrInvalidEvent) {
 		t.Errorf("a proposal after Completed: %v", err)
 	}
-	if _, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1}); !errors.Is(err, projection.ErrInvalidEvent) {
+	if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, projection.ErrInvalidEvent) {
 		t.Errorf("StartAttempt after Completed: %v", err)
 	}
 	sameFiles(t, "rejected proposals after Completed", before, fileSet(t, runDir))
@@ -182,7 +268,7 @@ func TestLifecycleCompletes(t *testing.T) {
 	if _, err := run.State(ctx); !errors.Is(err, ErrClosed) {
 		t.Errorf("State after Close: %v", err)
 	}
-	if _, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1}); !errors.Is(err, ErrClosed) {
+	if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, ErrClosed) {
 		t.Errorf("StartAttempt after Close: %v", err)
 	}
 	if _, err := run.propose(ctx, domain.PhaseReady{Revision: 1, PhaseID: phase1}); !errors.Is(err, ErrClosed) {
@@ -211,15 +297,24 @@ func TestLifecycleCompletes(t *testing.T) {
 	}
 }
 
-// TestAttemptOutcomes covers the failure share of T-05: every way in which an
-// execution can end gives the event and the fields that the control loop
-// specifies, stores no output for a failure, never retries, and leaves the
-// Phase Running (the engine decides nothing about the Phase in M0).
+// TestAttemptOutcomes covers the failure share of T-05 and the precedence of the
+// result classification (R-RUN-02, R-RUN-05, R-RUN-06, R-PROC-05): every way in
+// which an execution can end gives the event and the fields that the control
+// loop specifies, stores no output for anything but valid output of a Turn that
+// was not stopped, writes a Turn record for every Result, never retries, and
+// leaves the Phase Running (the engine decides nothing about the Phase in M1a).
 func TestAttemptOutcomes(t *testing.T) {
 	notJSON := []byte("this is not JSON")
 	unknownStatus := []byte(`{"schemaVersion":1,"status":"done","summary":"s","reportedChangedFiles":[],"issues":[]}`)
 	missingMember := []byte(`{"schemaVersion":1,"status":"implemented","summary":"s","issues":[]}`)
 	oversized := bytes.Repeat([]byte(" "), maxOutputBytes+1)
+	valid := validOutput(t)
+	denial := []domain.PermissionDenial{{Tool: "Bash", ToolUseID: "toolu_1"}}
+	stages := []domain.StopStage{
+		{Action: domain.StopActionInterrupt, At: time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)},
+		{Action: domain.StopActionTerminate, At: time.Date(2026, 11, 28, 9, 0, 10, 0, time.UTC)},
+		{Action: domain.StopActionKill, At: time.Date(2026, 11, 28, 9, 0, 20, 0, time.UTC)},
+	}
 
 	type want struct {
 		state      domain.AttemptState
@@ -227,6 +322,9 @@ func TestAttemptOutcomes(t *testing.T) {
 		outcome    domain.ExecutionOutcome
 		errorClass domain.ErrorClass
 		detail     bool
+		noRecord   bool // the Attempt has no Turn record (no Result)
+		finished   bool // the Attempt has an output file
+		record     func(t *testing.T, r artifact.TurnRecord)
 	}
 	invalidOutput := want{
 		state:      domain.AttemptStateFailed,
@@ -235,44 +333,169 @@ func TestAttemptOutcomes(t *testing.T) {
 		errorClass: domain.ErrorClassInvalidAgentOutput,
 		detail:     true,
 	}
-	unknown := func(events ...domain.EventType) want {
-		return want{state: domain.AttemptStateUnknown, events: append(events, domain.EventAttemptOutcomeUnknown)}
+	unknown := func(noRecord bool, events ...domain.EventType) want {
+		return want{state: domain.AttemptStateUnknown, events: append(events, domain.EventAttemptOutcomeUnknown), noRecord: noRecord}
+	}
+	failed := func(outcome domain.ExecutionOutcome, class domain.ErrorClass, detail bool, check func(*testing.T, artifact.TurnRecord)) want {
+		return want{
+			state:      domain.AttemptStateFailed,
+			events:     []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptFailed},
+			outcome:    outcome,
+			errorClass: class,
+			detail:     detail,
+			record:     check,
+		}
 	}
 	cases := []struct {
 		name     string
 		behavior fake.Behavior
 		want     want
 	}{
-		{"invalid JSON", fake.Behavior{Output: notJSON}, invalidOutput},
+		{"invalid JSON", fake.Behavior{Output: notJSON}, func() want {
+			w := invalidOutput
+			// The record keeps what the host reported, the event what the engine decided.
+			w.record = func(t *testing.T, r artifact.TurnRecord) {
+				if r.Outcome != domain.OutcomeCompleted || !r.OutputDiscarded || r.Detail == "" {
+					t.Errorf("record %+v", r)
+				}
+			}
+			return w
+		}()},
 		{"unknown status", fake.Behavior{Output: unknownStatus}, invalidOutput},
 		{"missing member", fake.Behavior{Output: missingMember}, invalidOutput},
 		{"no output", fake.Behavior{}, invalidOutput},
 		{"oversized output", fake.Behavior{Output: oversized}, invalidOutput},
-		{"host reports output_invalid", fake.Behavior{Outcome: domain.OutcomeOutputInvalid, Output: notJSON}, want{
-			state:      domain.AttemptStateFailed,
-			events:     []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptFailed},
-			outcome:    domain.OutcomeOutputInvalid,
-			errorClass: domain.ErrorClassInvalidAgentOutput,
+		{"host reports output_invalid", fake.Behavior{Outcome: domain.OutcomeOutputInvalid, Output: notJSON}, failed(
+			domain.OutcomeOutputInvalid, domain.ErrorClassInvalidAgentOutput, false, func(t *testing.T, r artifact.TurnRecord) {
+				if !r.OutputDiscarded {
+					t.Error("output that the host called invalid is not marked as discarded")
+				}
+			})},
+		{"host reports failed", fake.Behavior{Outcome: domain.OutcomeFailed, ExitCode: 1}, failed(
+			domain.OutcomeFailed, "", false, func(t *testing.T, r artifact.TurnRecord) {
+				if r.ExitCode == nil || *r.ExitCode != 1 || r.OutputDiscarded || r.PermissionDenials != nil {
+					t.Errorf("record %+v", r)
+				}
+			})},
+		{"host reports limit_reached", fake.Behavior{Outcome: domain.OutcomeLimitReached}, failed(
+			domain.OutcomeLimitReached, domain.ErrorClassTurnLimitReached, false, nil)},
+		{"host reports interrupted", fake.Behavior{Outcome: domain.OutcomeInterrupted, ExitCode: 130}, failed(
+			domain.OutcomeInterrupted, "", false, nil)},
+		{"host reports an unknown outcome", fake.Behavior{Outcome: "mystery"}, unknown(true, domain.EventAttemptStarted)},
+		{"host reports an unknown stop cause", fake.Behavior{Stop: "mystery", Outcome: domain.OutcomeInterrupted}, unknown(true, domain.EventAttemptStarted)},
+		{"Start fails", fake.Behavior{StartErr: errors.New("the host cannot be launched")}, unknown(true)},
+		{"Wait fails", fake.Behavior{WaitErr: errors.New("the host vanished")}, unknown(true, domain.EventAttemptStarted)},
+
+		// The stop causes outrank the outcome that the host reported, and the output
+		// of a stopped Turn is never accepted, even when it is valid (R-PROC-05).
+		{"Turn timeout", fake.Behavior{
+			Stop: domain.StopCauseTurnTimeout, Outcome: domain.OutcomeInterrupted, Output: valid, Signal: "SIGKILL", Stages: stages, ExitCode: -1,
+		}, want{
+			state:  domain.AttemptStateTimedOut,
+			events: []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptTimedOut},
+			record: func(t *testing.T, r artifact.TurnRecord) {
+				if r.Stop != domain.StopCauseTurnTimeout || r.Outcome != domain.OutcomeInterrupted || !r.OutputDiscarded ||
+					r.Signal != "SIGKILL" || r.ExitCode != nil || len(r.Stages) != 3 || r.CancelCause != "" {
+					t.Errorf("record %+v", r)
+				}
+			}}},
+		{"Turn timeout with no output", fake.Behavior{Stop: domain.StopCauseTurnTimeout, Outcome: domain.OutcomeInterrupted}, want{
+			state:  domain.AttemptStateTimedOut,
+			events: []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptTimedOut},
+			record: func(t *testing.T, r artifact.TurnRecord) {
+				if r.OutputDiscarded {
+					t.Error("a Turn without output has discarded output")
+				}
+			}}},
+		{"cancelled", fake.Behavior{Stop: domain.StopCauseCancelled, Outcome: domain.OutcomeInterrupted, Output: valid, ExitCode: 130}, want{
+			state:  domain.AttemptStateCancelled,
+			events: []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptCancelled},
+			record: func(t *testing.T, r artifact.TurnRecord) {
+				// Nobody asked the worker to cancel, so the record names no cause.
+				if r.Stop != domain.StopCauseCancelled || !r.OutputDiscarded || r.CancelCause != "" || r.ExitCode == nil || *r.ExitCode != 130 {
+					t.Errorf("record %+v", r)
+				}
+			}}},
+		{"startup timeout", fake.Behavior{Stop: domain.StopCauseStartupTimeout, Outcome: domain.OutcomeInterrupted, Stages: stages[:1]},
+			failed(domain.OutcomeInterrupted, "", true, func(t *testing.T, r artifact.TurnRecord) {
+				if r.Stop != domain.StopCauseStartupTimeout || !strings.Contains(r.Detail, "startup timeout of 2m0s") || !r.Receipt.IsZero() {
+					t.Errorf("record %+v", r)
+				}
+			})},
+		{"startup timeout reported as completed", fake.Behavior{Stop: domain.StopCauseStartupTimeout}, failed(domain.OutcomeFailed, "", true, nil)},
+
+		// A receipt that contradicts the launch fails the Attempt, with whatever the
+		// host reported for the outcome and whatever the stop was (R-RUN-05).
+		{"receipt contradicts the working directory, with valid output", fake.Behavior{
+			Output: valid, Receipt: &domain.LaunchReceipt{WorkingDirectory: "/somewhere/else"},
+		}, failed(domain.OutcomeFailed, domain.ErrorClassMissingEnvironment, true, func(t *testing.T, r artifact.TurnRecord) {
+			if len(r.ReceiptMismatches) != 1 || r.ReceiptMismatches[0].Field != domain.ReceiptFieldWorkingDirectory ||
+				r.ReceiptMismatches[0].Expected != r.Request.Workspace || r.ReceiptMismatches[0].Reported != "/somewhere/else" ||
+				!r.OutputDiscarded || r.Receipt.WorkingDirectory != "/somewhere/else" || r.Outcome != domain.OutcomeCompleted {
+				t.Errorf("record %+v", r)
+			}
+		})},
+		{"receipt lists a removed tool, with a stop", fake.Behavior{
+			Stop: domain.StopCauseTurnTimeout, Outcome: domain.OutcomeInterrupted, Output: valid,
+			Receipt: &domain.LaunchReceipt{Tools: []string{"Read", "fake-delegate"}},
+		}, failed(domain.OutcomeInterrupted, domain.ErrorClassMissingEnvironment, true, func(t *testing.T, r artifact.TurnRecord) {
+			if len(r.ReceiptMismatches) != 1 || r.ReceiptMismatches[0].Field != domain.ReceiptFieldTools ||
+				r.ReceiptMismatches[0].Reported != "fake-delegate" || r.Stop != domain.StopCauseTurnTimeout {
+				t.Errorf("record %+v", r)
+			}
+		})},
+		{"the runtime stopped for a receipt and sent none", fake.Behavior{
+			Stop: domain.StopCauseReceiptMismatch, Outcome: domain.OutcomeInterrupted, Output: valid,
+		}, failed(domain.OutcomeInterrupted, domain.ErrorClassMissingEnvironment, true, func(t *testing.T, r artifact.TurnRecord) {
+			if r.Stop != domain.StopCauseReceiptMismatch || len(r.ReceiptMismatches) != 0 || !r.OutputDiscarded {
+				t.Errorf("record %+v", r)
+			}
+		})},
+		{"receipt that agrees with the launch", fake.Behavior{
+			Output: valid, Receipt: &domain.LaunchReceipt{Tools: []string{"Read"}, PermissionMode: "default"},
+		}, want{
+			state:    domain.AttemptStateFinished,
+			events:   []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptFinished},
+			finished: true,
+			record: func(t *testing.T, r artifact.TurnRecord) {
+				if r.Receipt.PermissionMode != "default" || len(r.ReceiptMismatches) != 0 || r.OutputDiscarded {
+					t.Errorf("record %+v", r)
+				}
+			}}},
+
+		// Refused calls are evidence. They classify a failure only when nothing
+		// acceptable came out, and they never fail an Attempt with valid output
+		// (R-RUN-06, T-08).
+		{"refused calls and a failed outcome", fake.Behavior{Outcome: domain.OutcomeFailed, ExitCode: 1, PermissionDenials: denial},
+			failed(domain.OutcomeFailed, domain.ErrorClassMissingEnvironment, false, func(t *testing.T, r artifact.TurnRecord) {
+				if !reflect.DeepEqual(r.PermissionDenials, denial) {
+					t.Errorf("denials %+v", r.PermissionDenials)
+				}
+			})},
+		{"refused calls and an interrupted outcome", fake.Behavior{Outcome: domain.OutcomeInterrupted, PermissionDenials: denial},
+			failed(domain.OutcomeInterrupted, domain.ErrorClassMissingEnvironment, false, nil)},
+		{"no refused calls reported and a failed outcome", fake.Behavior{Outcome: domain.OutcomeFailed, PermissionDenials: []domain.PermissionDenial{}},
+			failed(domain.OutcomeFailed, "", false, func(t *testing.T, r artifact.TurnRecord) {
+				if r.PermissionDenials == nil || len(r.PermissionDenials) != 0 {
+					t.Errorf("a host that reported no refusals has the denials %#v", r.PermissionDenials)
+				}
+			})},
+		{"refused calls and the step cap", fake.Behavior{Outcome: domain.OutcomeLimitReached, PermissionDenials: denial},
+			failed(domain.OutcomeLimitReached, domain.ErrorClassTurnLimitReached, false, nil)},
+		{"refused calls and invalid output", fake.Behavior{Output: notJSON, PermissionDenials: denial}, invalidOutput},
+		{"refused calls and valid output", fake.Behavior{Output: valid, PermissionDenials: denial}, want{
+			state:    domain.AttemptStateFinished,
+			events:   []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptFinished},
+			finished: true,
+			record: func(t *testing.T, r artifact.TurnRecord) {
+				if !reflect.DeepEqual(r.PermissionDenials, denial) || r.OutputDiscarded {
+					t.Errorf("record %+v", r)
+				}
+			}}},
+		{"refused calls and a stop", fake.Behavior{Stop: domain.StopCauseTurnTimeout, Outcome: domain.OutcomeInterrupted, PermissionDenials: denial}, want{
+			state:  domain.AttemptStateTimedOut,
+			events: []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptTimedOut},
 		}},
-		{"host reports failed", fake.Behavior{Outcome: domain.OutcomeFailed, ExitCode: 1}, want{
-			state:   domain.AttemptStateFailed,
-			events:  []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptFailed},
-			outcome: domain.OutcomeFailed,
-		}},
-		{"host reports limit_reached", fake.Behavior{Outcome: domain.OutcomeLimitReached}, want{
-			state:      domain.AttemptStateFailed,
-			events:     []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptFailed},
-			outcome:    domain.OutcomeLimitReached,
-			errorClass: domain.ErrorClassTurnLimitReached,
-		}},
-		{"host reports interrupted", fake.Behavior{Outcome: domain.OutcomeInterrupted, ExitCode: 130}, want{
-			state:   domain.AttemptStateFailed,
-			events:  []domain.EventType{domain.EventAttemptStarted, domain.EventAttemptFailed},
-			outcome: domain.OutcomeInterrupted,
-		}},
-		{"host reports an unknown outcome", fake.Behavior{Outcome: "mystery"}, unknown(domain.EventAttemptStarted)},
-		{"Start fails", fake.Behavior{StartErr: errors.New("the host cannot be launched")}, unknown()},
-		{"Wait fails", fake.Behavior{WaitErr: errors.New("the host vanished")}, unknown(domain.EventAttemptStarted)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -285,7 +508,7 @@ func TestAttemptOutcomes(t *testing.T) {
 			readyPhase(t, run, phase1)
 			scheduledAt := len(readEvents(t, runDir))
 
-			id, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+			id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,8 +523,11 @@ func TestAttemptOutcomes(t *testing.T) {
 			if tc.want.detail != (a.Detail != "") {
 				t.Errorf("detail %q", a.Detail)
 			}
-			if !a.Output.IsZero() {
-				t.Errorf("a failed Attempt has the output %+v", a.Output)
+			if tc.want.finished != !a.Output.IsZero() {
+				t.Errorf("the Attempt has the output %+v, want one: %v", a.Output, tc.want.finished)
+			}
+			if tc.want.noRecord != a.Turn.IsZero() {
+				t.Errorf("the Attempt has the Turn record %+v, want one: %v", a.Turn, !tc.want.noRecord)
 			}
 
 			// The journal: AttemptScheduled first, then exactly the expected events.
@@ -310,17 +536,38 @@ func TestAttemptOutcomes(t *testing.T) {
 			if !slices.Equal(types, wantTypes) {
 				t.Errorf("events %v, want %v", types, wantTypes)
 			}
-			// The launch intent wrote the binding, so the Attempt directory
-			// exists; there is no output file, and no orphan either.
+
+			// The Attempt directory holds the binding, the three logs, the Turn record
+			// when there was a Result, and the output only when it was accepted. The
+			// raw output stays in the logs whatever happened to the Attempt.
+			wantFiles := []string{"attempt.json", "turns/", "turns/0001/", "turns/0001/events.jsonl", "turns/0001/stderr.log", "turns/0001/stdout.log"}
+			if !tc.want.noRecord {
+				wantFiles = append(wantFiles, "turns/0001/turn.json")
+			}
+			if tc.want.finished {
+				wantFiles = append(wantFiles, "turns/0001/output.json")
+			}
+			slices.Sort(wantFiles)
 			files := fileSet(t, filepath.Join(runDir, "attempts", string(id)))
-			if len(files) != 1 || files["attempt.json"] == nil {
-				t.Errorf("the attempt directory of a failed Attempt holds %v, want attempt.json alone", slices.Sorted(maps.Keys(files)))
+			if got := slices.Sorted(maps.Keys(files)); !slices.Equal(got, wantFiles) {
+				t.Errorf("the attempt directory holds %v, want %v", got, wantFiles)
 			}
 			if _, err := artifact.DecodeAttemptBinding(files["attempt.json"]); err != nil {
-				t.Errorf("attempt.json of the failed Attempt: %v", err)
+				t.Errorf("attempt.json of the Attempt: %v", err)
 			}
-			if _, err := os.Stat(filepath.Join(runDir, filepath.FromSlash(domain.AttemptOutputPath(id, 1)))); !errors.Is(err, os.ErrNotExist) {
-				t.Errorf("a failed Attempt has an output file: %v", err)
+			if !tc.want.finished {
+				if _, err := os.Stat(filepath.Join(runDir, filepath.FromSlash(domain.AttemptOutputPath(id, 1)))); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("an Attempt without accepted output has an output file: %v", err)
+				}
+			}
+			if !tc.want.noRecord {
+				rec := readTurnRecord(t, runDir, id)
+				if rec.AttemptID != id || rec.Turn != 1 || rec.Runtime != "fake" {
+					t.Errorf("record %+v", rec)
+				}
+				if tc.want.record != nil {
+					tc.want.record(t, rec)
+				}
 			}
 			if ph, _ := stateOf(t, run).Phase(1, phase1); ph.State != domain.PhaseStateRunning {
 				t.Errorf("the Phase is %s, want Running", ph.State)
@@ -352,7 +599,9 @@ func TestStartAttemptGuards(t *testing.T) {
 		driveToExecuting(t, run, phase1)
 		before := fileSet(t, v.runDir(run.ID()))
 		for _, role := range []domain.Role{domain.RolePlanner, domain.RoleEvaluator, domain.RoleCoordinator, "reviewer"} {
-			_, err := run.StartAttempt(testCtx(t), AttemptSpec{Role: role, PhaseID: phase1})
+			spec := implementerSpec(t, phase1)
+			spec.Role = role
+			_, err := run.StartAttempt(testCtx(t), spec)
 			requireIs(t, err, ErrNoOutputContract)
 		}
 		sameFiles(t, "refused StartAttempt", before, fileSet(t, v.runDir(run.ID())))
@@ -367,7 +616,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		run := v.create()
 		driveToExecuting(t, run, phase1)
 		before := fileSet(t, v.runDir(run.ID()))
-		_, err := run.StartAttempt(testCtx(t), AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+		_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, fsm.ErrIllegalTransition)
 		sameFiles(t, "StartAttempt for a Pending Phase", before, fileSet(t, v.runDir(run.ID())))
 		if rt.Starts() != 0 {
@@ -382,7 +631,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		driveToExecuting(t, run, phase1)
 		readyPhase(t, run, phase1)
 		for _, phase := range []domain.PhaseID{"phase-99", ""} {
-			_, err := run.StartAttempt(testCtx(t), AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase})
+			_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase))
 			requireIs(t, err, projection.ErrInvalidEvent)
 		}
 		if rt.Starts() != 0 {
@@ -398,10 +647,11 @@ func TestStartAttemptGuards(t *testing.T) {
 		readyPhase(t, run, phase1)
 		before := fileSet(t, v.runDir(run.ID()))
 		events := len(readEvents(t, v.runDir(run.ID())))
+		workspace := t.TempDir()
 		for _, spec := range []AttemptSpec{
-			{Role: domain.RoleImplementer, PhaseID: phase1, Model: strings.Repeat("m", 257)},
-			{Role: domain.RoleImplementer, PhaseID: phase1, Effort: strings.Repeat("e", 257)},
-			{Role: domain.RoleImplementer, PhaseID: phase1, Model: "bad\xffmodel"},
+			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, Model: strings.Repeat("m", 257)},
+			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, Effort: strings.Repeat("e", 257)},
+			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, Model: "bad\xffmodel"},
 		} {
 			_, err := run.StartAttempt(testCtx(t), spec)
 			requireIs(t, err, projection.ErrInvalidEvent)
@@ -416,7 +666,9 @@ func TestStartAttemptGuards(t *testing.T) {
 			t.Errorf("the runtime was started %d times", rt.Starts())
 		}
 		// The longest model name that the binding holds is accepted.
-		id, err := run.StartAttempt(testCtx(t), AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1, Model: strings.Repeat("m", 256)})
+		longest := implementerSpec(t, phase1)
+		longest.Model = strings.Repeat("m", 256)
+		id, err := run.StartAttempt(testCtx(t), longest)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -429,7 +681,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		rt := completing(t)
 		v := newEnv(t, rt)
 		run := v.create()
-		_, err := run.StartAttempt(testCtx(t), AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+		_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, projection.ErrInvalidEvent)
 		if rt.Starts() != 0 {
 			t.Errorf("the runtime was started %d times", rt.Starts())
@@ -442,7 +694,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		driveToExecuting(t, run, phase1)
 		readyPhase(t, run, phase1)
 		before := fileSet(t, v.runDir(run.ID()))
-		_, err := run.StartAttempt(testCtx(t), AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+		_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, ErrNoRuntime)
 		sameFiles(t, "StartAttempt without a runtime", before, fileSet(t, v.runDir(run.ID())))
 	})
@@ -455,7 +707,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		readyPhase(t, run, phase1)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1}); !errors.Is(err, context.Canceled) {
+		if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, context.Canceled) {
 			t.Fatalf("StartAttempt with a cancelled context: %v", err)
 		}
 		if s := stateOf(t, run); len(attemptsOfRole(s, domain.RoleImplementer)) != 0 || rt.Starts() != 0 {
@@ -745,7 +997,7 @@ func TestLifecycleCloseWaitsForRunningAttempts(t *testing.T) {
 	runDir := v.runDir(run.ID())
 	driveToExecuting(t, run, phase1)
 	readyPhase(t, run, phase1)
-	id, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+	id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +1013,7 @@ func TestLifecycleCloseWaitsForRunningAttempts(t *testing.T) {
 		_, err := run.propose(ctx, domain.RunCompleted{})
 		return errors.Is(err, ErrClosed)
 	})
-	if _, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1}); !errors.Is(err, ErrClosed) {
+	if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, ErrClosed) {
 		t.Errorf("StartAttempt while closing: %v", err)
 	}
 	select {
@@ -803,7 +1055,7 @@ func TestLifecycleCloseGivesUp(t *testing.T) {
 	runDir := v.runDir(run.ID())
 	driveToExecuting(t, run, phase1)
 	readyPhase(t, run, phase1)
-	id, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+	id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
 	if err != nil {
 		t.Fatal(err)
 	}

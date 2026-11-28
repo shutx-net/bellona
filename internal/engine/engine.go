@@ -30,10 +30,57 @@
 //
 // An Attempt runs in a worker goroutine. A worker never touches the store or
 // the state: it reports the launch and the result of the execution to the
-// control loop through a channel, and the loop commits AttemptStarted,
-// AttemptFinished, AttemptFailed or AttemptOutcomeUnknown (SPEC §10). The
-// loop commits AttemptScheduled before it calls the runtime, so the intent to
-// launch is durable before the launch (SPEC §12, Crash recovery).
+// control loop through a channel, and the loop commits AttemptStarted and one
+// completion event (SPEC §10). The loop commits AttemptScheduled before it
+// calls the runtime, so the intent to launch is durable before the launch
+// (SPEC §12, Crash recovery).
+//
+// The three logs of a Turn, stdout.log, stderr.log and events.jsonl in the
+// Turn directory of the Attempt, belong to the same hand-over. The control loop
+// creates them through the store, after AttemptScheduled is committed and
+// before the runtime is called, and gives the writers to the worker. The
+// runtime writes the raw output of the process to the first two through
+// agent.Request.Stdout and Stderr, and the worker writes one JSON line for each
+// agent event to the third. The worker closes all three after Wait returned,
+// and reports how many bytes they hold and how many a size cap dropped. A log
+// is never an artifact: no event refers to it, Open does not verify it, and
+// nothing reads it back, so that a log can never become a second source of
+// state (R-CTX-01, R-PER-08). The control loop commits what it learns from the
+// Result of Wait; it never looks into a log. When a log cannot be created the
+// Run handle stops (ErrRunFailed) with the Attempt still Scheduled and nothing
+// launched.
+//
+// # Result classification
+//
+// Every execution whose Wait returned a Result ends in exactly one completion
+// event, chosen by one function (classify) in a fixed precedence:
+//
+//  1. a Wait error ends in AttemptOutcomeUnknown;
+//  2. an outcome that is not an execution outcome ends in AttemptOutcomeUnknown;
+//  3. a launch receipt that contradicts the launch (agent.CheckReceipt), or the
+//     stop cause receipt_mismatch, ends in AttemptFailed with the error class
+//     MissingEnvironment;
+//  4. the stop cause turn_timeout ends in AttemptTimedOut;
+//  5. the stop cause cancelled ends in AttemptCancelled;
+//  6. the stop cause startup_timeout ends in AttemptFailed without an error
+//     class;
+//  7. a completed Turn whose output validates ends in AttemptFinished, and
+//     otherwise in AttemptFailed with InvalidAgentOutput;
+//  8. limit_reached ends in AttemptFailed with TurnLimitReached;
+//  9. output_invalid ends in AttemptFailed with InvalidAgentOutput;
+//  10. failed or interrupted ends in AttemptFailed, with MissingEnvironment when
+//     the host reported refused calls and without an error class otherwise.
+//
+// Output that a host produced while its Turn was being stopped, or for a
+// contradicting receipt, is kept in the logs and never accepted: no output.json
+// is written for it. Refused calls never fail an Attempt that produced valid
+// output; they are recorded with the Turn. Every Turn that ended with a Result
+// is recorded in a Turn record, turn.json, which the completion event refers
+// to. It holds the request summary (names of environment variables, never their
+// values), the stop and its stages, the launch receipt and its mismatches, the
+// refused calls, the models, the usage and the sizes of the logs. The usage is
+// also a member of the completion event, so that the projection can aggregate
+// it per session.
 //
 // # Resume
 //
@@ -58,9 +105,13 @@
 //
 // The engine decides no transition on its own. It commits what a caller
 // proposes in package tests and the outcome of the Attempts that it started.
-// Time limits and staged cancellation of an execution arrive later in M1a; the
-// workflow driver, condition guards, verification, worktrees, retries and
-// reconciliation belong to M1b and later.
+// It launches an Attempt in a caller-given workspace (AttemptSpec.Workspace), a
+// stand-in until M1b gives every role a Bellona-managed worktree. The Turn and
+// startup timeouts and the grace period reach the runtime in the request, from
+// the frozen policy. The Phase and Run time limits, the retry limit and the
+// Blocked suspension on an exhausted Run time are not enforced yet; the
+// workflow driver, condition guards, verification, worktrees, reconciliation
+// and the continuation of a Turn belong to M1b and later.
 package engine
 
 import (
@@ -94,6 +145,14 @@ var (
 	// recorded for the role, or the manifest records no launch settings for the
 	// role. StartAttempt refuses before it commits or launches anything.
 	ErrRuntimeMismatch = errors.New("engine: the runtime of the engine is not the one the Run recorded for the role")
+	// ErrInvalidAttemptSpec: the AttemptSpec cannot be launched, for example
+	// because the workspace is missing, relative, not in clean form or not a
+	// directory. StartAttempt refuses before it commits or launches anything.
+	ErrInvalidAttemptSpec = errors.New("engine: the Attempt spec is invalid")
+	// ErrAttemptNotRunning: the Attempt has no running execution in this Run
+	// handle: it has ended, or the handle that launched it is gone. An Open
+	// never touches an Attempt that a crash left uncertain (invariant 11).
+	ErrAttemptNotRunning = errors.New("engine: the Attempt is not running")
 	// ErrNoOutputContract: the role has no output contract in M0. Only the
 	// Implementer has one; plans, reviews and decisions arrive in M2 and M3.
 	ErrNoOutputContract = errors.New("engine: the role has no output contract")
@@ -143,7 +202,15 @@ type Options struct {
 	Logger *slog.Logger
 	// Faults stops storage operations at crash points. Tests only.
 	Faults storage.FaultInjector
+	// MaxLogBytes is the size cap of each Turn log, in bytes. Zero means
+	// storage.DefaultMaxLogSize (64 MiB). Bytes beyond the cap are not written;
+	// the Turn record counts them as dropped.
+	MaxLogBytes int64
 
+	// createLogErr, when set, is asked before the control loop creates a Turn
+	// log, with the Run-relative path of the log; a non-nil error stands for a
+	// failed creation. Tests only.
+	createLogErr func(rel string) error
 	// recordVersions, when set, replaces the contract versions that Create
 	// records in the manifest. Tests only.
 	recordVersions *manifest.Versions
@@ -161,7 +228,9 @@ type Engine struct {
 	rand      io.Reader
 	logger    *slog.Logger
 	faults    storage.FaultInjector
+	maxLog    int64
 
+	createLogErr      func(rel string) error
 	recordVersions    *manifest.Versions
 	supportedVersions *manifest.Versions
 }
@@ -178,6 +247,8 @@ func New(opts Options) (*Engine, error) {
 		rand:              opts.Rand,
 		logger:            opts.Logger,
 		faults:            opts.Faults,
+		maxLog:            opts.MaxLogBytes,
+		createLogErr:      opts.createLogErr,
 		recordVersions:    opts.recordVersions,
 		supportedVersions: opts.supportedVersions,
 	}

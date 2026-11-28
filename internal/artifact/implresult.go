@@ -19,6 +19,30 @@ const ImplementationResultSchemaVersion = 1
 // MaxTextBytes is the largest accepted summary or issue text.
 const MaxTextBytes = 4096
 
+// ImplementationResultSchema is the JSON Schema, as text, of the output
+// contract of the Implementer: the engine passes it to the runtime as
+// agent.Request.OutputSchema so that a host that validates structured output
+// holds the agent to the contract (SPEC §8, §11.3). It describes the members of
+// ImplementationResult and their limits, with the checks that a schema cannot
+// express (repository-relative paths, unique files, text that is not blank)
+// left to ImplementationResult.Validate, which the engine always applies.
+//
+// The top level is one object. A schema with anyOf or oneOf at the top level was
+// rejected by the host's API (SPEC §11.3), so the cases of the result are told
+// apart by the status member instead.
+const ImplementationResultSchema = `{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "status", "summary", "reportedChangedFiles", "issues"],
+  "properties": {
+    "schemaVersion": {"type": "integer", "const": 1},
+    "status": {"type": "string", "enum": ["implemented", "needs_replan", "blocked", "failed"]},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "reportedChangedFiles": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "issues": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 4096}}
+  }
+}`
+
 // ErrInvalidStatus is wrapped by the error for an unknown ResultStatus.
 var ErrInvalidStatus = errors.New("invalid result status")
 

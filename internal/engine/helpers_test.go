@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"io"
 	"io/fs"
@@ -198,6 +199,73 @@ func fakeRuntime(script func(fake.Call) fake.Behavior) *fake.Runtime {
 // capabilities and names.
 func fakeRuntimeFor(desc agent.Description, script func(fake.Call) fake.Behavior) *fake.Runtime {
 	return fake.New(desc, script)
+}
+
+// implementerSpec returns the AttemptSpec of an Implementer Attempt for the
+// Phase, with a fresh temporary directory as its workspace, which every launch
+// requires. The agent of a fake runtime never touches it.
+func implementerSpec(t testing.TB, phase domain.PhaseID) AttemptSpec {
+	t.Helper()
+	return AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase, Workspace: t.TempDir()}
+}
+
+// repairNote is the text that the engine puts into the detail of a Turn record
+// that it had to rebuild without the report of the runtime.
+const repairNote = "left out of this record"
+
+// readTurnRecord decodes the Turn record of the first Turn of an Attempt from
+// the Run directory and fails the test when the engine had to repair it, which
+// a test of the engine's own record does not expect. It reads the file directly
+// and uses no storage code.
+func readTurnRecord(t testing.TB, runDir string, id domain.AttemptID) artifact.TurnRecord {
+	t.Helper()
+	rec := readRepairedTurnRecord(t, runDir, id)
+	if strings.Contains(rec.Detail, repairNote) {
+		t.Errorf("the Turn record of %s had to be repaired: %q", id, rec.Detail)
+	}
+	return rec
+}
+
+// readRepairedTurnRecord is readTurnRecord for a test that expects the repair.
+func readRepairedTurnRecord(t testing.TB, runDir string, id domain.AttemptID) artifact.TurnRecord {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(domain.TurnRecordPath(id, 1))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := artifact.DecodeTurnRecord(data)
+	if err != nil {
+		t.Fatalf("turn.json of %s does not decode: %v\n%s", id, err, data)
+	}
+	return rec
+}
+
+// readTurnLog returns the bytes of one log of the first Turn of an Attempt.
+func readTurnLog(t testing.TB, runDir string, id domain.AttemptID, name domain.LogName) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(domain.TurnLogPath(id, 1, name))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// eventLines decodes the lines of events.jsonl of the first Turn of an Attempt.
+// Each line is one JSON object; the members are checked by the caller.
+func eventLines(t testing.TB, runDir string, id domain.AttemptID) []map[string]any {
+	t.Helper()
+	var lines []map[string]any
+	for i, line := range strings.Split(strings.TrimSuffix(string(readTurnLog(t, runDir, id, domain.LogEvents)), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("events.jsonl line %d is not a JSON object: %v\n%s", i+1, err, line)
+		}
+		lines = append(lines, m)
+	}
+	return lines
 }
 
 // validOutput returns the bytes of a valid Implementation result.

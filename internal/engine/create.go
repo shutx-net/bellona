@@ -134,7 +134,7 @@ func (e *Engine) Create(ctx context.Context, p CreateParams) (*Run, error) {
 	if err != nil {
 		return nil, err
 	}
-	run := e.startRun(id, store, projection.State{}, frozen.Manifest, desc)
+	run := e.startRun(id, store, projection.State{}, frozen.Manifest, p.Config.Clone(), desc)
 	if _, err := run.propose(ctx, domain.RunCreated{Task: taskRef}, newFile{Path: domain.TaskPath, Data: taskData}); err != nil {
 		return nil, e.abandonCreate(run, err)
 	}

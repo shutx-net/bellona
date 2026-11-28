@@ -1,6 +1,7 @@
 package artifact
 
 import (
+	json "encoding/json/v2"
 	"errors"
 	"reflect"
 	"strconv"
@@ -953,5 +954,120 @@ func TestTurnRecordCancelCauseText(t *testing.T) {
 	cs[0] = "x"
 	if CancelCauses()[0] == "x" {
 		t.Error("CancelCauses returns its internal slice")
+	}
+}
+
+// TestImplementationResultSchema keeps the JSON Schema that the engine hands to
+// the host in step with the Go contract (SPEC §8, §11.3): one top-level object
+// without anyOf or oneOf, no additional members, and the required members, the
+// status enumeration, the schema version and the text limits of
+// ImplementationResult.
+func TestImplementationResultSchema(t *testing.T) {
+	var schema map[string]any
+	if err := json.Unmarshal([]byte(ImplementationResultSchema), &schema); err != nil {
+		t.Fatalf("the schema is not JSON: %v", err)
+	}
+	if schema["type"] != "object" {
+		t.Errorf("the top level is %v, want a single object", schema["type"])
+	}
+	for _, keyword := range []string{"anyOf", "oneOf", "allOf", "not", "$ref", "if"} {
+		if _, ok := schema[keyword]; ok {
+			t.Errorf("the top level has %q: the host's API rejected a union at the top level (SPEC §11.3)", keyword)
+		}
+	}
+	if schema["additionalProperties"] != false {
+		t.Errorf("additionalProperties is %v, want false", schema["additionalProperties"])
+	}
+
+	// The member names of the Go contract come from its JSON tags.
+	var names []string
+	typ := reflect.TypeFor[ImplementationResult]()
+	for f := range typ.Fields() {
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if name == "" || name == "-" {
+			t.Fatalf("field %s has no JSON name", f.Name)
+		}
+		names = append(names, name)
+	}
+	required, _ := schema["required"].([]any)
+	var gotRequired []string
+	for _, r := range required {
+		gotRequired = append(gotRequired, r.(string))
+	}
+	if !reflect.DeepEqual(gotRequired, names) {
+		t.Errorf("required is %v, want the members of ImplementationResult %v", gotRequired, names)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	if len(props) != len(names) {
+		t.Errorf("the schema describes %d members, the contract has %d", len(props), len(names))
+	}
+	for _, name := range names {
+		if _, ok := props[name].(map[string]any); !ok {
+			t.Errorf("member %q has no property schema", name)
+		}
+	}
+	prop := func(name string) map[string]any {
+		t.Helper()
+		p, _ := props[name].(map[string]any)
+		if p == nil {
+			t.Fatalf("member %q has no property schema", name)
+		}
+		return p
+	}
+
+	// schemaVersion is the integer constant of the contract.
+	version := prop("schemaVersion")
+	if version["type"] != "integer" || version["const"] != float64(ImplementationResultSchemaVersion) {
+		t.Errorf("schemaVersion is %v, want the integer constant %d", version, ImplementationResultSchemaVersion)
+	}
+
+	// status lists exactly the four statuses.
+	status := prop("status")
+	var gotStatuses []ResultStatus
+	for _, v := range status["enum"].([]any) {
+		gotStatuses = append(gotStatuses, ResultStatus(v.(string)))
+	}
+	if status["type"] != "string" || !reflect.DeepEqual(gotStatuses, resultStatuses) {
+		t.Errorf("status is %v, want a string among %v", status, resultStatuses)
+	}
+
+	// The texts and the lists carry the limits of Validate.
+	if got := prop("summary"); got["type"] != "string" || got["minLength"] != float64(1) || got["maxLength"] != float64(MaxTextBytes) {
+		t.Errorf("summary is %v, want a string of 1 to %d characters", got, MaxTextBytes)
+	}
+	files := prop("reportedChangedFiles")
+	fileItems, _ := files["items"].(map[string]any)
+	if files["type"] != "array" || fileItems["type"] != "string" || fileItems["minLength"] != float64(1) {
+		t.Errorf("reportedChangedFiles is %v, want an array of non-empty strings", files)
+	}
+	issues := prop("issues")
+	issueItems, _ := issues["items"].(map[string]any)
+	if issues["type"] != "array" || issueItems["type"] != "string" ||
+		issueItems["minLength"] != float64(1) || issueItems["maxLength"] != float64(MaxTextBytes) {
+		t.Errorf("issues is %v, want an array of strings of 1 to %d characters", issues, MaxTextBytes)
+	}
+
+	// A valid result, encoded as the engine stores it, has exactly the schema's
+	// members: nothing the schema forbids, nothing it requires missing.
+	data, err := strictjson.Encode(ImplementationResult{
+		SchemaVersion: ImplementationResultSchemaVersion, Status: StatusImplemented, Summary: "s",
+		ReportedChangedFiles: []string{"a.go"}, Issues: []string{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value map[string]any
+	if err := json.Unmarshal(data, &value); err != nil {
+		t.Fatal(err)
+	}
+	for name := range value {
+		if _, ok := props[name]; !ok {
+			t.Errorf("an encoded result has the member %q, which the schema does not describe", name)
+		}
+	}
+	for _, name := range gotRequired {
+		if _, ok := value[name]; !ok {
+			t.Errorf("an encoded result lacks the required member %q", name)
+		}
 	}
 }

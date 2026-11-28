@@ -121,7 +121,7 @@ func (e *Engine) Open(ctx context.Context, id domain.RunID, p OpenParams) (*Run,
 		}
 		return nil, rep, err
 	}
-	var frozen manifest.Manifest
+	var frozen frozenFiles
 	state, err := e.resume(store, id, p, &rep, &frozen)
 	if err != nil {
 		if cerr := store.Close(); cerr != nil {
@@ -129,13 +129,20 @@ func (e *Engine) Open(ctx context.Context, id domain.RunID, p OpenParams) (*Run,
 		}
 		return nil, rep, err
 	}
-	return e.startRun(id, store, state, frozen, nil), rep, nil
+	return e.startRun(id, store, state, frozen.manifest, frozen.policy, nil), rep, nil
+}
+
+// frozenFiles are the frozen files of a Run that resume decodes and the control
+// loop keeps: the manifest and the policy.
+type frozenFiles struct {
+	manifest manifest.Manifest
+	policy   config.Config
 }
 
 // resume performs steps 2 to 10 of Open on a locked store and returns the
-// replayed state. rep is filled as the steps go, and man receives the decoded
-// manifest once step 4 has accepted it.
-func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep *OpenReport, man *manifest.Manifest) (projection.State, error) {
+// replayed state. rep is filled as the steps go, and frozen receives the decoded
+// manifest once step 4 has accepted it and the decoded policy once step 7 has.
+func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep *OpenReport, frozenOut *frozenFiles) (projection.State, error) {
 	// 2. The journal.
 	journal, err := store.LoadJournal()
 	if err != nil {
@@ -179,7 +186,7 @@ func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep
 	if err := manifest.CheckCompatible(m, supported); err != nil {
 		return projection.State{}, err
 	}
-	*man = m
+	frozenOut.manifest = m
 
 	// 5. Replay: pure state reconstruction.
 	state, err := projection.Replay(events)
@@ -220,6 +227,7 @@ func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep
 	if err != nil {
 		return projection.State{}, fmt.Errorf("%w: %s: %w", ErrInconsistentRun, domain.PolicyPath, err)
 	}
+	frozenOut.policy = policy
 	if limits != frozen.Limits {
 		return projection.State{}, fmt.Errorf("%w: the limits of %s differ from those of ManifestFrozen", ErrInconsistentRun, domain.PolicyPath)
 	}

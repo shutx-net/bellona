@@ -40,7 +40,7 @@ func buildFixture(t *testing.T) *fixture {
 	run := v.create()
 	driveToExecuting(t, run, phase1)
 	readyPhase(t, run, phase1)
-	id, err := run.StartAttempt(ctx, AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase1})
+	id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
 	if err != nil {
 		t.Fatal(err)
 	}
