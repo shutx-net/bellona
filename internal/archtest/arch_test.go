@@ -1,16 +1,18 @@
 // Package archtest holds the architecture tests of Bellona. It consists of
 // this test file only: every rule is a function over the parsed Go sources of
 // the module, and each rule is unit-tested against synthetic sources before
-// it is applied to the real tree. The rules keep the dependency direction of
-// the packages, the purity of the packages that replay depends on, the
-// separation of the core from command-line I/O, and the promise that
-// Bellona never deletes or truncates user data on its own. The depguard
-// rules of .golangci.json hold the dependency matrix and the other import
-// bans; this file reads that configuration, checks the shape and the
-// completeness of the matrix and that nothing switches the architecture
-// linters off, and keeps the rules that a stock linter cannot express,
-// including the rule that forbids silencing those linters with a directive in
-// a comment.
+// it is applied to the real tree. The rules keep the purity of the packages
+// that replay depends on, the host-neutral core, the promise that adapters
+// write no file and that Bellona never deletes or truncates user data on its
+// own, comments in English, and an adapter that never searches PATH.
+// golangci-lint holds the rest as rules of .golangci.json: the depguard rules
+// for the dependency matrix and the other import bans, and forbidigo with the
+// depguard rule no-cli-io and staticcheck ST1001 for the separation of the core
+// from command-line I/O (R-CLI-04). This file reads that configuration, checks
+// the shape and the completeness of the matrix and that nothing switches the
+// architecture linters off, and keeps the rules that a stock linter cannot
+// express, including the rule that forbids silencing those linters with a
+// directive in a comment.
 package archtest
 
 import (
@@ -32,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode"
 )
 
 // ---------------------------------------------------------------------------
@@ -75,21 +78,6 @@ var bannedPureImports = []string{
 var bannedPureTimeFuncs = []string{
 	"Now", "Since", "Until", "Sleep", "After", "AfterFunc", "Tick", "NewTicker", "NewTimer",
 }
-
-// bannedCLIImports and bannedCLIRefs keep command-line I/O out of internal/
-// (R-CLI-04): the core receives its input and writes its output through
-// values that cmd/ passes in.
-var (
-	bannedCLIImports = []string{"flag", "log"}
-	bannedCLIRefs    = map[string][]string{
-		"os":  {"Stdin", "Stdout", "Stderr", "Args", "Exit"},
-		"fmt": {"Print", "Printf", "Println", "Scan", "Scanf", "Scanln"},
-		"log/slog": {
-			"Default", "SetDefault", "Debug", "Info", "Warn", "Error", "Log", "LogAttrs",
-			"DebugContext", "InfoContext", "WarnContext", "ErrorContext",
-		},
-	}
-)
 
 // hostOptionExempt are the trees under internal/ whose non-test files may hold
 // string literals that look like command-line options: the adapter of the
@@ -352,6 +340,9 @@ type lintConfig struct {
 			Rules       []map[string]any `json:"rules"`
 		} `json:"exclusions"`
 	} `json:"linters"`
+	Run struct {
+		Tests any `json:"tests"`
+	} `json:"run"`
 	Issues struct {
 		New              any `json:"new"`
 		NewFromRev       any `json:"new-from-rev"`
@@ -550,26 +541,6 @@ func rulePurity(files []goFile) []string {
 	return out
 }
 
-// ruleNoCLIIO (R-CLI-04): the non-test files under internal/ neither import
-// flag or log nor touch the process's standard streams, arguments or exit,
-// nor print, nor use the global log/slog logger.
-func ruleNoCLIIO(files []goFile) []string {
-	const why = "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
-	var out []string
-	for _, f := range nonTest(files) {
-		if !inTree(f.Dir, "internal") {
-			continue
-		}
-		for _, spec := range f.File.Imports {
-			if p := importPath(spec); slices.Contains(bannedCLIImports, p) {
-				out = append(out, fmt.Sprintf("%s: import %q is not allowed; %s", f.pos(spec), p, why))
-			}
-		}
-		out = append(out, forbidRefs(f, bannedCLIRefs, why)...)
-	}
-	return out
-}
-
 // ruleNoHostOptionLiterals (R-RUN-01): host-specific argument names stay out of
 // the core. The non-test files under internal/ hold no string literal whose
 // value starts with two hyphens and a letter, except those of the adapter of a
@@ -660,6 +631,49 @@ func ruleNoDeletion(files []goFile) []string {
 	return out
 }
 
+// ruleEnglishComments: documentation and comments are written in English
+// (AGENTS.md), so no comment of any Go file, test files included, holds a
+// letter outside the Latin script. Digits, punctuation and symbols such as the
+// section sign, arrows and the less-than-or-equal sign are not letters, and a
+// Latin letter with a diacritic is a Latin letter. The micro sign belongs to no
+// script, so it is reported too: write the unit out. The string literals of the
+// non-test files are gosmopolitan's, and no linter reads a comment, which is
+// why this rule exists. Each comment is reported once.
+func ruleEnglishComments(files []goFile) []string {
+	var out []string
+	for _, f := range files {
+		for _, cg := range f.File.Comments {
+			for _, c := range cg.List {
+				for _, r := range c.Text {
+					if unicode.IsLetter(r) && !unicode.Is(unicode.Latin, r) {
+						out = append(out, fmt.Sprintf("%s: the comment holds %q, a letter outside the Latin script; write comments in English", f.pos(c), r))
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ruleAdapterSearchesNoPath: the Claude Code adapter has no default executable
+// and never searches PATH (package claudecode), so that a caller that forgot to
+// name an executable cannot reach whatever claude is on the search path. Its
+// non-test files do not reference exec.LookPath. A local name for the import is
+// resolved, and a dot import of os/exec is reported, because it hides every
+// reference. A caller that wants the CLI from PATH resolves it outside the
+// adapter and passes the absolute path in.
+func ruleAdapterSearchesNoPath(files []goFile) []string {
+	const why = "the adapter runs the absolute executable it is given and never searches PATH"
+	var out []string
+	for _, f := range nonTest(files) {
+		if inTree(f.Dir, "internal/runtime/claudecode") {
+			out = append(out, forbidRefs(f, map[string][]string{"os/exec": {"LookPath"}}, why)...)
+		}
+	}
+	return out
+}
+
 // architectureLinters are the linters that carry architecture rules in
 // .golangci.json. A directive that silences one of them would turn off such a
 // rule at one site, which this test never allowed.
@@ -736,16 +750,25 @@ func ruleNoLintBypass(files []goFile) []string {
 
 // requiredArchitectureLinters are the architecture linters that
 // linters.enable of the lint configuration must list. Every name in
-// architectureLinters is protected from being switched off or silenced, but a
-// linter is required only once the configuration uses it.
-var requiredArchitectureLinters = []string{"depguard"}
+// architectureLinters is protected from being switched off or silenced, and
+// each is required in linters.enable as soon as the configuration uses it.
+var requiredArchitectureLinters = []string{"depguard", "forbidigo"}
 
 // architectureExclusions lists the entries of linters.exclusions.rules that
 // may name an architecture linter. Each is the JSON text of one entry and must
 // equal the entry of the lint configuration member for member. Every entry
 // needs a reason, which AGENTS.md records with the other choices of the lint
-// configuration. The list is empty while no exclusion needs one.
-var architectureExclusions = []string{}
+// configuration.
+//
+// forbidigo has no scope of its own: golangci-lint scopes a linter only
+// through exclusion rules. These two entries are its scope, the non-test files
+// under internal/, because cmd/ and the tests may do command-line I/O (the
+// forbidigo patterns all enforce R-CLI-04). They select by path only, never by
+// text or source, which a rewording of a line could slip past.
+var architectureExclusions = []string{
+	`{"path-except": "^internal/", "linters": ["forbidigo"]}`,
+	`{"path": "_test\\.go$", "linters": ["forbidigo"]}`,
+}
 
 // namesArchitectureLinter reports whether a linter name of the lint
 // configuration is, or could be read as, an architecture linter or all
@@ -790,7 +813,10 @@ func lintValueSet(v any) bool { return v != nil && v != false && v != "" }
 //   - exclusion paths, paths-except or presets, and generated files that are
 //     not linted, because each hides findings from every linter;
 //   - issues.new, issues.new-from-rev, issues.new-from-patch and
-//     issues.new-from-merge-base, which hide findings on unchanged lines.
+//     issues.new-from-merge-base, which hide findings on unchanged lines;
+//   - run.tests set to anything but true: golangci-lint would stop linting the
+//     test files, which the module-wide depguard rules cover. The rule does not
+//     ask whether golangci-lint reads a string or a number as false.
 func ruleLintConfigKeepsArchitecture(data []byte, required, allowed []string) []string {
 	cfg, err := decodeLintConfig(data)
 	if err != nil {
@@ -849,6 +875,9 @@ func ruleLintConfigKeepsArchitecture(data []byte, required, allowed []string) []
 	if l.Exclusions.Generated != "disable" {
 		bad(`linters.exclusions.generated is %q, want "disable": generated files are linted like any other`, l.Exclusions.Generated)
 	}
+	if v := cfg.Run.Tests; v != nil && v != true {
+		bad("run.tests is %#v, want true: golangci-lint would stop linting the test files", v)
+	}
 	for _, m := range []struct {
 		name string
 		v    any
@@ -906,7 +935,8 @@ func TestArchitecture(t *testing.T) {
 		}},
 		{"no nolint for the architecture linters", func() []string { return ruleNoLintBypass(files) }},
 		{"R-PER-06 purity", func() []string { return rulePurity(files) }},
-		{"R-CLI-04 no CLI I/O in internal", func() []string { return ruleNoCLIIO(files) }},
+		{"comments in English", func() []string { return ruleEnglishComments(files) }},
+		{"the Claude Code adapter searches no PATH", func() []string { return ruleAdapterSearchesNoPath(files) }},
 		{"R-RUN-01 no host option literals in the core", func() []string { return ruleNoHostOptionLiterals(files) }},
 		{"R-WS-08 adapters write no files", func() []string { return ruleRuntimeWritesNoFiles(files) }},
 		{"R-PER-10 no deletion or truncation", func() []string { return ruleNoDeletion(files) }},
@@ -1103,6 +1133,12 @@ func TestRuleLintConfigKeepsArchitecture(t *testing.T) {
 	ok := config(enabled+`, `+generated, noIssueOpts)
 	wantViolations(t, ruleLintConfigKeepsArchitecture(ok, required, nil), 0)
 
+	// run.tests may be absent, true, or null, which golangci-lint reads as unset
+	// (checked against 2.15.0: each keeps linting the test files).
+	for _, run := range []string{`, "run": {"relative-path-mode": "gomod"}`, `, "run": {"tests": true}`, `, "run": {"tests": null}`} {
+		wantViolations(t, ruleLintConfigKeepsArchitecture(config(enabled+`, `+generated, noIssueOpts+run), required, nil), 0)
+	}
+
 	// An entry of the allowlist may name an architecture linter, and only an
 	// entry that equals it member for member.
 	withScoped := func(entry string) []byte {
@@ -1165,6 +1201,14 @@ func TestRuleLintConfigKeepsArchitecture(t *testing.T) {
 		{"issues.new-from-patch", string(config(enabled+`, `+generated, `, "Issues": {"New-From-Patch": "a.patch"}`)), "issues.new-from-patch"},
 		{"issues.new-from-merge-base", string(config(enabled+`, `+generated, `, "issues": {"new-from-merge-base": "main"}`)), "issues.new-from-merge-base"},
 
+		// golangci-lint 2.15.0 reads a string or a number as a boolean, so "false"
+		// and 0 stop the linting of test files like false does.
+		{"run.tests is false", string(config(enabled+`, `+generated, `, "run": {"tests": false}`)), "run.tests is false"},
+		{"run.tests is the string false", string(config(enabled+`, `+generated, `, "run": {"tests": "false"}`)), `run.tests is "false"`},
+		{"run.tests is 0", string(config(enabled+`, `+generated, `, "run": {"tests": 0}`)), "run.tests is"},
+		{"run.tests is an empty string", string(config(enabled+`, `+generated, `, "run": {"tests": ""}`)), "run.tests is"},
+		{"run.tests in another case", string(config(enabled+`, `+generated, `, "Run": {"Tests": false}`)), "run.tests is false"},
+
 		{"not JSON", `{"linters": `, lintConfigFile},
 		{"empty", ``, lintConfigFile},
 		{"duplicate member", string(config(enabled+`, "enable": [], `+generated, "")), "duplicate"},
@@ -1185,6 +1229,98 @@ func TestRuleLintConfigKeepsArchitecture(t *testing.T) {
 	// required may stay out of linters.enable.
 	wantViolations(t, ruleLintConfigKeepsArchitecture(ok, []string{"depguard", "forbidigo"}, nil), 1, "does not list forbidigo")
 	wantViolations(t, ruleLintConfigKeepsArchitecture(ok, nil, nil), 0)
+}
+
+// TestArchitectureExclusionsAreTheForbidigoScope checks the package variables
+// themselves, not the rule's parameters: the allowlist holds the two path-only
+// entries that scope forbidigo, forbidigo is required, and neither a third
+// entry nor a widened one passes.
+func TestArchitectureExclusionsAreTheForbidigoScope(t *testing.T) {
+	if !slices.Contains(requiredArchitectureLinters, "forbidigo") || !slices.Contains(requiredArchitectureLinters, "depguard") {
+		t.Fatalf("requiredArchitectureLinters = %q, want depguard and forbidigo", requiredArchitectureLinters)
+	}
+	if len(architectureExclusions) != 2 {
+		t.Fatalf("architectureExclusions has %d entries, want the two entries that scope forbidigo", len(architectureExclusions))
+	}
+	entries := make([]map[string]any, len(architectureExclusions))
+	for i, text := range architectureExclusions {
+		tree, err := decodeFolded([]byte(text))
+		if err != nil {
+			t.Fatalf("entry %d: %v", i, err)
+		}
+		entry, ok := tree.(map[string]any)
+		if !ok {
+			t.Fatalf("entry %d is not a JSON object", i)
+		}
+		for name := range entry {
+			if !slices.Contains([]string{"path", "path-except", "linters"}, name) {
+				t.Errorf("entry %d has the member %q; the scope of forbidigo is selected by path only", i, name)
+			}
+		}
+		if list, ok := stringList(entry["linters"]); !ok || !slices.Equal(list, []string{"forbidigo"}) {
+			t.Errorf("entry %d linters = %v, want [forbidigo] alone", i, entry["linters"])
+		}
+		_, hasPath := entry["path"]
+		_, hasPathExcept := entry["path-except"]
+		if hasPath == hasPathExcept {
+			t.Errorf("entry %d must have exactly one of path and path-except", i)
+		}
+		entries[i] = entry
+	}
+	encode := func(v any) string {
+		text, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(text)
+	}
+	config := func(enable []string, rules ...string) []byte {
+		return []byte(`{"linters": {"default": "none", "enable": ` + encode(enable) +
+			`, "exclusions": {"generated": "disable", "rules": [` + strings.Join(rules, ", ") + `]}}}`)
+	}
+	check := func(enable []string, rules ...string) []string {
+		return ruleLintConfigKeepsArchitecture(config(enable, rules...), requiredArchitectureLinters, architectureExclusions)
+	}
+	enable := append(slices.Clone(requiredArchitectureLinters), "errcheck")
+	wantViolations(t, check(enable, architectureExclusions...), 0)
+	wantViolations(t, check(enable, architectureExclusions[1], architectureExclusions[0]), 0)
+
+	// forbidigo is required in linters.enable, like depguard.
+	wantViolations(t, check([]string{"depguard", "errcheck"}, architectureExclusions...), 1, "does not list forbidigo")
+	wantViolations(t, check([]string{"forbidigo"}, architectureExclusions...), 1, "does not list depguard")
+
+	// A third forbidigo entry, whatever it selects, is not on the list.
+	for _, extra := range []string{
+		`{"path": "^cmd/", "linters": ["forbidigo"]}`,
+		`{"path": "_test\\.go$", "linters": ["forbidigo"], "text": "os.Exit"}`,
+		`{"linters": ["forbidigo"], "source": "^\\s*os\\.Exit"}`,
+		`{"path": "^internal/engine/", "linters": ["depguard"]}`,
+		`{"path": "x", "linters": ["Forbidigo"]}`,
+	} {
+		wantViolations(t, check(enable, append(slices.Clone(architectureExclusions), extra)...), 1, "not an entry of architectureExclusions")
+	}
+
+	// A widened entry is no longer the entry on the list: another path, an extra
+	// linter, an added text or source member, and a member that selects nothing
+	// more but is not on the list.
+	for i := range entries {
+		for name, mutate := range map[string]func(map[string]any){
+			"another path":        func(m map[string]any) { m["path"] = "^internal/engine/" },
+			"another path-except": func(m map[string]any) { m["path-except"] = "^cmd/" },
+			"an extra linter":     func(m map[string]any) { m["linters"] = []any{"forbidigo", "errcheck"} },
+			"an added text":       func(m map[string]any) { m["text"] = "os.Exit" },
+			"an added source":     func(m map[string]any) { m["source"] = "^\\s*//" },
+			"no linters":          func(m map[string]any) { delete(m, "linters") },
+		} {
+			widened := maps.Clone(entries[i])
+			mutate(widened)
+			rules := slices.Clone(architectureExclusions)
+			rules[i] = encode(widened)
+			if got := check(enable, rules...); len(got) == 0 {
+				t.Errorf("entry %d with %s: no violation", i, name)
+			}
+		}
+	}
 }
 
 func TestRulePurity(t *testing.T) {
@@ -1236,48 +1372,6 @@ func TestRulePurity(t *testing.T) {
 	}
 	for _, tt := range clean {
 		wantViolations(t, rulePurity([]goFile{synth(t, tt.name, tt.src)}), 0)
-	}
-}
-
-func TestRuleNoCLIIO(t *testing.T) {
-	bad := []struct{ name, src, want string }{
-		{"internal/engine/a.go", "package engine\nimport \"flag\"", `"flag"`},
-		{"internal/engine/a.go", "package engine\nimport \"log\"", `"log"`},
-		{"internal/engine/a.go", "package engine\nimport \"os\"\nfunc f() { _ = os.Stdin }", "os.Stdin"},
-		{"internal/engine/a.go", "package engine\nimport \"os\"\nfunc f() { _ = os.Stdout }", "os.Stdout"},
-		{"internal/engine/a.go", "package engine\nimport \"os\"\nfunc f() { _ = os.Stderr }", "os.Stderr"},
-		{"internal/engine/a.go", "package engine\nimport \"os\"\nfunc f() { _ = os.Args }", "os.Args"},
-		{"internal/engine/a.go", "package engine\nimport \"os\"\nfunc f() { os.Exit(1) }", "os.Exit"},
-		{"internal/engine/a.go", "package engine\nimport \"fmt\"\nfunc f() { fmt.Print(1) }", "fmt.Print"},
-		{"internal/engine/a.go", "package engine\nimport \"fmt\"\nfunc f() { fmt.Printf(\"\") }", "fmt.Printf"},
-		{"internal/engine/a.go", "package engine\nimport \"fmt\"\nfunc f() { fmt.Println() }", "fmt.Println"},
-		{"internal/engine/a.go", "package engine\nimport \"fmt\"\nfunc f() { fmt.Scan() }", "fmt.Scan"},
-		{"internal/engine/a.go", "package engine\nimport \"fmt\"\nfunc f() { fmt.Scanf(\"\") }", "fmt.Scanf"},
-		{"internal/engine/a.go", "package engine\nimport \"fmt\"\nfunc f() { fmt.Scanln() }", "fmt.Scanln"},
-		{"internal/engine/a.go", "package engine\nimport \"fmt\"\nimport \"os\"\nfunc f() { fmt.Fprintln(os.Stderr, 1) }", "os.Stderr"},
-		{"internal/engine/a.go", "package engine\nimport \"log/slog\"\nfunc f() { slog.Info(\"\") }", "slog.Info"},
-		{"internal/engine/a.go", "package engine\nimport \"log/slog\"\nfunc f() { slog.Error(\"\") }", "slog.Error"},
-		{"internal/engine/a.go", "package engine\nimport \"log/slog\"\nfunc f() { slog.SetDefault(nil) }", "slog.SetDefault"},
-		{"internal/engine/a.go", "package engine\nimport \"log/slog\"\nfunc f() { _ = slog.Default() }", "slog.Default"},
-		{"internal/engine/a.go", "package engine\nimport l \"log/slog\"\nfunc f() { l.Warn(\"\") }", "slog.Warn"},
-		{"internal/engine/a.go", "package engine\nimport (\"context\"; \"log/slog\")\nfunc f() { slog.DebugContext(context.Background(), \"\") }", "slog.DebugContext"},
-		{"internal/engine/a.go", "package engine\nimport s \"os\"\nfunc f() { _ = s.Args }", "os.Args"},
-		{"internal/engine/a.go", "package engine\nimport . \"os\"", "dot import of os"},
-		{"internal/testutil/gitrepo/a.go", "package gitrepo\nimport \"os\"\nfunc f() { _ = os.Stdout }", "os.Stdout"},
-	}
-	for _, tt := range bad {
-		wantViolations(t, ruleNoCLIIO([]goFile{synth(t, tt.name, tt.src)}), 1, tt.want)
-	}
-
-	clean := []struct{ name, src string }{
-		{"internal/engine/a.go", "package engine\nimport (\"fmt\"; \"io\"; \"os\"; \"log/slog\"; \"errors\")\nfunc f(w io.Writer, l *slog.Logger, err error) { fmt.Fprintf(w, \"%s\", err.Error()); _ = fmt.Sprintf(\"\"); l.Info(\"x\"); l.Error(\"y\"); _ = slog.New(nil); _ = slog.LevelInfo; _ = os.Getenv(\"X\"); _ = errors.New(\"\") }"},
-		{"internal/engine/a.go", "package engine\ntype T struct{ Stdout, Stderr int }\nfunc f(t T) int { return t.Stdout + t.Stderr }"},
-		{"internal/engine/a.go", "package engine\nfunc f() { os := 1; _ = os }"},
-		{"internal/engine/a_test.go", "package engine\nimport (\"fmt\"; \"os\"; \"log\")\nfunc f() { fmt.Println(os.Args); log.Println() }"},
-		{"cmd/bellona/main.go", "package main\nimport (\"fmt\"; \"os\"; \"flag\"; \"log\")\nfunc main() { fmt.Println(os.Args); flag.Parse(); log.Println(); os.Exit(2) }"},
-	}
-	for _, tt := range clean {
-		wantViolations(t, ruleNoCLIIO([]goFile{synth(t, tt.name, tt.src)}), 0)
 	}
 }
 
@@ -1428,6 +1522,76 @@ func TestRuleNoDeletion(t *testing.T) {
 	}
 	for _, tt := range clean {
 		wantViolations(t, ruleNoDeletion([]goFile{synth(t, tt.name, tt.src)}), 0)
+	}
+}
+
+func TestRuleEnglishComments(t *testing.T) {
+	// The sources hold the non-Latin text in string literals of this file only.
+	bad := []struct{ name, src, want string }{
+		{"internal/a/a.go", "package p\n// 日本語のコメント\nvar a = 1", "a.go:2"},
+		{"internal/a/a.go", "package p\n// \u65e5\u672c\u8a9e\nvar a = 1", "'\u65e5'"},
+		{"internal/a/a.go", "package p\nvar a = 1 // правило", "'п'"},
+		{"internal/a/a_test.go", "package p\n/* 규칙 */\nvar a = 1", "a_test.go:2"},
+		{"internal/a/a.go", "package p\n// the angle θ is in radians\nvar a = 1", "'θ'"},
+		{"internal/a/a.go", "package p\n// it takes 5 \u00b5s\nvar a = 1", "'\u00b5'"},
+		{"internal/a/a.go", "package p\n// مرحبا\nvar a = 1", "Latin script"},
+		{"internal/a/a.go", "package p\n// SPEC §12 and the rule (规则) hold\nvar a = 1", "'规'"},
+		{"cmd/bellona/main.go", "// Package main は入口です。\npackage main", "main.go:1"},
+		{"tools/gen/gen.go", "package main\nfunc f() {\n\t// 開始\n}", "gen.go:3"},
+		{"a.go", "package p\n/* the first line\n   is English, the second is 日本語 */\nvar a = 1", "a.go:2"},
+		// Letters of one comment are one violation.
+		{"internal/a/a.go", "package p\n// 日本語 русский 한국어\nvar a = 1", "Latin script"},
+	}
+	for _, tt := range bad {
+		wantViolations(t, ruleEnglishComments([]goFile{synth(t, tt.name, tt.src)}), 1, tt.want)
+	}
+	// Two comments are two violations, also when they are adjacent lines.
+	wantViolations(t, ruleEnglishComments([]goFile{synth(t, "internal/a/a.go", "package p\n// 一\n// 二\nvar a = 1 // 三")}), 3)
+
+	clean := []struct{ name, src string }{
+		{"internal/a/a.go", "package p\n// SPEC \u00a712: caf\u00e9, na\u00efve, fa\u00e7ade, \u0141\u00f3d\u017a, stra\u00dfe, \u00f8re, 64 MiB, \u2264 3\nvar a = 1"},
+		{"internal/a/a.go", "package p\n// An arrow \u2192, a dash \u2014, \u201cquotes\u201d, a bullet \u2022 and a check \u2713 are no letters.\nvar a = 1"},
+		{"internal/a/a_test.go", "package p\n/* digits 0123456789 and a combining accent e\u0301 */\nvar a = 1"},
+		// A string literal is not a comment, in a test file or not.
+		{"internal/a/a.go", "package p\nvar a = \"日本語\" // plain English"},
+		{"internal/a/a_test.go", "package p\nvar a = \"русский\"\nvar b = `한국어`"},
+		{"internal/a/a.go", "package p\nvar a = 1"},
+	}
+	for _, tt := range clean {
+		wantViolations(t, ruleEnglishComments([]goFile{synth(t, tt.name, tt.src)}), 0)
+	}
+}
+
+func TestRuleAdapterSearchesNoPath(t *testing.T) {
+	bad := []struct{ name, src, want string }{
+		{"internal/runtime/claudecode/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"claude\") }", "os/exec.LookPath"},
+		{"internal/runtime/claudecode/a.go", "package p\nimport x \"os/exec\"\nvar look = x.LookPath", "os/exec.LookPath"},
+		{"internal/runtime/claudecode/a.go", "package p\nimport . \"os/exec\"", "dot import of os/exec"},
+		{"internal/runtime/claudecode/sub/a.go", "package p\nimport \"os/exec\"\nfunc f() { _, _ = exec.LookPath(\"claude\") }", "never searches PATH"},
+	}
+	for _, tt := range bad {
+		wantViolations(t, ruleAdapterSearchesNoPath([]goFile{synth(t, tt.name, tt.src)}), 1, tt.want)
+	}
+	// Two references are two violations.
+	wantViolations(t, ruleAdapterSearchesNoPath([]goFile{synth(t, "internal/runtime/claudecode/a.go",
+		"package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"a\"); exec.LookPath(\"b\") }")}), 2)
+
+	clean := []struct{ name, src string }{
+		{"internal/runtime/claudecode/a_test.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"claude\") }"},
+		{"internal/testutil/gitrepo/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"git\") }"},
+		{"internal/runtime/claudecodex/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"claude\") }"},
+		{"internal/runtime/process/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"x\") }"},
+		{"internal/engine/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"x\") }"},
+		{"cmd/bellona/main.go", "package main\nimport \"os/exec\"\nfunc main() { exec.LookPath(\"claude\") }"},
+		// A comment may mention it, and the adapter may run a command by path.
+		{"internal/runtime/claudecode/a.go", "package p\n// A caller that wants PATH resolves it with exec.LookPath first.\nvar a = 1"},
+		{"internal/runtime/claudecode/a.go", "package p\nimport \"os/exec\"\nfunc f() { _ = exec.Command(\"/usr/bin/claude\") }"},
+		// A method of another type with the same name is not exec.
+		{"internal/runtime/claudecode/a.go", "package p\ntype t struct{}\nfunc (t) LookPath(string) {}\nfunc f(x t) { x.LookPath(\"p\") }"},
+		{"internal/runtime/claudecode/a.go", "package p\nfunc f() { exec := 1; _ = exec }"},
+	}
+	for _, tt := range clean {
+		wantViolations(t, ruleAdapterSearchesNoPath([]goFile{synth(t, tt.name, tt.src)}), 0)
 	}
 }
 

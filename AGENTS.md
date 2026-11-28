@@ -69,7 +69,7 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
 | `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
-| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, that the lint configuration keeps the architecture linters in force, purity, host option literals, adapter file writes, deletion, no `//nolint` for `depguard` or `forbidigo`) |
+| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, that the lint configuration keeps the architecture linters in force, purity, host option literals, adapter file writes and `PATH` search, deletion, English comments, no `//nolint` for `depguard` or `forbidigo`) |
 | `cmd/bellona` | The command line; `version` only until M1b adds `run` |
 
 Packages import only what is listed here (each also imports the standard library):
@@ -90,7 +90,8 @@ Packages import only what is listed here (each also imports the standard library
 Three more import rules hold for the whole module, as `depguard` rules in `.golangci.json`: only `internal/engine`
 imports `internal/storage` (`storage-importers`), only `_test.go` files import `internal/testutil/...` and
 `internal/runtime/fake` (`test-only`), and `internal/agent` and `internal/runtime/fake` import neither `os/exec` nor
-`syscall` (`starts-no-process`).
+`syscall` (`starts-no-process`). A fourth, `no-cli-io`, keeps `flag` and `log` out of the non-test files under
+`internal/` (R-CLI-04, below).
 
 The `depguard` rules of `.golangci.json` hold the authoritative matrix: one rule per package, named after its
 directory, in the fixed shape
@@ -106,7 +107,8 @@ engine, and a pure package that depends on an impure one.
   `no-json-v1` of `.golangci.json` enforce the imports, and `internal/archtest` rejects a `require` in `go.mod`.
   Write documentation, comments and messages in English; `gosmopolitan` rejects string literals in non-Latin scripts and `time.Local` in non-test
   code, `asciicheck` rejects non-ASCII identifiers, `bidichk` rejects bidirectional control characters and
-  `misspell` checks the spelling.
+  `misspell` checks the spelling, and `internal/archtest` rejects a comment, in a test file too, that holds a letter
+  outside the Latin script (accented Latin letters, `§` and arrows are fine).
 - Contracts follow the strict JSON conventions: decode and encode them with `internal/strictjson`; a member is
   optional if and only if its tag has `omitzero`; JSON `null` is never valid; a value that is unset or not
   measured is an absent member, never zero.
@@ -121,7 +123,19 @@ engine, and a pure package that depends on an impure one.
 - Tests never run the real Claude Code CLI. They use `internal/testutil/claudestub`, which the test binary becomes
   through its `TestMain`. The only real-CLI test, `TestRealClaudeCode`, is skipped unless `BELLONA_REAL_CLAUDE=1`,
   and only the maintainer runs it.
-- Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in.
+- The Claude Code adapter has no default executable: it runs only the absolute path it is given and never searches
+  `PATH`, so that a caller that forgot to name one cannot reach whatever `claude` is on the search path.
+  `internal/archtest` rejects `exec.LookPath` in the non-test files of `internal/runtime/claudecode`.
+- Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in (R-CLI-04). `forbidigo` rejects, in
+  the non-test files under `internal/`, `os.Stdin`, `os.Stdout`, `os.Stderr`, `os.Args` and `os.Exit`, `fmt.Print`,
+  `fmt.Printf`, `fmt.Println`, `fmt.Scan`, `fmt.Scanf` and `fmt.Scanln`, and the global functions of `log/slog`
+  (`Default`, `SetDefault`, `Debug`, `Info`, `Warn`, `Error`, `Log`, `LogAttrs` and their `Context` forms). It reads types
+  (`analyze-types`), so a renamed import, a function value and the use of a dot import are found, and a struct field
+  named `Stdout` or a method of `*slog.Logger` is not. The `depguard` rule `no-cli-io` rejects the imports of `flag` and
+  `log`, and `staticcheck` check ST1001 rejects every dot import, which would hide a reference from `forbidigo` (it skips
+  test files and files with a generated-code header; `forbidigo` still finds the use of a banned name there).
+  `forbidigo` is reserved for this scope: golangci-lint scopes a linter only through exclusion rules, so a rule that
+  needs another scope stays in `internal/archtest`.
 - The transition tables in `internal/fsm` must equal the tables in `SPEC.md`. A change needs a `SPEC.md` edit, a
   `WorkflowVersion` bump and a new digest golden value.
 - The `AgentRuntime` contract in `internal/agent` is frozen. A change to it updates the fake runtime and every
@@ -135,15 +149,25 @@ engine, and a pure package that depends on an impure one.
   - A `//nolint` never names `depguard`, `forbidigo` or `all`, and is never bare (`internal/archtest` rejects it): an
     architecture rule changes only through `.golangci.json`.
   - `.golangci.json` does not switch the architecture linters off either, and `internal/archtest` fails when it does:
-    `linters.enable` lacks `depguard`, or `linters.disable` lists an architecture linter; a `linters.exclusions.rules`
-    entry has no `linters` list (it would exclude every linter for its match) or names an architecture linter without
-    being, member for member, an entry of `architectureExclusions` in `internal/archtest/arch_test.go` (each entry needs
-    a reason, recorded here); `linters.exclusions.paths`, `paths-except` or `presets` is set, or
-    `linters.exclusions.generated` is not `disable`; `issues.new`, `issues.new-from-rev`, `issues.new-from-patch` or
-    `issues.new-from-merge-base` is set (they hide findings on unchanged lines). golangci-lint folds the case of every
-    member name, including the names of `depguard` rules, so `internal/archtest` lower-cases them too and rejects two
-    members that differ in case only; a spelling that golangci-lint does not know (`en-able`, `listmode`) stays unknown
-    there (`golangci-lint config verify` rejects it).
+    `linters.enable` lacks `depguard` or `forbidigo`, or `linters.disable` lists an architecture linter; a
+    `linters.exclusions.rules` entry has no `linters` list (it would exclude every linter for its match) or names an
+    architecture linter without being, member for member, an entry of `architectureExclusions` in
+    `internal/archtest/arch_test.go` (each entry needs a reason, recorded here); `linters.exclusions.paths`,
+    `paths-except` or `presets` is set, or `linters.exclusions.generated` is not `disable`; `issues.new`,
+    `issues.new-from-rev`, `issues.new-from-patch` or `issues.new-from-merge-base` is set (they hide findings on
+    unchanged lines); `run.tests` is set to anything but `true` (golangci-lint would stop linting the test files, which
+    the module-wide `depguard` rules cover, and it reads `"false"` and `0` like `false`). golangci-lint folds the case
+    of every member name, including the names of `depguard` rules, so `internal/archtest` lower-cases them too and
+    rejects two members that differ in case only; a spelling that golangci-lint does not know (`en-able`, `listmode`)
+    stays unknown there (`golangci-lint config verify` rejects it).
+  - `forbidigo` has no scope of its own, so two exclusion rules give it one, and they are the two entries of
+    `architectureExclusions`: `{"path-except": "^internal/", "linters": ["forbidigo"]}` (`cmd/` and every file outside
+    `internal/` may do command-line I/O) and `{"path": "_test\\.go$", "linters": ["forbidigo"]}` (tests may too). They
+    select by path only: a `text` or `source` selector would let a reworded line escape, and a third entry or a widened
+    one is rejected. Every `forbidigo` pattern therefore shares the scope of the non-test files under `internal/`. The
+    patterns are anchored (`^...$`) and each names its package (`pkg`), so that a local variable named `os` is not the
+    package; `analyze-types` is on so that a renamed import, a function value and the use of a dot import resolve to
+    the package.
   - `depguard` patterns are anchored: an entry for a package ends in `$` (exact) or is written as both `<pkg>$` and
     `<pkg>/` (the package and its subtree), because a bare prefix also matches look-alikes such as
     `internal/storagex` and `encoding/json` without `$` would ban `encoding/json/v2`. A `files` glob is `$all` or

@@ -11,6 +11,7 @@
       "depguard",
       "errcheck",
       "errorlint",
+      "forbidigo",
       "gocritic",
       "gosec",
       "gosmopolitan",
@@ -394,8 +395,44 @@
               "github.com/shutx-net/bellona/internal/fsm$",
               "github.com/shutx-net/bellona/internal/version$"
             ]
+          },
+          "no-cli-io": {
+            "files": [
+              "${base-path}/internal/**",
+              "!$test"
+            ],
+            "deny": [
+              {
+                "pkg": "flag$",
+                "desc": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+              },
+              {
+                "pkg": "log$",
+                "desc": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+              }
+            ]
           }
         }
+      },
+      "forbidigo": {
+        "analyze-types": true,
+        "forbid": [
+          {
+            "pattern": "^os\\.(Stdin|Stdout|Stderr|Args|Exit)$",
+            "pkg": "^os$",
+            "msg": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+          },
+          {
+            "pattern": "^fmt\\.(Print|Printf|Println|Scan|Scanf|Scanln)$",
+            "pkg": "^fmt$",
+            "msg": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+          },
+          {
+            "pattern": "^slog\\.(Default|SetDefault|Debug|Info|Warn|Error|Log|LogAttrs|DebugContext|InfoContext|WarnContext|ErrorContext)$",
+            "pkg": "^log/slog$",
+            "msg": "internal packages do no command-line I/O; cmd/ passes readers, writers and loggers in (R-CLI-04)"
+          }
+        ]
       }
     },
     "exclusions": {
@@ -421,6 +458,18 @@
             "errcheck"
           ],
           "source": "^\\s*(mustReject|mustRejectEvent|requireRefusal|refuseCreate)\\("
+        },
+        {
+          "path-except": "^internal/",
+          "linters": [
+            "forbidigo"
+          ]
+        },
+        {
+          "path": "_test\\.go$",
+          "linters": [
+            "forbidigo"
+          ]
         }
       ]
     }
