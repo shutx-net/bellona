@@ -582,7 +582,7 @@ func TestE2ETurnTimeoutStopsTheProcessGroupInStages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // the file is only probed for its lock; a close error loses nothing
 	if !lockHeld(t, f) {
 		t.Fatal("the child of the stub does not hold its lock")
 	}

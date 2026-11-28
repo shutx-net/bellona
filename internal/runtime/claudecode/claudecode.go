@@ -453,7 +453,7 @@ func (s *outputSink) Write(p []byte) (int, error) {
 		}
 	}
 	if s.split != nil {
-		s.split.Write(p)
+		s.split.Write(p) //nolint:errcheck // the splitter's Write never fails (see lineSplitter.Write); the raw bytes already reached the log sink
 	}
 	return len(p), nil
 }

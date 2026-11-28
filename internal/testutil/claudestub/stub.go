@@ -500,15 +500,15 @@ type stub struct {
 func runStub(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	opts, err := parseArgs(args)
 	if err != nil {
-		fmt.Fprintf(stderr, "Error: %v\n", err)
+		fmt.Fprintf(stderr, "Error: %v\n", err) //nolint:errcheck // the stub reports through its exit code and its stderr; a failed diagnostic write surfaces as a failed assertion in the test that reads it
 		return 1
 	}
 	if opts.version {
-		io.WriteString(stdout, Version+" (Claude Code)\n")
+		io.WriteString(stdout, Version+" (Claude Code)\n") //nolint:errcheck // a failed write surfaces as a failed assertion in the test that reads the stub's output
 		return 0
 	}
 	if err := opts.checkAgentForm(); err != nil {
-		fmt.Fprintf(stderr, "Error: %v\n", err)
+		fmt.Fprintf(stderr, "Error: %v\n", err) //nolint:errcheck // the stub reports through its exit code and its stderr; a failed diagnostic write surfaces as a failed assertion in the test that reads it
 		return 1
 	}
 
@@ -539,7 +539,7 @@ func runStub(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	sc, err := parseDirective(prompt)
 	if err != nil {
-		fmt.Fprintf(stderr, "stub: %v\n", err)
+		fmt.Fprintf(stderr, "stub: %v\n", err) //nolint:errcheck // the stub reports through its exit code and its stderr; a failed diagnostic write surfaces as a failed assertion in the test that reads it
 		return 2
 	}
 	s.sc = sc
@@ -575,7 +575,7 @@ func newUUID() string {
 }
 
 // note writes a line to standard error, the stub's channel for the tests.
-func (s *stub) note(line string) { io.WriteString(s.stderr, line+"\n") }
+func (s *stub) note(line string) { io.WriteString(s.stderr, line+"\n") } //nolint:errcheck // a failed write surfaces as a failed assertion in the test that reads the stub's stderr
 
 // fail ends the run with the stub's own failure.
 func (s *stub) fail(code int, format string, args ...any) outcome {
@@ -765,7 +765,7 @@ func (s *stub) spawnChild() outcome {
 		return s.fail(2, "the child did not report that it holds the lock: %v", handshake)
 	}
 	s.childPID = cmd.Process.Pid
-	go cmd.Wait() // reaps the child when it ends while the stub still runs
+	go cmd.Wait() //nolint:errcheck // reaps the child when it ends while the stub still runs
 	return proceed
 }
 

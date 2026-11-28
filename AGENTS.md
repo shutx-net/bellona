@@ -13,7 +13,8 @@ standard library only.
 
 ## Environment
 
-Go, Git and Python come from `flake.nix`, and `GOTOOLCHAIN=local` keeps Go from downloading another toolchain.
+Go, Git, Python, golangci-lint and govulncheck come from `flake.nix`, and `GOTOOLCHAIN=local` keeps Go from
+downloading another toolchain.
 Run every command through the dev shell:
 
 ```sh
@@ -30,6 +31,9 @@ nix develop --command bash -c 'test -z "$(gofmt -l .)"'              # formattin
 nix develop --command go vet ./...
 nix develop --command go test -race ./...                            # add -short to skip the tests that run the Go toolchain
 nix develop --command python3 docs/tools/gen_index.py SPEC.md --check-only
+nix develop --command golangci-lint config verify                    # the configuration is valid
+nix develop --command golangci-lint run ./...                        # lint; the tree must report 0 issues
+nix develop --command govulncheck ./...                              # known vulnerabilities in the code that is called; needs network access to vuln.go.dev
 nix develop --command go build ./cmd/bellona                         # writes ./bellona, which Git ignores
 nix develop --command env BELLONA_REAL_CLAUDE=1 go test -run TestRealClaudeCode -v ./internal/engine/   # the real CLI: not run in CI, only the maintainer runs it
 ```
@@ -89,7 +93,9 @@ update it deliberately; the test fails for a package that is not listed.
 ## Rules
 
 - Standard library only: no third-party module, and no `encoding/json` v1. Write documentation, comments and
-  messages in English.
+  messages in English; `gosmopolitan` rejects string literals in non-Latin scripts and `time.Local` in non-test
+  code, `asciicheck` rejects non-ASCII identifiers, `bidichk` rejects bidirectional control characters and
+  `misspell` checks the spelling.
 - Contracts follow the strict JSON conventions: decode and encode them with `internal/strictjson`; a member is
   optional if and only if its tag has `omitzero`; JSON `null` is never valid; a value that is unset or not
   measured is an absent member, never zero.
@@ -98,7 +104,9 @@ update it deliberately; the test fails for a package that is not listed.
   those logs through the writers that the loop hands out, and nothing reads them back to rebuild state. The reducer is
   pure: no clock, no randomness, no I/O.
 - Bellona never deletes Run files on its own.
-- Tests use `t.TempDir()` as the state root and never touch the user's real state or Git configuration.
+- Tests use `t.TempDir()` as the state root and never touch the user's real state or Git configuration;
+  `usetesting` rejects `os.MkdirTemp`, `os.CreateTemp` with an empty directory, `os.TempDir`, `os.Setenv` and
+  `os.Chdir` in tests.
 - Tests never run the real Claude Code CLI. They use `internal/testutil/claudestub`, which the test binary becomes
   through its `TestMain`. The only real-CLI test, `TestRealClaudeCode`, is skipped unless `BELLONA_REAL_CLAUDE=1`,
   and only the maintainer runs it.
@@ -108,6 +116,29 @@ update it deliberately; the test fails for a package that is not listed.
 - The `AgentRuntime` contract in `internal/agent` is frozen. A change to it updates the fake runtime and every
   adapter in the same change, and `SPEC.md` §11 with it.
 - Scope follows the milestones of `SPEC.md` §18 and Appendix A; do not build ahead of the current milestone.
+- Lint: the configuration is `.golangci.json` (golangci-lint v2; JSON like the project's other configuration, and
+  its paths are relative to the module root). Only the linters it enables run (`default` is `none`). JSON has no
+  comments, so the reason for every configuration-level choice is recorded here.
+  - A suppression is `//nolint:<linter> // <reason>` on the reported line. `nolintlint` rejects a directive that
+    names no linter, gives no reason or suppresses nothing. Fix the code instead where behaviour does not change.
+  - `gosec` rule G104 is off: `errcheck` owns unchecked errors.
+  - `gosec` is off for `_test.go` files and `internal/testutil`: they hold code that only tests run (fixtures under
+    `t.TempDir()`, helper processes).
+  - `gosmopolitan` is off for `_test.go` files: tests use non-Latin text and `time.Local` as data.
+  - `errcheck` ignores the assertion helpers `mustReject`, `mustRejectEvent`, `requireRefusal` and `refuseCreate`
+    (matched by source line, because `errcheck` cannot name a plain function call) and `(*run).reject` of
+    `internal/projection`: they fail the test themselves and return the error for callers that inspect it.
+  - `staticcheck` runs every check except `ST1000`, `ST1003`, `ST1016`, `ST1020`, `ST1021` and `ST1022` (package
+    comments, naming, receiver names and the form of doc comments), which golangci-lint's own default leaves off,
+    and `QF1001` (De Morgan rewrites are taste).
+  - `govet` runs every analyzer except `fieldalignment` (it would reorder contract struct fields and with them the
+    JSON member order) and `shadow` (idiomatic `err` shadowing).
+  - Generated files are linted like any other (`exclusions.generated` is `disable`): golangci-lint would otherwise
+    skip every file whose header says "Code generated ... DO NOT EDIT.", and the module has no generated code.
+  - golangci-lint sees only the files of the current (linux) build, so a file excluded by a build constraint is not
+    linted. The module has none, and `internal/archtest` still parses every file.
+  - The issue caps are off (`max-issues-per-linter` and `max-same-issues` are 0), so a run reports every finding,
+    and `exclusions.warn-unused` reports an exclusion rule that no longer matches anything.
 
 ## Contract versions
 

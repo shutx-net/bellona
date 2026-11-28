@@ -11,7 +11,7 @@
     {
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
-          packages = [ pkgs.go pkgs.git pkgs.python3 ];
+          packages = [ pkgs.go pkgs.git pkgs.python3 pkgs.golangci-lint pkgs.govulncheck ];
           GOTOOLCHAIN = "local";
         };
       });

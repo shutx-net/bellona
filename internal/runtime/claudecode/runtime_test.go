@@ -76,7 +76,7 @@ func versionProbe(argv0 string, args []string) (int, bool) {
 		fmt.Fprintln(os.Stderr, "boom")
 		return 3, true
 	case probeGarbage:
-		fmt.Fprintln(os.Stdout, "hello there, this is not a version")
+		fmt.Fprintln(os.Stdout, "hello there, this is not a version") //nolint:errcheck // a failed write surfaces as a failed assertion in the test that reads the probe's output
 		return 0, true
 	case probeEmpty:
 		return 0, true
@@ -279,7 +279,7 @@ func (r *run) cleanup() {
 	}
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
-	r.ex.Cancel(gone)
+	r.ex.Cancel(gone) //nolint:errcheck // the cancelled context bounds only the wait, so Cancel returns ctx.Err(); the stop goes on, and the test observes the outcome
 	ctx, stop := context.WithTimeout(context.Background(), safety)
 	defer stop()
 	for {
@@ -464,7 +464,7 @@ func lockFree(t testing.TB, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // the file is only probed for its lock; a close error loses nothing
 	got := make(chan error, 1)
 	go func() { got <- syscall.Flock(int(f.Fd()), syscall.LOCK_EX) }()
 	select {
@@ -1107,7 +1107,9 @@ func TestACanaryThatIsSetButNotNamedDoesNotReachTheHost(t *testing.T) {
 	var names []string
 	for _, n := range raw {
 		var s string
-		json.Unmarshal(n, &s)
+		if err := json.Unmarshal(n, &s); err != nil {
+			t.Fatal(err)
+		}
 		names = append(names, s)
 	}
 	if !slices.Contains(names, "BELLONA_TEST_CANARY_NAMED") {
@@ -1255,7 +1257,7 @@ func TestStartRefusesWhatItMustNotLaunch(t *testing.T) {
 			if ex != nil {
 				gone, cancel := context.WithCancel(context.Background())
 				cancel()
-				ex.Cancel(gone)
+				ex.Cancel(gone) //nolint:errcheck // cleanup of an execution that Start should not have returned; the cancelled context bounds only the wait, so Cancel returns ctx.Err()
 			}
 			continue
 		}
@@ -1536,8 +1538,8 @@ func TestTheFirstStopCauseWins(t *testing.T) {
 
 	gone, cancel := context.WithCancel(context.Background())
 	cancel()
-	r.ex.Cancel(gone)
-	h.nextGrace() // the interrupt has been sent
+	r.ex.Cancel(gone) //nolint:errcheck // the cancelled context bounds only the wait, so Cancel returns ctx.Err(); the stop goes on, and the test observes the outcome
+	h.nextGrace()     // the interrupt has been sent
 	h.stderr.waitFor(t, claudestub.IgnoredInterruptLine)
 	// The Turn timeout expires while the cancellation is being carried out. The
 	// same advance ends the first grace period, so the process group is terminated.
@@ -1664,7 +1666,7 @@ func TestNoTimeoutIsArmedWhenNoneIsSet(t *testing.T) {
 		t.Fatal("the process was stopped without a timeout")
 	default:
 	}
-	r.ex.Cancel(context.Background())
+	r.ex.Cancel(context.Background()) //nolint:errcheck // the test observes the outcome through r.wait()
 	res := r.wait()
 	if res.Stop != domain.StopCauseCancelled {
 		t.Errorf("stop = %q", res.Stop)
@@ -1676,7 +1678,7 @@ func TestTheStopStagesAreReportedAsEventsInOrder(t *testing.T) {
 	r := h.start(h.request(claudestub.Scenario{LingerAfterResult: true}))
 	r.waitEvent(agent.EventResult)
 	h.stderr.waitFor(t, claudestub.LingeringAfterResultLine)
-	r.ex.Cancel(context.Background())
+	r.ex.Cancel(context.Background()) //nolint:errcheck // the test observes the outcome through r.wait()
 	res := r.wait()
 	stages := r.eventsOf(agent.EventStopStage)
 	if len(stages) != len(res.Stages) || len(stages) == 0 {

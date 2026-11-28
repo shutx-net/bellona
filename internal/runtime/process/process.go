@@ -183,7 +183,7 @@ func Start(s Spec) (*Process, error) {
 	var pipes []*os.File
 	closePipes := func() {
 		for _, f := range pipes {
-			f.Close()
+			f.Close() //nolint:errcheck // closing a pipe end on a failure path; the original error is returned and a close error changes nothing
 		}
 	}
 	pipe := func() (r, w *os.File, err error) {
@@ -209,7 +209,7 @@ func Start(s Spec) (*Process, error) {
 		return nil, fmt.Errorf("process: create the error pipe: %w", err)
 	}
 
-	cmd := exec.Command(s.Path, s.Args...)
+	cmd := exec.Command(s.Path, s.Args...) //nolint:gosec // running the caller's command is the purpose of the supervisor (SPEC section 11.2)
 	cmd.Dir = s.Dir
 	// A nil Env would inherit the caller's environment, so pass an empty one.
 	cmd.Env = append([]string{}, s.Env...)
@@ -222,9 +222,9 @@ func Start(s Spec) (*Process, error) {
 		return nil, fmt.Errorf("process: start %s: %w", s.Path, err)
 	}
 	// The command has its own copies now.
-	stdinR.Close()
-	stdoutW.Close()
-	stderrW.Close()
+	stdinR.Close()  //nolint:errcheck // the command holds its own copy of this pipe end; a close error changes nothing
+	stdoutW.Close() //nolint:errcheck // the command holds its own copy of this pipe end; a close error changes nothing
+	stderrW.Close() //nolint:errcheck // the command holds its own copy of this pipe end; a close error changes nothing
 
 	p := &Process{
 		spec:      s,
@@ -382,7 +382,7 @@ func (p *Process) supervise() {
 
 	// The writer of the input may still be blocked on a command that never read
 	// it. Closing its end ends that.
-	p.stdin.Close()
+	p.stdin.Close() //nolint:errcheck // closing the end only ends a write that may be blocked; a close error changes nothing
 	<-p.stdinDone
 
 	p.mu.Lock()
@@ -423,7 +423,7 @@ func (p *Process) killRemains() {
 		if n, ok := groupMembers(p.pid); !ok || n == 0 {
 			return
 		}
-		syscall.Kill(-p.pid, syscall.SIGKILL)
+		syscall.Kill(-p.pid, syscall.SIGKILL) //nolint:errcheck // best effort: the group may be gone already (ESRCH)
 	}
 }
 
@@ -443,14 +443,14 @@ func (p *Process) awaitOutput() (held bool) {
 		case <-copied:
 		case <-p.clock.After(p.spec.Grace):
 			// Closing a read end ends a Read that is blocked on it.
-			p.stdout.Close()
-			p.stderr.Close()
+			p.stdout.Close() //nolint:errcheck // closing the read end only ends a blocked read; a close error changes nothing
+			p.stderr.Close() //nolint:errcheck // closing the read end only ends a blocked read; a close error changes nothing
 			held = true
 			<-copied
 		}
 	}
-	p.stdout.Close()
-	p.stderr.Close()
+	p.stdout.Close() //nolint:errcheck // closing the read end only ends a blocked read; a close error changes nothing
+	p.stderr.Close() //nolint:errcheck // closing the read end only ends a blocked read; a close error changes nothing
 	return held
 }
 
@@ -459,9 +459,9 @@ func (p *Process) awaitOutput() (held bool) {
 func (p *Process) writeStdin(data []byte) {
 	defer close(p.stdinDone)
 	if len(data) > 0 {
-		p.stdin.Write(data)
+		p.stdin.Write(data) //nolint:errcheck // the command may exit without reading its input, and a write failure such as EPIPE is not a supervision error
 	}
-	p.stdin.Close()
+	p.stdin.Close() //nolint:errcheck // closing the end only ends a write that may be blocked; a close error changes nothing
 }
 
 // drain copies r to w until end of file or until r is closed. It keeps reading
@@ -506,7 +506,7 @@ func waitExit(pid int) {
 	var info [16]uint64
 	for {
 		_, _, errno := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid),
-			uintptr(unsafe.Pointer(&info[0])), syscall.WEXITED|syscall.WNOWAIT, 0, 0)
+			uintptr(unsafe.Pointer(&info[0])), syscall.WEXITED|syscall.WNOWAIT, 0, 0) //nolint:gosec // syscall has no waitid wrapper; the pointer is to a local buffer that the kernel fills during the call
 		if errno != syscall.EINTR {
 			return
 		}
@@ -533,10 +533,10 @@ func leaderEnded(pid int) bool {
 	var info [16]uint64
 	for {
 		_, _, errno := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid),
-			uintptr(unsafe.Pointer(&info[0])), syscall.WEXITED|syscall.WNOHANG|syscall.WNOWAIT, 0, 0)
+			uintptr(unsafe.Pointer(&info[0])), syscall.WEXITED|syscall.WNOHANG|syscall.WNOWAIT, 0, 0) //nolint:gosec // syscall has no waitid wrapper; the pointer is to a local buffer that the kernel fills during the call
 		switch errno {
 		case 0:
-			return *(*int32)(unsafe.Add(unsafe.Pointer(&info[0]), siginfoPIDOffset)) != 0
+			return *(*int32)(unsafe.Add(unsafe.Pointer(&info[0]), siginfoPIDOffset)) != 0 //nolint:gosec // reads si_pid from the local buffer that waitid filled; the offset lies within the 128 byte buffer
 		case syscall.EINTR:
 		case syscall.ECHILD:
 			return true
@@ -558,7 +558,7 @@ func groupMembers(pgid int) (live int, known bool) {
 	if err != nil {
 		return 0, false
 	}
-	defer dir.Close()
+	defer dir.Close() //nolint:errcheck // read-only /proc directory; a close error loses nothing
 	names, err := dir.Readdirnames(-1)
 	if err != nil && len(names) == 0 {
 		return 0, false
@@ -623,7 +623,7 @@ func hasOtherThreads(pid int) bool {
 	if err != nil {
 		return false
 	}
-	defer dir.Close()
+	defer dir.Close() //nolint:errcheck // read-only /proc directory; a close error loses nothing
 	names, _ := dir.Readdirnames(-1)
 	for _, name := range names {
 		if name != strconv.Itoa(pid) {

@@ -51,7 +51,7 @@ func TestMain(m *testing.M) {
 // The child modes
 // ---------------------------------------------------------------------------
 
-func say(format string, args ...any) { fmt.Fprintf(os.Stdout, format+"\n", args...) }
+func say(format string, args ...any) { fmt.Fprintf(os.Stdout, format+"\n", args...) } //nolint:errcheck // a failed write surfaces as a failed assertion in the test that compares the child's output
 
 // linger blocks until the lifetime ends and returns the exit code of a child
 // that nobody stopped.
@@ -68,11 +68,11 @@ func runChild(args []string) int {
 	switch mode {
 	case "exit":
 		n, _ := strconv.Atoi(rest[0])
-		fmt.Fprint(os.Stdout, "out")
+		fmt.Fprint(os.Stdout, "out") //nolint:errcheck // a failed write surfaces as a failed assertion in the test that compares the child's output
 		fmt.Fprint(os.Stderr, "err")
 		return n
 	case "echo-stdin":
-		io.Copy(os.Stdout, os.Stdin)
+		io.Copy(os.Stdout, os.Stdin) //nolint:errcheck // a failed copy surfaces as a failed assertion in the test that compares the echoed bytes
 		return 0
 	case "env":
 		names := []string{}
@@ -281,7 +281,7 @@ func (h *harness) reap() {
 	select {
 	case <-h.proc.Exited():
 	default:
-		syscall.Kill(-h.proc.PID(), syscall.SIGKILL)
+		syscall.Kill(-h.proc.PID(), syscall.SIGKILL) //nolint:errcheck // cleanup: the group may be gone already (ESRCH)
 	}
 	select {
 	case <-h.proc.Done():
@@ -349,7 +349,7 @@ func lockHeld(t *testing.T, path string) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer f.Close() //nolint:errcheck // the file is only probed for its lock; a close error loses nothing
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	switch {
 	case err == nil:
@@ -441,7 +441,7 @@ func TestTheLeaderStartsAProcessGroupOfItsOwn(t *testing.T) {
 	if own := syscall.Getpgrp(); pgid == own {
 		t.Errorf("the child shares the test's process group %d", own)
 	}
-	syscall.Kill(-h.proc.PID(), syscall.SIGKILL)
+	syscall.Kill(-h.proc.PID(), syscall.SIGKILL) //nolint:errcheck // the test asserts the SIGKILL exit through h.wait()
 	if exit := h.wait(); exit.Signal != syscall.SIGKILL || exit.Code != -1 {
 		t.Errorf("exit = %+v, want SIGKILL and code -1", exit)
 	}
@@ -587,7 +587,7 @@ func TestTheProcessGroupIsGoneAfterWait(t *testing.T) {
 // a child of this test before it is signalled.
 func killEscaped(pid int) {
 	if cmdline, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline"); err == nil && bytes.Contains(cmdline, []byte(childName)) {
-		syscall.Kill(pid, syscall.SIGKILL)
+		syscall.Kill(pid, syscall.SIGKILL) //nolint:errcheck // cleanup: the process may be gone already (ESRCH)
 	}
 }
 
@@ -805,7 +805,7 @@ func TestStopOnALeaderThatEndedButWasNotObservedSendsNoSignal(t *testing.T) {
 			// The unreaped leader keeps the group ID from being reused, so the
 			// group can be addressed safely; it matters only if the test failed
 			// before the child ended.
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck // cleanup: the group may be gone already (ESRCH)
 			reap()
 		}
 	})

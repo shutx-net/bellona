@@ -255,7 +255,7 @@ func TestRowsReturnsCopies(t *testing.T) {
 		// A row returned by a check is a copy too.
 		if row, err := fsm.CheckRun(domain.RunStateCreated, domain.RunStateStrategySelection, domain.EventRunPrepared, ""); err == nil {
 			row.From.States[0] = "Changed"
-			row.Condition = "changed"
+			row.Condition = "changed" //nolint:govet // modifies the returned copy on purpose; the test checks that the tables did not change
 		}
 	}
 	if fsm.Digest() != before {

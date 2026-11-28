@@ -1341,6 +1341,7 @@ bellona/
 ├── schemas/                  # (later) JSON Schema descriptors, if any
 ├── evals/                    # Evaluation tasks
 ├── docs/tools/               # Generator of the requirements index
+├── .golangci.json            # golangci-lint configuration
 ├── AGENTS.md
 ├── flake.nix
 ├── go.mod
@@ -1379,7 +1380,7 @@ Maximize use of the Go standard library and target zero third-party Go module de
 - Signals and processes: `os/exec`, `os/signal`, `context`, and necessary Linux-specific handling.
 - Embedded role definitions: `embed` if needed.
 
-Consider third-party libraries individually only when actual requirements arise that are difficult to satisfy maintainably or correctly using the standard library alone. Zero Go module dependencies is distinct from runtime dependencies such as Git, Claude Code, Codex, and project-specific verification commands.
+Consider third-party libraries individually only when actual requirements arise that are difficult to satisfy maintainably or correctly using the standard library alone. Zero Go module dependencies is distinct from runtime dependencies such as Git, Claude Code, Codex, and project-specific verification commands. Development tools such as golangci-lint and govulncheck, which the Nix flake and CI provide, are not module dependencies either.
 
 ## 18. Implementation roadmap
 

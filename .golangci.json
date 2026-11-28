@@ -1,0 +1,108 @@
+{
+  "version": "2",
+  "run": {
+    "relative-path-mode": "gomod"
+  },
+  "linters": {
+    "default": "none",
+    "enable": [
+      "asciicheck",
+      "bidichk",
+      "errcheck",
+      "errorlint",
+      "gocritic",
+      "gosec",
+      "gosmopolitan",
+      "govet",
+      "ineffassign",
+      "misspell",
+      "nilerr",
+      "nolintlint",
+      "staticcheck",
+      "unconvert",
+      "unused",
+      "usetesting"
+    ],
+    "settings": {
+      "errcheck": {
+        "exclude-functions": [
+          "(*github.com/shutx-net/bellona/internal/projection.run).reject"
+        ]
+      },
+      "gosec": {
+        "excludes": [
+          "G104"
+        ]
+      },
+      "gosmopolitan": {
+        "watch-for-scripts": [
+          "Arabic",
+          "Cyrillic",
+          "Devanagari",
+          "Han",
+          "Hangul",
+          "Hebrew",
+          "Hiragana",
+          "Katakana",
+          "Thai"
+        ]
+      },
+      "govet": {
+        "enable-all": true,
+        "disable": [
+          "fieldalignment",
+          "shadow"
+        ]
+      },
+      "nolintlint": {
+        "require-explanation": true,
+        "require-specific": true
+      },
+      "staticcheck": {
+        "checks": [
+          "all",
+          "-ST1000",
+          "-ST1003",
+          "-ST1016",
+          "-ST1020",
+          "-ST1021",
+          "-ST1022",
+          "-QF1001"
+        ]
+      },
+      "usetesting": {
+        "os-temp-dir": true
+      }
+    },
+    "exclusions": {
+      "generated": "disable",
+      "warn-unused": true,
+      "rules": [
+        {
+          "path": "_test\\.go$",
+          "linters": [
+            "gosec",
+            "gosmopolitan"
+          ]
+        },
+        {
+          "path": "^internal/testutil/",
+          "linters": [
+            "gosec"
+          ]
+        },
+        {
+          "path": "_test\\.go$",
+          "linters": [
+            "errcheck"
+          ],
+          "source": "^\\s*(mustReject|mustRejectEvent|requireRefusal|refuseCreate)\\("
+        }
+      ]
+    }
+  },
+  "issues": {
+    "max-issues-per-linter": 0,
+    "max-same-issues": 0
+  }
+}

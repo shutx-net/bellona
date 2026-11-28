@@ -130,9 +130,9 @@ func mustReject(tb testing.TB, s State, p domain.Payload, sentinel error) error 
 func mustRejectEvent(tb testing.TB, s State, e domain.Event, sentinel error) error {
 	tb.Helper()
 	other := fsm.ErrIllegalTransition
-	if sentinel == fsm.ErrIllegalTransition {
+	if sentinel == fsm.ErrIllegalTransition { //nolint:errorlint // compares two sentinel values, not a returned error
 		other = ErrInvalidEvent
-	} else if sentinel != ErrInvalidEvent {
+	} else if sentinel != ErrInvalidEvent { //nolint:errorlint // compares two sentinel values, not a returned error
 		tb.Fatalf("mustReject: %v is not one of the two sentinels", sentinel)
 	}
 	before := canon(tb, s)
