@@ -69,7 +69,7 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
 | `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
-| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the dependency matrix, purity, host option literals, adapter file writes, deletion, no `//nolint` for `depguard` or `forbidigo`) |
+| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, that the lint configuration keeps the architecture linters in force, purity, host option literals, adapter file writes, deletion, no `//nolint` for `depguard` or `forbidigo`) |
 | `cmd/bellona` | The command line; `version` only until M1b adds `run` |
 
 Packages import only what is listed here (each also imports the standard library):
@@ -92,8 +92,13 @@ imports `internal/storage` (`storage-importers`), only `_test.go` files import `
 `internal/runtime/fake` (`test-only`), and `internal/agent` and `internal/runtime/fake` import neither `os/exec` nor
 `syscall` (`starts-no-process`).
 
-`internal/archtest/arch_test.go` holds the authoritative matrix. Whoever adds a package or a new import must
-update it deliberately; the test fails for a package that is not listed.
+The `depguard` rules of `.golangci.json` hold the authoritative matrix: one rule per package, named after its
+directory, in the fixed shape
+`{list-mode: strict, files: [${base-path}/<dir>/*.go, !$test], allow: [$gostd, github.com/shutx-net/bellona/<dep>$, ...]}`.
+The prose list above is documentation and must match it. Whoever adds a package or a new import updates the rules
+deliberately. `internal/archtest` fails for a package without a rule, a rule that names no package, a rule of another
+shape (a relative glob matches nothing, without any error), a cycle, an importer of `internal/storage` other than the
+engine, and a pure package that depends on an impure one.
 
 ## Rules
 
@@ -129,6 +134,16 @@ update it deliberately; the test fails for a package that is not listed.
     names no linter, gives no reason or suppresses nothing. Fix the code instead where behaviour does not change.
   - A `//nolint` never names `depguard`, `forbidigo` or `all`, and is never bare (`internal/archtest` rejects it): an
     architecture rule changes only through `.golangci.json`.
+  - `.golangci.json` does not switch the architecture linters off either, and `internal/archtest` fails when it does:
+    `linters.enable` lacks `depguard`, or `linters.disable` lists an architecture linter; a `linters.exclusions.rules`
+    entry has no `linters` list (it would exclude every linter for its match) or names an architecture linter without
+    being, member for member, an entry of `architectureExclusions` in `internal/archtest/arch_test.go` (each entry needs
+    a reason, recorded here); `linters.exclusions.paths`, `paths-except` or `presets` is set, or
+    `linters.exclusions.generated` is not `disable`; `issues.new`, `issues.new-from-rev`, `issues.new-from-patch` or
+    `issues.new-from-merge-base` is set (they hide findings on unchanged lines). golangci-lint folds the case of every
+    member name, including the names of `depguard` rules, so `internal/archtest` lower-cases them too and rejects two
+    members that differ in case only; a spelling that golangci-lint does not know (`en-able`, `listmode`) stays unknown
+    there (`golangci-lint config verify` rejects it).
   - `depguard` patterns are anchored: an entry for a package ends in `$` (exact) or is written as both `<pkg>$` and
     `<pkg>/` (the package and its subtree), because a bare prefix also matches look-alikes such as
     `internal/storagex` and `encoding/json` without `$` would ban `encoding/json/v2`. A `files` glob is `$all` or

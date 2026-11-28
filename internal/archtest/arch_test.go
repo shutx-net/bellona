@@ -4,22 +4,29 @@
 // it is applied to the real tree. The rules keep the dependency direction of
 // the packages, the purity of the packages that replay depends on, the
 // separation of the core from command-line I/O, and the promise that
-// Bellona never deletes or truncates user data on its own. Import bans that
-// depguard can express live in .golangci.json; this file keeps the rules that
-// a stock linter cannot express, and it forbids silencing the architecture
-// linters with a directive in a comment.
+// Bellona never deletes or truncates user data on its own. The depguard
+// rules of .golangci.json hold the dependency matrix and the other import
+// bans; this file reads that configuration, checks the shape and the
+// completeness of the matrix and that nothing switches the architecture
+// linters off, and keeps the rules that a stock linter cannot express,
+// including the rule that forbids silencing those linters with a directive in
+// a comment.
 package archtest
 
 import (
+	"cmp"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -31,47 +38,23 @@ import (
 // Dependency matrix
 // ---------------------------------------------------------------------------
 
-// dependencyMatrix lists, for every package of the module that lives under
-// internal/, cmd/ or roles/, the module-internal packages that its non-test
-// files may import. Keys and values are directories relative to the module
-// root. A package that is missing here fails the architecture test: whoever
-// adds a package decides its place in the layering and records it here.
+// lintConfigFile is the golangci-lint configuration. Its depguard rules hold
+// the dependency matrix: for every package of the module that lives under
+// internal/, cmd/ or roles/, one rule, named after the package directory,
+// lists the module-internal packages that the package's non-test files may
+// import. A package that has no rule fails the architecture test: whoever adds
+// a package decides its place in the layering and records it there.
 //
 // internal/engine is the only non-test importer of internal/storage, so only
 // the engine can commit events or write artifacts (R-FSM-03, R-PER-03). The
-// depguard rule storage-importers in .golangci.json enforces that module-wide,
-// outside internal/, cmd/ and roles/ as well.
-var dependencyMatrix = map[string][]string{
-	"internal/strictjson": {},
-	"internal/domain":     {"internal/strictjson"},
-	"internal/artifact":   {"internal/domain", "internal/strictjson"},
-	"internal/version":    {},
-	"internal/fsm":        {"internal/domain"},
-	"internal/projection": {"internal/domain", "internal/fsm", "internal/strictjson"},
-	"internal/storage":    {"internal/domain", "internal/strictjson"},
-	"internal/config":     {"internal/domain", "internal/strictjson"},
-	"internal/manifest": {
-		"internal/config", "internal/domain", "internal/fsm", "internal/strictjson", "internal/version",
-	},
-	"roles":                        {"internal/domain"},
-	"internal/agent":               {"internal/domain"},
-	"internal/runtime/fake":        {"internal/agent", "internal/domain"},
-	"internal/runtime/process":     {},
-	"internal/runtime/claudecode":  {"internal/agent", "internal/domain", "internal/runtime/process"},
-	"internal/evals":               {"internal/strictjson"},
-	"internal/testutil/gitrepo":    {},
-	"internal/testutil/fakeclock":  {},
-	"internal/testutil/claudestub": {},
-	"internal/engine": {
-		"internal/agent", "internal/artifact", "internal/config", "internal/domain", "internal/fsm",
-		"internal/manifest", "internal/projection", "internal/storage", "internal/strictjson", "roles",
-		"internal/version",
-	},
-	"cmd/bellona": {"internal/domain", "internal/fsm", "internal/version"},
-}
+// depguard rule storage-importers enforces that module-wide, outside
+// internal/, cmd/ and roles/ as well, and
+// TestMatrixLetsOnlyTheEngineImportStorage checks that the matrix agrees.
+const lintConfigFile = ".golangci.json"
 
-// managedTrees are the top-level directories whose packages must appear in
-// the dependency matrix.
+// managedTrees are the top-level directories whose packages must have a
+// depguard rule in the lint configuration: their entry in the dependency
+// matrix.
 var managedTrees = []string{"internal", "cmd", "roles"}
 
 // purePackages are the packages that state reconstruction depends on. They do
@@ -266,18 +249,6 @@ func localName(spec *ast.ImportSpec) string {
 	return last
 }
 
-// moduleRel returns the directory, relative to the module root, of an import
-// path that lies inside the module.
-func moduleRel(importPath, modulePath string) (string, bool) {
-	switch {
-	case importPath == modulePath:
-		return "", true
-	case strings.HasPrefix(importPath, modulePath+"/"):
-		return strings.TrimPrefix(importPath, modulePath+"/"), true
-	}
-	return "", false
-}
-
 func inTree(dir, tree string) bool { return dir == tree || strings.HasPrefix(dir, tree+"/") }
 
 func inAnyTree(dir string, trees []string) bool {
@@ -361,30 +332,198 @@ func ruleNoRequire(goMod string) []string {
 	return out
 }
 
-// ruleDependencyMatrix: every package under internal/, cmd/ and roles/ is in
-// the matrix, and its non-test files import only the module packages that the
-// matrix allows.
-func ruleDependencyMatrix(files []goFile, modPath string, matrix map[string][]string) []string {
+// lintConfig is the part of the golangci-lint configuration that the
+// architecture test reads; every other member is ignored. The names here are
+// the names of the file after decodeLintConfig has lower-cased them.
+type lintConfig struct {
+	Linters struct {
+		Enable   []string `json:"enable"`
+		Disable  []string `json:"disable"`
+		Settings struct {
+			Depguard struct {
+				Rules map[string]depguardRule `json:"rules"`
+			} `json:"depguard"`
+		} `json:"settings"`
+		Exclusions struct {
+			Generated   string           `json:"generated"`
+			Paths       []string         `json:"paths"`
+			PathsExcept []string         `json:"paths-except"`
+			Presets     []string         `json:"presets"`
+			Rules       []map[string]any `json:"rules"`
+		} `json:"exclusions"`
+	} `json:"linters"`
+	Issues struct {
+		New              any `json:"new"`
+		NewFromRev       any `json:"new-from-rev"`
+		NewFromPatch     any `json:"new-from-patch"`
+		NewFromMergeBase any `json:"new-from-merge-base"`
+	} `json:"issues"`
+}
+
+// depguardRule is the part of one depguard rule that the matrix check reads.
+type depguardRule struct {
+	ListMode string   `json:"list-mode"`
+	Files    []string `json:"files"`
+	Allow    []string `json:"allow"`
+	Deny     []any    `json:"deny"`
+}
+
+// decodeLintConfig decodes the lint configuration the way golangci-lint reads
+// it. golangci-lint folds the case of every member name, so a member spelled
+// "Disable" or "Exclusions" takes effect there and must not escape the rules
+// here. decodeLintConfig therefore lower-cases every member name at every
+// depth, including the names of depguard rules, and then matches the members
+// of lintConfig exactly. A spelling that golangci-lint does not know, such as
+// "en-able" or "listmode", stays unknown, which is why the comparison is not
+// left to the looser name matching of encoding/json/v2: that also ignores
+// hyphens and underscores. It rejects invalid JSON and an object that holds
+// two members whose names differ in case only.
+func decodeLintConfig(data []byte) (lintConfig, error) {
+	tree, err := decodeFolded(data)
+	if err != nil {
+		return lintConfig{}, fmt.Errorf("%s: %w", lintConfigFile, err)
+	}
+	folded, err := json.Marshal(tree)
+	if err != nil {
+		return lintConfig{}, fmt.Errorf("%s: %w", lintConfigFile, err)
+	}
+	var cfg lintConfig
+	if err := json.Unmarshal(folded, &cfg); err != nil {
+		return lintConfig{}, fmt.Errorf("%s: %w", lintConfigFile, err)
+	}
+	return cfg, nil
+}
+
+// decodeFolded decodes one JSON value into maps, slices and scalars with every
+// member name lower-cased (see decodeLintConfig).
+func decodeFolded(data []byte) (any, error) {
+	var tree any
+	if err := json.Unmarshal(data, &tree); err != nil {
+		return nil, err
+	}
+	return foldNames(tree, "")
+}
+
+// foldNames returns v with the member names of every object in it lower-cased.
+// Two names that differ in case only are an error; path names the place of v
+// in the document.
+func foldNames(v any, path string) (any, error) {
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		origin := make(map[string]string, len(v))
+		for _, name := range slices.Sorted(maps.Keys(v)) {
+			folded := strings.ToLower(name)
+			if other, dup := origin[folded]; dup {
+				return nil, fmt.Errorf("members %q and %q of %s differ in case only", other, name, cmp.Or(path, "/"))
+			}
+			origin[folded] = name
+			member, err := foldNames(v[name], path+"/"+strings.ReplaceAll(strings.ReplaceAll(name, "~", "~0"), "/", "~1"))
+			if err != nil {
+				return nil, err
+			}
+			out[folded] = member
+		}
+		return out, nil
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			member, err := foldNames(item, path+"/"+strconv.Itoa(i))
+			if err != nil {
+				return nil, err
+			}
+			out[i] = member
+		}
+		return out, nil
+	}
+	return v, nil
+}
+
+// matrixFromLintConfig decodes the dependency matrix from the depguard rules of
+// the lint configuration. A rule whose name starts with a managed tree is a
+// matrix rule and must have exactly this shape, so that depguard checks every
+// file of the package and nothing else:
+//
+//	"<dir>": {"list-mode": "strict", "files": ["${base-path}/<dir>/*.go", "!$test"],
+//	          "allow": ["$gostd", "<module>/<dep>$", ...]}
+//
+// A relative glob, a missing "!$test" or an allow entry without "$" would make
+// depguard check nothing or too little without any error, which is why the
+// shape is fixed. It returns the matrix, keyed by package directory, and the
+// violations of the shape. A JSON error, a duplicate rule name included, is
+// one violation.
+func matrixFromLintConfig(data []byte, modPath string) (map[string][]string, []string) {
+	cfg, err := decodeLintConfig(data)
+	if err != nil {
+		return nil, []string{err.Error()}
+	}
+	matrix := make(map[string][]string)
 	var out []string
-	reported := make(map[string]bool)
-	for _, f := range nonTest(files) {
-		top, _, _ := strings.Cut(f.Dir, "/")
+	rules := cfg.Linters.Settings.Depguard.Rules
+	for _, name := range slices.Sorted(maps.Keys(rules)) {
+		r := rules[name]
+		pkg := name
+		top, _, _ := strings.Cut(pkg, "/")
 		if !slices.Contains(managedTrees, top) {
 			continue
 		}
-		allowed, ok := matrix[f.Dir]
-		if !ok {
-			if !reported[f.Dir] {
-				reported[f.Dir] = true
-				out = append(out, fmt.Sprintf("%s: package %s is not in the dependency matrix of internal/archtest; add it with the packages it may import", f.Name, f.Dir))
+		bad := func(format string, args ...any) {
+			out = append(out, fmt.Sprintf("%s: depguard rule %q: ", lintConfigFile, name)+fmt.Sprintf(format, args...))
+		}
+		if r.ListMode != "strict" {
+			bad(`list-mode is %q, want "strict"`, r.ListMode)
+		}
+		if want := []string{"${base-path}/" + pkg + "/*.go", "!$test"}; !slices.Equal(r.Files, want) {
+			bad("files are %q, want %q", r.Files, want)
+		}
+		if len(r.Deny) != 0 {
+			bad("a matrix rule has no deny list")
+		}
+		if len(r.Allow) == 0 || r.Allow[0] != "$gostd" {
+			bad(`allow must start with "$gostd"`)
+		}
+		deps := []string{}
+		for _, a := range r.Allow[min(1, len(r.Allow)):] {
+			dep, ok := strings.CutPrefix(a, modPath+"/")
+			if !ok || !strings.HasSuffix(dep, "$") {
+				bad(`allow entry %q is not "%s/<dir>$"`, a, modPath)
+				continue
 			}
+			dep = strings.TrimSuffix(dep, "$")
+			if slices.Contains(deps, dep) {
+				bad("allow lists %s twice", dep)
+			}
+			deps = append(deps, dep)
+		}
+		matrix[pkg] = deps
+	}
+	return matrix, out
+}
+
+// ruleMatrixComplete: every package under internal/, cmd/ and roles/ that has
+// a non-test file has a matrix rule, and every matrix rule names such a
+// package. depguard reports neither: a package without a rule is not checked,
+// and a rule whose glob matches no file checks nothing. A nil matrix is one
+// that matrixFromLintConfig could not decode and has already reported.
+func ruleMatrixComplete(files []goFile, matrix map[string][]string) []string {
+	if matrix == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	for _, f := range nonTest(files) {
+		top, _, _ := strings.Cut(f.Dir, "/")
+		if !slices.Contains(managedTrees, top) || seen[f.Dir] {
 			continue
 		}
-		for _, spec := range f.File.Imports {
-			rel, inside := moduleRel(importPath(spec), modPath)
-			if inside && !slices.Contains(allowed, rel) {
-				out = append(out, fmt.Sprintf("%s: %s must not import %s (allowed: %s)", f.pos(spec), f.Dir, rel, strings.Join(allowed, ", ")))
-			}
+		seen[f.Dir] = true
+		if _, ok := matrix[f.Dir]; !ok {
+			out = append(out, fmt.Sprintf("%s: package %s has no depguard rule in %s; add one with the packages it may import", f.Name, f.Dir, lintConfigFile))
+		}
+	}
+	for _, pkg := range slices.Sorted(maps.Keys(matrix)) {
+		if !seen[pkg] {
+			out = append(out, fmt.Sprintf("%s: depguard rule %q names no package with non-test Go files", lintConfigFile, pkg))
 		}
 	}
 	return out
@@ -595,6 +734,137 @@ func ruleNoLintBypass(files []goFile) []string {
 	return out
 }
 
+// requiredArchitectureLinters are the architecture linters that
+// linters.enable of the lint configuration must list. Every name in
+// architectureLinters is protected from being switched off or silenced, but a
+// linter is required only once the configuration uses it.
+var requiredArchitectureLinters = []string{"depguard"}
+
+// architectureExclusions lists the entries of linters.exclusions.rules that
+// may name an architecture linter. Each is the JSON text of one entry and must
+// equal the entry of the lint configuration member for member. Every entry
+// needs a reason, which AGENTS.md records with the other choices of the lint
+// configuration. The list is empty while no exclusion needs one.
+var architectureExclusions = []string{}
+
+// namesArchitectureLinter reports whether a linter name of the lint
+// configuration is, or could be read as, an architecture linter or all
+// linters. It over-approximates in the same way as silencesArchitecture.
+func namesArchitectureLinter(name string) bool {
+	return silencesArchitecture([]string{strings.ToLower(name)})
+}
+
+// stringList returns v as a list of strings; ok is false when v is not one.
+func stringList(v any) (list []string, ok bool) {
+	items, ok := v.([]any)
+	if !ok {
+		return nil, false
+	}
+	for _, item := range items {
+		s, ok := item.(string)
+		if !ok {
+			return nil, false
+		}
+		list = append(list, s)
+	}
+	return list, true
+}
+
+// lintValueSet reports whether a value of the lint configuration deviates from
+// the zero value that means "not set": it is present and neither false nor an
+// empty string. An unexpected type counts as set.
+func lintValueSet(v any) bool { return v != nil && v != false && v != "" }
+
+// ruleLintConfigKeepsArchitecture: the lint configuration keeps the
+// architecture linters in force. Moving the architecture rules into
+// .golangci.json would otherwise open a bypass that this test never allowed:
+// one change to that file could switch a rule off without a trace in a code
+// comment. The rule reports
+//
+//   - a required linter that linters.enable does not list, and an architecture
+//     linter that linters.disable lists;
+//   - an exclusion rule without a linters list, which excludes every linter
+//     for the paths, texts or sources that it matches, and an exclusion rule
+//     that names an architecture linter and is not equal to an entry of
+//     allowed, the JSON texts of the permitted entries;
+//   - exclusion paths, paths-except or presets, and generated files that are
+//     not linted, because each hides findings from every linter;
+//   - issues.new, issues.new-from-rev, issues.new-from-patch and
+//     issues.new-from-merge-base, which hide findings on unchanged lines.
+func ruleLintConfigKeepsArchitecture(data []byte, required, allowed []string) []string {
+	cfg, err := decodeLintConfig(data)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	var out []string
+	bad := func(format string, args ...any) {
+		out = append(out, lintConfigFile+": "+fmt.Sprintf(format, args...))
+	}
+	allowedEntries := make([]map[string]any, 0, len(allowed))
+	for i, text := range allowed {
+		tree, err := decodeFolded([]byte(text))
+		if err != nil {
+			bad("entry %d of architectureExclusions: %v", i, err)
+			continue
+		}
+		entry, ok := tree.(map[string]any)
+		if !ok {
+			bad("entry %d of architectureExclusions is not a JSON object", i)
+			continue
+		}
+		allowedEntries = append(allowedEntries, entry)
+	}
+
+	l := cfg.Linters
+	for _, name := range required {
+		if !slices.Contains(l.Enable, name) {
+			bad("linters.enable does not list %s: the architecture linters stay enabled", name)
+		}
+	}
+	for _, name := range l.Disable {
+		if namesArchitectureLinter(name) {
+			bad("linters.disable lists %q: the architecture linters stay enabled", name)
+		}
+	}
+	for i, entry := range l.Exclusions.Rules {
+		names, ok := stringList(entry["linters"])
+		if !ok || len(names) == 0 {
+			bad("linters.exclusions.rules[%d] has no linters list, so it excludes every linter for its match", i)
+			continue
+		}
+		if slices.ContainsFunc(names, namesArchitectureLinter) &&
+			!slices.ContainsFunc(allowedEntries, func(a map[string]any) bool { return reflect.DeepEqual(a, entry) }) {
+			bad("linters.exclusions.rules[%d] excludes an architecture linter and is not an entry of architectureExclusions in internal/archtest", i)
+		}
+	}
+	if len(l.Exclusions.Paths) > 0 {
+		bad("linters.exclusions.paths is set: it hides every file that it matches from every linter")
+	}
+	if len(l.Exclusions.PathsExcept) > 0 {
+		bad("linters.exclusions.paths-except is set: it hides every file that it does not match from every linter")
+	}
+	if len(l.Exclusions.Presets) > 0 {
+		bad("linters.exclusions.presets is set: a preset hides findings from every linter")
+	}
+	if l.Exclusions.Generated != "disable" {
+		bad(`linters.exclusions.generated is %q, want "disable": generated files are linted like any other`, l.Exclusions.Generated)
+	}
+	for _, m := range []struct {
+		name string
+		v    any
+	}{
+		{"new", cfg.Issues.New},
+		{"new-from-rev", cfg.Issues.NewFromRev},
+		{"new-from-patch", cfg.Issues.NewFromPatch},
+		{"new-from-merge-base", cfg.Issues.NewFromMergeBase},
+	} {
+		if lintValueSet(m.v) {
+			bad("issues.%s is set: it hides findings on unchanged lines", m.name)
+		}
+	}
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // The architecture test on the real tree
 // ---------------------------------------------------------------------------
@@ -619,12 +889,21 @@ func TestArchitecture(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("no Go files found; the loader is broken")
 	}
+	lintData, err := os.ReadFile(filepath.Join(root, lintConfigFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	matrix, shape := matrixFromLintConfig(lintData, modPath)
 	rules := []struct {
 		name string
 		run  func() []string
 	}{
 		{"R-TECH-01 go.mod has no require directive", func() []string { return ruleNoRequire(string(goMod)) }},
-		{"dependency matrix", func() []string { return ruleDependencyMatrix(files, modPath, dependencyMatrix) }},
+		{"dependency matrix shape", func() []string { return shape }},
+		{"dependency matrix completeness", func() []string { return ruleMatrixComplete(files, matrix) }},
+		{"lint config keeps the architecture linters", func() []string {
+			return ruleLintConfigKeepsArchitecture(lintData, requiredArchitectureLinters, architectureExclusions)
+		}},
 		{"no nolint for the architecture linters", func() []string { return ruleNoLintBypass(files) }},
 		{"R-PER-06 purity", func() []string { return rulePurity(files) }},
 		{"R-CLI-04 no CLI I/O in internal", func() []string { return ruleNoCLIIO(files) }},
@@ -685,49 +964,227 @@ func TestRuleNoRequire(t *testing.T) {
 	wantViolations(t, ruleNoRequire("module m\n\trequire example.com/x v1 // indirect\n"), 1)
 }
 
-func TestRuleDependencyMatrix(t *testing.T) {
-	matrix := map[string][]string{
-		"internal/low":  {},
-		"internal/high": {"internal/low"},
+func TestMatrixFromLintConfig(t *testing.T) {
+	const ok = `{"linters": {"default": "none", "settings": {"depguard": {"rules": {
+		"no-json-v1": {"files": ["$all"], "deny": [{"pkg": "encoding/json$", "desc": "v2"}]},
+		"internal/low": {"list-mode": "strict", "files": ["${base-path}/internal/low/*.go", "!$test"], "allow": ["$gostd"]},
+		"internal/high": {"list-mode": "strict", "files": ["${base-path}/internal/high/*.go", "!$test"],
+			"allow": ["$gostd", "example.com/bellona/internal/low$"]}}}}}}`
+	want := map[string][]string{"internal/low": {}, "internal/high": {"internal/low"}}
+	matrix, shape := matrixFromLintConfig([]byte(ok), testModule)
+	wantViolations(t, shape, 0)
+	if !reflect.DeepEqual(matrix, want) {
+		t.Errorf("matrix = %v, want %v", matrix, want)
 	}
-	ok := []goFile{
-		synth(t, "internal/low/low.go", `package low`),
-		synth(t, "internal/high/high.go", `package high
-import (
-	"fmt"
-	"example.com/bellona/internal/low"
-)`),
+
+	// golangci-lint reads member names in any case, so the matrix is the same.
+	folded := strings.NewReplacer(`"linters"`, `"Linters"`, `"settings"`, `"Settings"`, `"depguard"`, `"DepGuard"`,
+		`"rules"`, `"Rules"`, `"list-mode"`, `"List-Mode"`, `"files"`, `"Files"`, `"allow"`, `"ALLOW"`,
+		`"internal/low"`, `"Internal/Low"`).Replace(ok)
+	matrix, shape = matrixFromLintConfig([]byte(folded), testModule)
+	wantViolations(t, shape, 0)
+	if !reflect.DeepEqual(matrix, want) {
+		t.Errorf("matrix of the folded configuration = %v, want %v", matrix, want)
 	}
-	wantViolations(t, ruleDependencyMatrix(ok, testModule, matrix), 0)
 
-	upward := []goFile{synth(t, "internal/low/low.go", `package low
-import "example.com/bellona/internal/high"`)}
-	wantViolations(t, ruleDependencyMatrix(upward, testModule, matrix), 1, "internal/low must not import internal/high")
+	// Rules and members outside the managed trees are not matrix rules.
+	matrix, shape = matrixFromLintConfig([]byte(`{"linters": {"settings": {"depguard": {"rules": {"tools/gen": {}, "storage-importers": {"files": ["$all"]}}}}}}`), testModule)
+	wantViolations(t, shape, 0)
+	if len(matrix) != 0 {
+		t.Errorf("matrix = %v, want it empty", matrix)
+	}
 
-	unknown := []goFile{
+	const (
+		files = `"files": ["${base-path}/internal/x/*.go", "!$test"]`
+		mode  = `"list-mode": "strict"`
+		allow = `"allow": ["$gostd"]`
+	)
+	for _, tt := range []struct{ name, body, want string }{
+		{"no list-mode", `{` + files + `, ` + allow + `}`, `list-mode`},
+		{"lax list-mode", `{"list-mode": "lax", ` + files + `, ` + allow + `}`, `list-mode`},
+		{"list-mode in another case", `{"List-Mode": "lax", ` + files + `, ` + allow + `}`, `list-mode`},
+		{"relative glob", `{` + mode + `, "files": ["internal/x/*.go", "!$test"], ` + allow + `}`, `files`},
+		{"recursive glob", `{` + mode + `, "files": ["${base-path}/internal/x/**", "!$test"], ` + allow + `}`, `files`},
+		{"glob of another package", `{` + mode + `, "files": ["${base-path}/internal/y/*.go", "!$test"], ` + allow + `}`, `files`},
+		{"glob in another case", `{` + mode + `, "Files": ["internal/x/*.go", "!$test"], ` + allow + `}`, `files`},
+		{"no !$test", `{` + mode + `, "files": ["${base-path}/internal/x/*.go"], ` + allow + `}`, `files`},
+		{"no files", `{` + mode + `, ` + allow + `}`, `files`},
+		{"empty allow", `{` + mode + `, ` + files + `, "allow": []}`, `$gostd`},
+		{"no allow", `{` + mode + `, ` + files + `}`, `$gostd`},
+		{"allow without $gostd", `{` + mode + `, ` + files + `, "allow": ["example.com/bellona/internal/y$"]}`, `$gostd`},
+		{"allow entry without $", `{` + mode + `, ` + files + `, "allow": ["$gostd", "example.com/bellona/internal/y"]}`, `allow entry`},
+		{"allow prefix entry", `{` + mode + `, ` + files + `, "allow": ["$gostd", "example.com/bellona/"]}`, `allow entry`},
+		{"allow entry of another module", `{` + mode + `, ` + files + `, "allow": ["$gostd", "example.com/other/y$"]}`, `allow entry`},
+		{"second $gostd", `{` + mode + `, ` + files + `, "allow": ["$gostd", "$gostd"]}`, `allow entry`},
+		{"allow lists a package twice", `{` + mode + `, ` + files + `, "allow": ["$gostd", "example.com/bellona/internal/y$", "example.com/bellona/internal/y$"]}`, `twice`},
+		{"deny list", `{` + mode + `, ` + files + `, ` + allow + `, "deny": [{"pkg": "os"}]}`, `deny`},
+		{"deny list in another case", `{` + mode + `, ` + files + `, ` + allow + `, "DENY": [{"pkg": "os"}]}`, `deny`},
+	} {
+		rule := `{"linters": {"settings": {"depguard": {"rules": {"internal/x": ` + tt.body + `}}}}}`
+		_, shape := matrixFromLintConfig([]byte(rule), testModule)
+		if len(shape) == 0 {
+			t.Errorf("%s: no violation", tt.name)
+			continue
+		}
+		if !strings.Contains(strings.Join(shape, "\n"), tt.want) {
+			t.Errorf("%s: violations do not mention %q:\n%s", tt.name, tt.want, strings.Join(shape, "\n"))
+		}
+	}
+
+	good := `{` + mode + `, ` + files + `, ` + allow + `}`
+	for _, tt := range []struct{ name, config, want string }{
+		{"two rule names that differ in case", `{"linters": {"settings": {"depguard": {"rules": {"internal/x": ` + good + `, "Internal/X": ` + good + `}}}}}`, "differ in case only"},
+		{"unknown spelling of list-mode", `{"linters": {"settings": {"depguard": {"rules": {"internal/x": {"listmode": "strict", ` + files + `, ` + allow + `}}}}}}`, "list-mode"},
+		{"unknown spelling of list-mode with an underscore", `{"linters": {"settings": {"depguard": {"rules": {"internal/x": {"list_mode": "strict", ` + files + `, ` + allow + `}}}}}}`, "list-mode"},
+		{"duplicate rule name", `{"linters": {"settings": {"depguard": {"rules": {"internal/x": ` + good + `, "internal/x": ` + good + `}}}}}`, "duplicate"},
+		{"duplicate member", `{"linters": {"settings": {"depguard": {"rules": {"internal/x": {` + mode + `, ` + mode + `, ` + files + `, ` + allow + `}}}}}}`, "duplicate"},
+		{"members that differ in case only", `{"linters": {"settings": {"depguard": {"rules": {"internal/x": {` + mode + `, "List-Mode": "lax", ` + files + `, ` + allow + `}}}}}}`, "differ in case only"},
+		{"two linters objects that differ in case only", `{"linters": {"settings": {"depguard": {"rules": {"internal/x": ` + good + `}}}}, "Linters": {}}`, "differ in case only"},
+		{"not JSON", `{"linters": `, lintConfigFile},
+		{"empty", ``, lintConfigFile},
+		{"allow is not a list", `{"linters": {"settings": {"depguard": {"rules": {"internal/x": {` + mode + `, ` + files + `, "allow": "$gostd"}}}}}}`, lintConfigFile},
+	} {
+		matrix, shape := matrixFromLintConfig([]byte(tt.config), testModule)
+		if len(shape) == 0 {
+			t.Errorf("%s: no violation (matrix %v)", tt.name, matrix)
+			continue
+		}
+		if !strings.Contains(strings.Join(shape, "\n"), tt.want) {
+			t.Errorf("%s: violations do not mention %q:\n%s", tt.name, tt.want, strings.Join(shape, "\n"))
+		}
+	}
+}
+
+func TestRuleMatrixComplete(t *testing.T) {
+	matrix := map[string][]string{"internal/low": {}, "internal/high": {"internal/low"}}
+	known := []goFile{synth(t, "internal/low/low.go", `package low`), synth(t, "internal/high/high.go", `package high`)}
+	wantViolations(t, ruleMatrixComplete(known, matrix), 0)
+
+	unknown := append(slices.Clone(known),
 		synth(t, "internal/newpkg/a.go", `package newpkg`),
-		synth(t, "internal/newpkg/b.go", `package newpkg`),
-	}
-	wantViolations(t, ruleDependencyMatrix(unknown, testModule, matrix), 1, "package internal/newpkg is not in the dependency matrix")
+		synth(t, "internal/newpkg/b.go", `package newpkg`))
+	wantViolations(t, ruleMatrixComplete(unknown, matrix), 1, "package internal/newpkg has no depguard rule")
 
-	for _, name := range []string{"cmd/tool/main.go", "roles/roles.go", "internal/x/y/z.go"} {
-		wantViolations(t, ruleDependencyMatrix([]goFile{synth(t, name, `package p`)}, testModule, matrix), 1, "not in the dependency matrix")
+	for _, name := range []string{"cmd/tool/main.go", "roles/roles.go", "internal/x/y/z.go", "internal/low/sub/a.go"} {
+		wantViolations(t, ruleMatrixComplete(append(slices.Clone(known), synth(t, name, `package p`)), matrix), 1, "has no depguard rule")
 	}
 
 	// Test files and packages outside internal/, cmd/ and roles/ are not governed.
-	exempt := []goFile{
-		synth(t, "internal/low/low_test.go", `package low
-import "example.com/bellona/internal/high"`),
-		synth(t, "tools/gen/gen.go", `package main
-import "example.com/bellona/internal/high"`),
+	exempt := append(slices.Clone(known),
 		synth(t, "internal/archtest/only_test.go", `package archtest`),
-	}
-	wantViolations(t, ruleDependencyMatrix(exempt, testModule, matrix), 0)
+		synth(t, "tools/gen/gen.go", `package main`))
+	wantViolations(t, ruleMatrixComplete(exempt, matrix), 0)
 
-	// Importing the module root is not allowed unless listed.
-	root := []goFile{synth(t, "internal/low/low.go", `package low
-import _ "example.com/bellona"`)}
-	wantViolations(t, ruleDependencyMatrix(root, testModule, matrix), 1)
+	// A rule for a package that has no non-test file checks nothing.
+	stale := []goFile{synth(t, "internal/low/low.go", `package low`), synth(t, "internal/high/high_test.go", `package high`)}
+	wantViolations(t, ruleMatrixComplete(stale, matrix), 1, `depguard rule "internal/high" names no package`)
+	wantViolations(t, ruleMatrixComplete(nil, matrix), 2, "names no package")
+
+	// Without a matrix there is nothing to compare, and with an empty one every
+	// package lacks a rule.
+	wantViolations(t, ruleMatrixComplete(known, nil), 0)
+	wantViolations(t, ruleMatrixComplete(known, map[string][]string{}), 2, "has no depguard rule")
+}
+
+func TestRuleLintConfigKeepsArchitecture(t *testing.T) {
+	required := []string{"depguard"}
+	const (
+		scoped = `{"path": "^internal/x/", "linters": ["forbidigo"]}`
+		plain  = `{"path": "_test\\.go$", "linters": ["gosec", "gosmopolitan"]}`
+	)
+	config := func(linters, issues string) []byte {
+		return []byte(`{"linters": {"default": "none", ` + linters + `}` + issues + `}`)
+	}
+	const (
+		enabled     = `"enable": ["errcheck", "depguard", "gosec"]`
+		generated   = `"exclusions": {"generated": "disable", "rules": [` + plain + `]}`
+		noIssueOpts = `, "issues": {"max-issues-per-linter": 0, "new": false, "new-from-rev": ""}`
+	)
+	ok := config(enabled+`, `+generated, noIssueOpts)
+	wantViolations(t, ruleLintConfigKeepsArchitecture(ok, required, nil), 0)
+
+	// An entry of the allowlist may name an architecture linter, and only an
+	// entry that equals it member for member.
+	withScoped := func(entry string) []byte {
+		return config(enabled+`, "exclusions": {"generated": "disable", "rules": [`+plain+`, `+entry+`]}`, "")
+	}
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(scoped), required, []string{scoped}), 0)
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(scoped), required, []string{`{"linters": ["forbidigo"], "path": "^internal/x/"}`}), 0)
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(`{"Path": "^internal/x/", "Linters": ["forbidigo"]}`), required, []string{scoped}), 0)
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(scoped), required, nil), 1, "not an entry of architectureExclusions")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(scoped), required, []string{plain}), 1, "not an entry of architectureExclusions")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(`{"path": "^internal/x/", "linters": ["forbidigo"], "text": "x"}`), required, []string{scoped}), 1, "not an entry")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(`{"path": "^internal/", "linters": ["forbidigo"]}`), required, []string{scoped}), 1, "not an entry")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(`{"path": "^internal/x/", "linters": ["forbidigo", "errcheck"]}`), required, []string{scoped}), 1, "not an entry")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(`{"path": "^internal/x/", "linters": ["depguard"]}`), required, []string{scoped}), 1, "not an entry")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(scoped), required, []string{`not json`}), 2, "entry 0 of architectureExclusions")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(scoped), required, []string{`[]`}), 2, "is not a JSON object")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(withScoped(scoped), required, []string{`{"Path": "a", "path": "b"}`}), 2, "differ in case only")
+
+	for _, tt := range []struct{ name, config, want string }{
+		{"depguard is not enabled", string(config(`"enable": ["errcheck"], `+generated, "")), "does not list depguard"},
+		{"no enable list", string(config(generated, "")), "does not list depguard"},
+		{"empty enable list", string(config(`"enable": [], `+generated, "")), "does not list depguard"},
+		{"depguard enabled under another name", string(config(`"enable": ["Depguard"], `+generated, "")), "does not list depguard"},
+		{"depguard is disabled", string(config(enabled+`, "disable": ["depguard"], `+generated, "")), "linters.disable lists"},
+		{"depguard is disabled in another case", string(config(enabled+`, "Disable": ["DepGuard"], `+generated, "")), "linters.disable lists"},
+		{"depguard is disabled with other linters", string(config(enabled+`, "disable": ["gosec", "xdepguardx"], `+generated, "")), "linters.disable lists"},
+		{"forbidigo is disabled", string(config(enabled+`, "disable": ["forbidigo"], `+generated, "")), "linters.disable lists"},
+		{"all linters are disabled", string(config(enabled+`, "disable": ["all"], `+generated, "")), "linters.disable lists"},
+		{"enable in another case", string(config(`"ENABLE": ["errcheck"], `+generated, "")), "does not list depguard"},
+		// A spelling that golangci-lint does not know stays unknown here too, although
+		// encoding/json/v2 would match it to the member by ignoring hyphens and underscores.
+		{"enable with a hyphen", string(config(`"en-able": ["depguard"], `+generated, "")), "does not list depguard"},
+		{"enable with an underscore", string(config(`"en_able": ["depguard"], `+generated, "")), "does not list depguard"},
+		{"generated with an underscore", string(config(enabled+`, "exclusions": {"gene_rated": "disable"}`, "")), "exclusions.generated"},
+
+		{"exclusion without linters", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x"}]}`, "")), "no linters list"},
+		{"exclusion with an empty linters list", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x", "linters": []}]}`, "")), "no linters list"},
+		{"exclusion with null linters", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x", "linters": null}]}`, "")), "no linters list"},
+		{"exclusion with linters that is no list", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x", "linters": "gosec"}]}`, "")), "no linters list"},
+		{"exclusion with a linter that is no string", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x", "linters": [1]}]}`, "")), "no linters list"},
+		{"empty exclusion", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{}]}`, "")), "no linters list"},
+		{"exclusion with a member that differs in case only", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"linters": ["gosec"], "Linters": ["depguard"]}]}`, "")), "differ in case only"},
+		{"exclusion of depguard", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x", "linters": ["gosec", "depguard"]}]}`, "")), "not an entry"},
+		{"exclusion of depguard in another case", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x", "Linters": ["Depguard"]}]}`, "")), "not an entry"},
+		{"exclusion of forbidigo", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x", "linters": ["forbidigo"]}]}`, "")), "not an entry"},
+		{"exclusion of all", string(config(enabled+`, "exclusions": {"generated": "disable", "rules": [{"path": "x", "linters": ["all"]}]}`, "")), "not an entry"},
+
+		{"exclusion paths", string(config(enabled+`, "exclusions": {"generated": "disable", "paths": ["internal/engine/"]}`, "")), "exclusions.paths"},
+		{"exclusion paths-except", string(config(enabled+`, "exclusions": {"generated": "disable", "paths-except": ["^internal/engine/"]}`, "")), "exclusions.paths-except"},
+		{"exclusion presets", string(config(enabled+`, "exclusions": {"generated": "disable", "presets": ["comments"]}`, "")), "exclusions.presets"},
+		{"generated files are skipped", string(config(enabled+`, "exclusions": {"generated": "lax"}`, "")), "exclusions.generated"},
+		{"generated files are skipped strictly", string(config(enabled+`, "exclusions": {"generated": "strict"}`, "")), "exclusions.generated"},
+		{"generated is not set", string(config(enabled+`, "exclusions": {"rules": []}`, "")), "exclusions.generated"},
+		{"no exclusions", string(config(enabled, "")), "exclusions.generated"},
+		{"generated in another case", string(config(enabled+`, "Exclusions": {"Generated": "lax"}`, "")), "exclusions.generated"},
+
+		{"issues.new", string(config(enabled+`, `+generated, `, "issues": {"new": true}`)), "issues.new "},
+		{"issues.new as a string", string(config(enabled+`, `+generated, `, "issues": {"new": "true"}`)), "issues.new "},
+		{"issues.new-from-rev", string(config(enabled+`, `+generated, `, "issues": {"new-from-rev": "HEAD~1"}`)), "issues.new-from-rev"},
+		{"issues.new-from-patch", string(config(enabled+`, `+generated, `, "Issues": {"New-From-Patch": "a.patch"}`)), "issues.new-from-patch"},
+		{"issues.new-from-merge-base", string(config(enabled+`, `+generated, `, "issues": {"new-from-merge-base": "main"}`)), "issues.new-from-merge-base"},
+
+		{"not JSON", `{"linters": `, lintConfigFile},
+		{"empty", ``, lintConfigFile},
+		{"duplicate member", string(config(enabled+`, "enable": [], `+generated, "")), "duplicate"},
+		{"duplicate linters object", `{"linters": {` + enabled + `, ` + generated + `}, "Linters": {"disable": ["depguard"]}}`, "differ in case only"},
+		{"enable is not a list", string(config(`"enable": "depguard", `+generated, "")), lintConfigFile},
+	} {
+		got := ruleLintConfigKeepsArchitecture([]byte(tt.config), required, nil)
+		if len(got) == 0 {
+			t.Errorf("%s: no violation", tt.name)
+			continue
+		}
+		if !strings.Contains(strings.Join(got, "\n"), tt.want) {
+			t.Errorf("%s: violations do not mention %q:\n%s", tt.name, tt.want, strings.Join(got, "\n"))
+		}
+	}
+
+	// Each required linter is checked, and an architecture linter that is not
+	// required may stay out of linters.enable.
+	wantViolations(t, ruleLintConfigKeepsArchitecture(ok, []string{"depguard", "forbidigo"}, nil), 1, "does not list forbidigo")
+	wantViolations(t, ruleLintConfigKeepsArchitecture(ok, nil, nil), 0)
 }
 
 func TestRulePurity(t *testing.T) {
@@ -1026,7 +1483,7 @@ func TestRuleNoLintBypass(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests of the loader and of the matrix
+// Unit tests of the loader and of the matrix on the real configuration
 // ---------------------------------------------------------------------------
 
 func TestModulePath(t *testing.T) {
@@ -1113,13 +1570,40 @@ func TestLoadModule(t *testing.T) {
 	}
 }
 
+// realMatrix decodes the dependency matrix of the module's lint configuration.
+func realMatrix(t *testing.T) map[string][]string {
+	t.Helper()
+	root, err := moduleRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	modPath, err := modulePath(string(goMod))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, lintConfigFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	matrix, shape := matrixFromLintConfig(data, modPath)
+	if len(matrix) == 0 || len(shape) > 0 {
+		t.Fatalf("no usable matrix in %s: %v", lintConfigFile, shape)
+	}
+	return matrix
+}
+
 func TestMatrixIsConsistent(t *testing.T) {
-	for pkg, deps := range dependencyMatrix {
+	matrix := realMatrix(t)
+	for pkg, deps := range matrix {
 		if !slices.Contains(managedTrees, strings.SplitN(pkg, "/", 2)[0]) {
 			t.Errorf("%s is outside the managed trees %v", pkg, managedTrees)
 		}
 		for _, dep := range deps {
-			if _, ok := dependencyMatrix[dep]; !ok {
+			if _, ok := matrix[dep]; !ok {
 				t.Errorf("%s allows %s, which is not in the matrix", pkg, dep)
 			}
 			if dep == pkg {
@@ -1143,34 +1627,36 @@ func TestMatrixIsConsistent(t *testing.T) {
 			return
 		}
 		state[pkg] = visiting
-		for _, dep := range dependencyMatrix[pkg] {
+		for _, dep := range matrix[pkg] {
 			visit(dep, append(trail, pkg))
 		}
 		state[pkg] = done
 	}
-	for pkg := range dependencyMatrix {
+	for pkg := range matrix {
 		visit(pkg, nil)
 	}
 }
 
 func TestMatrixLetsOnlyTheEngineImportStorage(t *testing.T) {
-	for pkg, deps := range dependencyMatrix {
+	matrix := realMatrix(t)
+	for pkg, deps := range matrix {
 		if pkg != "internal/engine" && slices.Contains(deps, "internal/storage") {
 			t.Errorf("%s may import internal/storage; only internal/engine may (R-FSM-03)", pkg)
 		}
 	}
-	if !slices.Contains(dependencyMatrix["internal/engine"], "internal/storage") {
+	if !slices.Contains(matrix["internal/engine"], "internal/storage") {
 		t.Error("the engine must be able to import internal/storage")
 	}
 }
 
 func TestPurePackagesAreInTheMatrix(t *testing.T) {
+	matrix := realMatrix(t)
 	for _, pkg := range purePackages {
-		if _, ok := dependencyMatrix[pkg]; !ok {
+		if _, ok := matrix[pkg]; !ok {
 			t.Errorf("pure package %s is not in the matrix", pkg)
 		}
 		// A pure package depends only on other pure packages.
-		for _, dep := range dependencyMatrix[pkg] {
+		for _, dep := range matrix[pkg] {
 			if !slices.Contains(purePackages, dep) {
 				t.Errorf("pure package %s depends on %s, which is not pure", pkg, dep)
 			}

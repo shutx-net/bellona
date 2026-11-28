@@ -1326,7 +1326,7 @@ bellona/
 │   ├── engine/               # Single-writer control loop, Run creation and resume, launch and limits
 │   ├── evals/                # Evaluation task and result formats
 │   ├── version/
-│   ├── archtest/             # Dependency direction, purity, and other architecture tests
+│   ├── archtest/             # Purity and other architecture tests; completeness of the dependency matrix
 │   ├── testutil/gitrepo/     # Temporary Git repositories for tests
 │   ├── testutil/fakeclock/   # Deterministic clock for timer tests
 │   ├── testutil/claudestub/  # Stub of the Claude Code CLI that tests run instead of the real one
@@ -1341,14 +1341,14 @@ bellona/
 ├── schemas/                  # (later) JSON Schema descriptors, if any
 ├── evals/                    # Evaluation tasks
 ├── docs/tools/               # Generator of the requirements index
-├── .golangci.json            # golangci-lint configuration
+├── .golangci.json            # golangci-lint configuration; depguard holds the dependency matrix
 ├── AGENTS.md
 ├── flake.nix
 ├── go.mod
 └── README.md
 ```
 
-The tree shows the packages that M0 and M1a created and, marked with a milestone or "later", the ones that later milestones are expected to add. `internal/archtest` fixes the direction of the dependencies between packages, and AGENTS.md describes it.
+The tree shows the packages that M0 and M1a created and, marked with a milestone or "later", the ones that later milestones are expected to add. The depguard rules of `.golangci.json` fix the direction of the dependencies between packages, `internal/archtest` checks that every package has one, and AGENTS.md describes them.
 
 Role definitions, plan schemas, and verification tests in the existing `implementing-in-phases` skill in `shutx-net/skills` can serve as migration inputs. However, move enforcement of state transitions and verification from the former parent agent into Go. Use the existing Python validation scripts as reference implementations and preferably port core validation to Go.
 
