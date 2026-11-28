@@ -53,6 +53,7 @@ Go with `actions/setup-go` from `go.mod` instead of using Nix.
 | `internal/agent` | The `AgentRuntime` contract, frozen in M1a |
 | `internal/runtime/fake` | A scripted fake runtime for tests |
 | `internal/runtime/process` | Supervision of one external command: process group, staged stop, reaping, output draining |
+| `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
 | `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
@@ -71,6 +72,7 @@ Packages import only what is listed here (each also imports the standard library
 - `projection` imports `domain`, `fsm` and `strictjson`
 - `manifest` imports `config`, `domain`, `fsm`, `strictjson` and `version`
 - `runtime/fake` imports `agent` and `domain`
+- `runtime/claudecode` imports `agent`, `domain` and `runtime/process`
 - `engine` imports `agent`, `artifact`, `config`, `domain`, `fsm`, `manifest`, `projection`, `storage`,
   `strictjson`, `roles` and `version`
 - `cmd/bellona` imports `domain`, `fsm` and `version`

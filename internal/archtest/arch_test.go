@@ -52,6 +52,7 @@ var dependencyMatrix = map[string][]string{
 	"internal/agent":               {"internal/domain"},
 	"internal/runtime/fake":        {"internal/agent", "internal/domain"},
 	"internal/runtime/process":     {},
+	"internal/runtime/claudecode":  {"internal/agent", "internal/domain", "internal/runtime/process"},
 	"internal/evals":               {"internal/strictjson"},
 	"internal/testutil/gitrepo":    {},
 	"internal/testutil/fakeclock":  {},
