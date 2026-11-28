@@ -52,15 +52,17 @@ Go with `actions/setup-go` from `go.mod` instead of using Nix.
 | `roles` | Embedded role definitions (placeholders in M0) |
 | `internal/agent` | The `AgentRuntime` contract, frozen in M1a |
 | `internal/runtime/fake` | A scripted fake runtime for tests |
+| `internal/runtime/process` | Supervision of one external command: process group, staged stop, reaping, output draining |
 | `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
+| `internal/testutil/fakeclock` | A deterministic clock for timer tests |
 | `internal/archtest` | Architecture tests |
 | `cmd/bellona` | The command line; `version` only in M0 |
 
 Packages import only what is listed here (each also imports the standard library):
 
-- no module imports: `strictjson`, `version`, `testutil/gitrepo`
+- no module imports: `strictjson`, `version`, `runtime/process`, `testutil/gitrepo`, `testutil/fakeclock`
 - `domain` and `evals` import `strictjson` only
 - `artifact`, `config`, `storage` import `domain` and `strictjson`
 - `fsm`, `roles`, `agent` import `domain`
