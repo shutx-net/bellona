@@ -4,15 +4,19 @@
 // it is applied to the real tree. The rules keep the purity of the packages
 // that replay depends on, the host-neutral core, the promise that adapters
 // write no file and that Bellona never deletes or truncates user data on its
-// own, comments in English, and an adapter that never searches PATH.
+// own, comments in English, and an adapter that does not import os/exec, so
+// that it never searches PATH.
 // golangci-lint holds the rest as rules of .golangci.json: the depguard rules
 // for the dependency matrix and the other import bans, and forbidigo with the
 // depguard rule no-cli-io and staticcheck ST1001 for the separation of the core
 // from command-line I/O (R-CLI-04). This file reads that configuration, checks
-// the shape and the completeness of the matrix and that nothing switches the
-// architecture linters off, and keeps the rules that a stock linter cannot
-// express, including the rule that forbids silencing those linters with a
-// directive in a comment.
+// the shape and the completeness of the matrix, the shape of every depguard rule
+// and the presence of the rules outside the matrix, the forbidigo settings, and that
+// nothing switches the architecture linters off or makes golangci-lint report
+// less than it finds. It also rejects what would take a file out of the reach of
+// those rules (a line directive, a build constraint, an import of C), and it
+// keeps the rules that a stock linter cannot express, including the rule that
+// forbids silencing the architecture linters with a directive in a comment.
 package archtest
 
 import (
@@ -21,8 +25,10 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -59,6 +65,16 @@ const lintConfigFile = ".golangci.json"
 // depguard rule in the lint configuration: their entry in the dependency
 // matrix.
 var managedTrees = []string{"internal", "cmd", "roles"}
+
+// moduleWideDepguardRules are the depguard rules of the lint configuration that
+// are no rule of the matrix and belong to no single package: some select every
+// file of the module, starts-no-process two packages and no-cli-io the packages
+// under internal/. Each must exist: a deleted rule would drop its import ban
+// without any other error, and no linter reports a rule that is missing. What a
+// rule bans stays in .golangci.json, its only source.
+var moduleWideDepguardRules = []string{
+	"no-json-v1", "stdlib-or-module", "storage-importers", "test-only", "starts-no-process", "no-cli-io",
+}
 
 // purePackages are the packages that state reconstruction depends on. They do
 // no I/O, read no clock and draw no randomness (R-PER-06).
@@ -331,6 +347,10 @@ type lintConfig struct {
 			Depguard struct {
 				Rules map[string]depguardRule `json:"rules"`
 			} `json:"depguard"`
+			Forbidigo struct {
+				AnalyzeTypes any `json:"analyze-types"`
+				Forbid       any `json:"forbid"`
+			} `json:"forbidigo"`
 		} `json:"settings"`
 		Exclusions struct {
 			Generated   string           `json:"generated"`
@@ -341,7 +361,9 @@ type lintConfig struct {
 		} `json:"exclusions"`
 	} `json:"linters"`
 	Run struct {
-		Tests any `json:"tests"`
+		Tests          any `json:"tests"`
+		IssuesExitCode any `json:"issues-exit-code"`
+		BuildTags      any `json:"build-tags"`
 	} `json:"run"`
 	Issues struct {
 		New              any `json:"new"`
@@ -351,12 +373,29 @@ type lintConfig struct {
 	} `json:"issues"`
 }
 
-// depguardRule is the part of one depguard rule that the matrix check reads.
+// depguardRule is the part of one depguard rule that the checks of the lint
+// configuration read. Deny holds objects with a pkg and a desc. It is decoded
+// loosely, so that an entry of another type is a named violation of
+// ruleDepguardRules, not a decode error that hides the whole configuration.
 type depguardRule struct {
 	ListMode string   `json:"list-mode"`
 	Files    []string `json:"files"`
 	Allow    []string `json:"allow"`
 	Deny     []any    `json:"deny"`
+}
+
+// denyPackages returns the pkg of every deny entry of r, in order. An entry
+// that is not an object with a string pkg contributes "".
+func (r depguardRule) denyPackages() []string {
+	pkgs := make([]string, 0, len(r.Deny))
+	for _, entry := range r.Deny {
+		pkg := ""
+		if m, ok := entry.(map[string]any); ok {
+			pkg, _ = m["pkg"].(string)
+		}
+		pkgs = append(pkgs, pkg)
+	}
+	return pkgs
 }
 
 // decodeLintConfig decodes the lint configuration the way golangci-lint reads
@@ -520,6 +559,48 @@ func ruleMatrixComplete(files []goFile, matrix map[string][]string) []string {
 	return out
 }
 
+// testOnlyFromLintConfig returns the packages that the depguard rule test-only
+// keeps out of non-test files, as directories relative to the module root: the
+// pkg of each deny entry of the rule, without the module path and without the
+// trailing $ or /. The packages are read from the rule, so that this file holds
+// no second copy of that list. It returns nil when the configuration does not
+// decode or the rule is missing, which ruleDepguardRules reports.
+func testOnlyFromLintConfig(data []byte, modPath string) []string {
+	cfg, err := decodeLintConfig(data)
+	if err != nil {
+		return nil
+	}
+	var pkgs []string
+	for _, pkg := range cfg.Linters.Settings.Depguard.Rules["test-only"].denyPackages() {
+		if rel, ok := strings.CutPrefix(pkg, modPath+"/"); ok {
+			pkgs = append(pkgs, strings.TrimSuffix(strings.TrimSuffix(rel, "$"), "/"))
+		}
+	}
+	slices.Sort(pkgs)
+	return slices.Compact(pkgs)
+}
+
+// ruleMatrixAllowsNoTestOnly: no matrix rule lets a package import a test-only
+// package, which only _test.go files may import, that is, the packages that
+// testOnly names (testOnlyFromLintConfig). The depguard rule test-only already
+// rejects the import in the non-test files of every package, so an allow entry
+// for one would be dead weight that says the opposite of the rule. An empty
+// testOnly is a violation: the check would be vacuous.
+func ruleMatrixAllowsNoTestOnly(matrix map[string][]string, testOnly []string) []string {
+	if len(testOnly) == 0 {
+		return []string{lintConfigFile + `: the depguard rule "test-only" denies no package of the module, so no package is known to be test-only`}
+	}
+	var out []string
+	for _, pkg := range slices.Sorted(maps.Keys(matrix)) {
+		for _, dep := range matrix[pkg] {
+			if inAnyTree(dep, testOnly) {
+				out = append(out, fmt.Sprintf("%s lists the test-only package %s as an allowed import", pkg, dep))
+			}
+		}
+	}
+	return out
+}
+
 // rulePurity (R-PER-06): the non-test files of the pure packages import none
 // of the packages that give access to the outside world and call no function
 // that reads the clock or waits.
@@ -656,19 +737,26 @@ func ruleEnglishComments(files []goFile) []string {
 	return out
 }
 
-// ruleAdapterSearchesNoPath: the Claude Code adapter has no default executable
+// ruleAdapterImportsNoExec: the Claude Code adapter has no default executable
 // and never searches PATH (package claudecode), so that a caller that forgot to
 // name an executable cannot reach whatever claude is on the search path. Its
-// non-test files do not reference exec.LookPath. A local name for the import is
-// resolved, and a dot import of os/exec is reported, because it hides every
-// reference. A caller that wants the CLI from PATH resolves it outside the
-// adapter and passes the absolute path in.
-func ruleAdapterSearchesNoPath(files []goFile) []string {
-	const why = "the adapter runs the absolute executable it is given and never searches PATH"
+// non-test files do not import os/exec, under any local name: exec.LookPath
+// searches PATH, and so does exec.Command with a name that holds no slash.
+// internal/runtime/process starts the command from the absolute path that the
+// adapter hands it, and New refuses a path that is not absolute, which is the
+// check that holds at run time. A caller that wants the CLI from PATH resolves
+// it outside the adapter and passes the absolute path in.
+func ruleAdapterImportsNoExec(files []goFile) []string {
+	const why = "the adapter runs the absolute executable it is given and never searches PATH; internal/runtime/process starts the command"
 	var out []string
 	for _, f := range nonTest(files) {
-		if inTree(f.Dir, "internal/runtime/claudecode") {
-			out = append(out, forbidRefs(f, map[string][]string{"os/exec": {"LookPath"}}, why)...)
+		if !inTree(f.Dir, "internal/runtime/claudecode") {
+			continue
+		}
+		for _, spec := range f.File.Imports {
+			if p := importPath(spec); p == "os/exec" {
+				out = append(out, fmt.Sprintf("%s: import %q is not allowed; %s", f.pos(spec), p, why))
+			}
 		}
 	}
 	return out
@@ -748,6 +836,98 @@ func ruleNoLintBypass(files []goFile) []string {
 	return out
 }
 
+// isLineDirective reports whether the text of a comment, with its delimiters,
+// looks like a line directive: the comment starts with //line or /*line and
+// the next character is a space or a tab. The Go scanner reads a directive of
+// the first form only at the start of a line and one of the second form
+// anywhere, so this over-approximates for the first form: any column counts.
+func isLineDirective(text string) bool {
+	for _, prefix := range []string{"//line", "/*line"} {
+		if rest, ok := strings.CutPrefix(text, prefix); ok && rest != "" && (rest[0] == ' ' || rest[0] == '\t') {
+			return true
+		}
+	}
+	return false
+}
+
+// ruleNoLineDirectives: no comment of any Go file, test files included, is a
+// line directive. golangci-lint reports a position after the directive has
+// renamed the file, and depguard selects the rules of a file by that name, so
+// a directive that names another file (a _test.go file, a file of another
+// package, a path that matches no rule) moves the file out of the rules that
+// govern it. The position in a violation is the real one, which is why it does
+// not come from goFile.pos: the file set applies the directive to it.
+func ruleNoLineDirectives(files []goFile) []string {
+	var out []string
+	for _, f := range files {
+		for _, cg := range f.File.Comments {
+			for _, c := range cg.List {
+				if isLineDirective(c.Text) {
+					out = append(out, fmt.Sprintf("%s: %q is a line directive; it renames the file for golangci-lint, which would then apply to the file the rules of the name that it gives",
+						f.Fset.PositionFor(c.Pos(), false), c.Text))
+				}
+			}
+		}
+	}
+	return out
+}
+
+// buildArchs are the architectures for which every file must be part of the
+// linux build, with no build tags and with cgo both off and on.
+var buildArchs = []string{"amd64", "arm64"}
+
+// ruleLinuxBuild: every loaded Go file is part of the build for linux on each
+// of buildArchs with no build tag, with cgo off and with cgo on, as go/build
+// reads the file name (a GOOS or GOARCH suffix) and its build constraint.
+// golangci-lint lints the files of the current build only, so a file that a
+// constraint leaves out of it, such as zz_windows.go, one that says
+// //go:build sometag, or one that says //go:build cgo or //go:build !cgo (the
+// dev shell and CI run with cgo on, a build with CGO_ENABLED=0 differs), escapes
+// every rule. A file that imports "C" is rejected too: go/build matches it with
+// cgo off, but it is built only with cgo, so whether it is linted depends on
+// the environment. root is the module root, which the file names are relative
+// to. open reads a file for go/build; nil reads the real file. A file that
+// go/build cannot read is a violation.
+func ruleLinuxBuild(root string, files []goFile, open func(name string) (io.ReadCloser, error)) []string {
+	var out []string
+	left := make(map[string][]string) // file name -> the targets that leave it out
+	var names []string
+	for _, arch := range buildArchs {
+		for _, cgo := range []bool{false, true} {
+			target := "linux/" + arch + " with cgo " + map[bool]string{false: "off", true: "on"}[cgo]
+			ctxt := build.Default
+			ctxt.GOOS, ctxt.GOARCH = "linux", arch
+			ctxt.BuildTags = nil
+			ctxt.CgoEnabled = cgo
+			ctxt.OpenFile = open
+			for _, f := range files {
+				ok, err := ctxt.MatchFile(filepath.Join(root, filepath.FromSlash(f.Dir)), path.Base(f.Name))
+				switch {
+				case err != nil:
+					out = append(out, fmt.Sprintf("%s: go/build cannot read the file for %s: %v", f.Name, target, err))
+				case !ok:
+					if left[f.Name] == nil {
+						names = append(names, f.Name)
+					}
+					left[f.Name] = append(left[f.Name], target)
+				}
+			}
+		}
+	}
+	for _, name := range names {
+		out = append(out, fmt.Sprintf("%s: go/build leaves the file out of the build for %s, with no build tags; golangci-lint lints only the files of the current build, so a file that a build constraint or a GOOS or GOARCH suffix excludes escapes every rule",
+			name, strings.Join(left[name], ", ")))
+	}
+	for _, f := range files {
+		for _, spec := range f.File.Imports {
+			if importPath(spec) == "C" {
+				out = append(out, fmt.Sprintf("%s: the file imports \"C\"; it is built only with cgo, so whether golangci-lint lints it depends on CGO_ENABLED and it can escape every rule", f.pos(spec)))
+			}
+		}
+	}
+	return out
+}
+
 // requiredArchitectureLinters are the architecture linters that
 // linters.enable of the lint configuration must list. Every name in
 // architectureLinters is protected from being switched off or silenced, and
@@ -793,6 +973,23 @@ func stringList(v any) (list []string, ok bool) {
 	return list, true
 }
 
+// exitCodeFailsTheRun reports whether v, the value of run.issues-exit-code, is
+// an integer from 1 to 255: the only values that give a status other than 0
+// whatever the shell, because the exit status has eight bits. A number with a
+// fraction is not one, although golangci-lint truncates it.
+func exitCodeFailsTheRun(v any) bool {
+	n, ok := v.(float64)
+	return ok && n >= 1 && n < 256 && n == float64(int(n))
+}
+
+// emptyBuildTags reports whether v, the value of run.build-tags, sets no tag:
+// it is absent (or null) or an empty list. A bare string is reported too,
+// although golangci-lint reads it as a list of one tag.
+func emptyBuildTags(v any) bool {
+	list, isList := v.([]any)
+	return v == nil || (isList && len(list) == 0)
+}
+
 // lintValueSet reports whether a value of the lint configuration deviates from
 // the zero value that means "not set": it is present and neither false nor an
 // empty string. An unexpected type counts as set.
@@ -816,7 +1013,17 @@ func lintValueSet(v any) bool { return v != nil && v != false && v != "" }
 //     issues.new-from-merge-base, which hide findings on unchanged lines;
 //   - run.tests set to anything but true: golangci-lint would stop linting the
 //     test files, which the module-wide depguard rules cover. The rule does not
-//     ask whether golangci-lint reads a string or a number as false.
+//     ask whether golangci-lint reads a string or a number as false;
+//   - run.issues-exit-code set to anything but an integer from 1 to 255:
+//     golangci-lint would exit with status 0 although it found issues, and CI
+//     would pass. golangci-lint 2.15.0 exits 0 for 0, 0.0, "0", false and "" and
+//     for 256 and -256, whose status is cut to eight bits. It exits 1 for null,
+//     1.5 and true, 2 for "2" and 3 for a list, an object and "x"; its own
+//     config verify rejects all of these. An allowlist is the safe form: a
+//     string, a boolean, a list, an object and a number with a fraction are
+//     reported although some of them are read as non-zero;
+//   - run.build-tags that are not absent or an empty list: they change which
+//     files are linted, as a build constraint does (ruleLinuxBuild).
 func ruleLintConfigKeepsArchitecture(data []byte, required, allowed []string) []string {
 	cfg, err := decodeLintConfig(data)
 	if err != nil {
@@ -878,6 +1085,12 @@ func ruleLintConfigKeepsArchitecture(data []byte, required, allowed []string) []
 	if v := cfg.Run.Tests; v != nil && v != true {
 		bad("run.tests is %#v, want true: golangci-lint would stop linting the test files", v)
 	}
+	if v := cfg.Run.IssuesExitCode; v != nil && !exitCodeFailsTheRun(v) {
+		bad("run.issues-exit-code is %#v, want it absent or an integer from 1 to 255: golangci-lint would exit with status 0 although it found issues", v)
+	}
+	if v := cfg.Run.BuildTags; !emptyBuildTags(v) {
+		bad("run.build-tags is %#v, want it absent or empty: build tags change which files are linted", v)
+	}
 	for _, m := range []struct {
 		name string
 		v    any
@@ -889,6 +1102,125 @@ func ruleLintConfigKeepsArchitecture(data []byte, required, allowed []string) []
 	} {
 		if lintValueSet(m.v) {
 			bad("issues.%s is set: it hides findings on unchanged lines", m.name)
+		}
+	}
+	return out
+}
+
+// validDepguardGlob reports whether an entry of the files list of a depguard
+// rule is one that depguard resolves against the module: a placeholder of its
+// own, or a glob that starts with ${base-path}/, possibly negated. Any other
+// glob is relative, which matches nothing, without any error.
+func validDepguardGlob(glob string) bool {
+	switch glob {
+	case "$all", "$test", "!$test":
+		return true
+	}
+	return strings.HasPrefix(glob, "${base-path}/") || strings.HasPrefix(glob, "!${base-path}/")
+}
+
+// validDepguardPackage reports whether an entry of an allow or deny list is
+// anchored: it is $gostd, ends in $ (the package alone) or ends in / (the
+// package's subtree). A bare prefix also matches look-alikes such as
+// internal/storagex, and encoding/json without $ would also ban
+// encoding/json/v2.
+func validDepguardPackage(pkg string) bool {
+	return pkg == "$gostd" || strings.HasSuffix(pkg, "$") || strings.HasSuffix(pkg, "/")
+}
+
+// ruleDepguardRules checks the depguard rules of the lint configuration, those
+// of the matrix and the others, for the mistakes that depguard and
+// golangci-lint accept without a word:
+//
+//   - a rule of required is missing, or has neither an allow nor a deny entry;
+//   - an entry of a files list is not $all, $test, !$test or a glob under
+//     ${base-path}/ (negated or not): validDepguardGlob;
+//   - an entry of an allow list, or the pkg of a deny entry, is not anchored:
+//     validDepguardPackage;
+//   - list-mode is lax, in any case: in that mode an allow entry overrides a
+//     deny entry, so a rule that bans a package is undone by one allow entry
+//     for it, and a deny rule of the module-wide ones would stop banning.
+//
+
+// Which packages a rule allows or bans is not read: the configuration is the
+// only place for that.
+func ruleDepguardRules(data []byte, required []string) []string {
+	cfg, err := decodeLintConfig(data)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	rules := cfg.Linters.Settings.Depguard.Rules
+	var out []string
+	for _, name := range required {
+		switch r, ok := rules[name]; {
+		case !ok:
+			out = append(out, fmt.Sprintf("%s: the depguard rule %q is missing: no linter reports a rule that is not there, so the import ban it holds would be gone", lintConfigFile, name))
+		case len(r.Allow) == 0 && len(r.Deny) == 0:
+			out = append(out, fmt.Sprintf("%s: depguard rule %q has neither an allow nor a deny entry: it bans nothing", lintConfigFile, name))
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(rules)) {
+		r := rules[name]
+		bad := func(format string, args ...any) {
+			out = append(out, fmt.Sprintf("%s: depguard rule %q: ", lintConfigFile, name)+fmt.Sprintf(format, args...))
+		}
+		if strings.EqualFold(r.ListMode, "lax") {
+			bad(`list-mode is %q: in lax mode an allow entry overrides a deny entry, so the rule could be undone by one allow entry; use "strict" or leave the mode out`, r.ListMode)
+		}
+		for _, glob := range r.Files {
+			if !validDepguardGlob(glob) {
+				bad(`files entry %q is not "$all", "$test", "!$test" or a glob under "${base-path}/": a relative glob matches nothing, without any error`, glob)
+			}
+		}
+		for _, pkg := range r.Allow {
+			if !validDepguardPackage(pkg) {
+				bad(`allow entry %q is not "$gostd" and does not end in "$" or "/": a bare prefix also matches look-alikes`, pkg)
+			}
+		}
+		for _, pkg := range r.denyPackages() {
+			if !validDepguardPackage(pkg) {
+				bad(`deny entry %q is not "$gostd" and does not end in "$" or "/": a bare prefix also matches look-alikes, and an entry that is no object with a pkg matches nothing`, pkg)
+			}
+		}
+	}
+	return out
+}
+
+// ruleForbidigoSettings checks the settings of forbidigo, the linter that holds
+// the separation of the core from command-line I/O (R-CLI-04), for the edits
+// that make it find nothing without a word: analyze-types is not true, so that
+// a pattern with a pkg never matches; the forbid list is empty or missing; an
+// entry of it is a bare pattern or has no pkg, or has a pattern that is not
+// anchored with ^ and $, so that it matches look-alikes of the name. It does
+// not read what the patterns forbid.
+func ruleForbidigoSettings(data []byte) []string {
+	cfg, err := decodeLintConfig(data)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	f := cfg.Linters.Settings.Forbidigo
+	var out []string
+	bad := func(format string, args ...any) {
+		out = append(out, lintConfigFile+": linters.settings.forbidigo: "+fmt.Sprintf(format, args...))
+	}
+	if f.AnalyzeTypes != true {
+		bad("analyze-types is %#v, want true: without type information a pattern that names a pkg matches nothing, and a renamed import, a function value and a dot import escape", f.AnalyzeTypes)
+	}
+	list, _ := f.Forbid.([]any)
+	if len(list) == 0 {
+		bad("forbid is %#v, want a non-empty list: nothing is forbidden", f.Forbid)
+	}
+	for i, item := range list {
+		entry, isObject := item.(map[string]any)
+		if !isObject {
+			bad("forbid[%d] is %#v, want an object with a pattern and a pkg: a bare pattern has no pkg", i, item)
+			continue
+		}
+		if pkg, _ := entry["pkg"].(string); pkg == "" {
+			bad("forbid[%d] has no pkg: a local variable named like the package would match", i)
+		}
+		if pattern, _ := entry["pattern"].(string); !strings.HasPrefix(pattern, "^") || !strings.HasSuffix(pattern, "$") {
+			bad("forbid[%d] has the pattern %q, which does not start with ^ and end with $: it would match look-alikes", i, pattern)
 		}
 	}
 	return out
@@ -933,10 +1265,16 @@ func TestArchitecture(t *testing.T) {
 		{"lint config keeps the architecture linters", func() []string {
 			return ruleLintConfigKeepsArchitecture(lintData, requiredArchitectureLinters, architectureExclusions)
 		}},
+		{"depguard rules are well formed and the rules outside the matrix exist", func() []string {
+			return ruleDepguardRules(lintData, moduleWideDepguardRules)
+		}},
+		{"forbidigo settings", func() []string { return ruleForbidigoSettings(lintData) }},
+		{"no line directives", func() []string { return ruleNoLineDirectives(files) }},
+		{"every file is part of the linux build", func() []string { return ruleLinuxBuild(root, files, nil) }},
 		{"no nolint for the architecture linters", func() []string { return ruleNoLintBypass(files) }},
 		{"R-PER-06 purity", func() []string { return rulePurity(files) }},
 		{"comments in English", func() []string { return ruleEnglishComments(files) }},
-		{"the Claude Code adapter searches no PATH", func() []string { return ruleAdapterSearchesNoPath(files) }},
+		{"the Claude Code adapter does not import os/exec", func() []string { return ruleAdapterImportsNoExec(files) }},
 		{"R-RUN-01 no host option literals in the core", func() []string { return ruleNoHostOptionLiterals(files) }},
 		{"R-WS-08 adapters write no files", func() []string { return ruleRuntimeWritesNoFiles(files) }},
 		{"R-PER-10 no deletion or truncation", func() []string { return ruleNoDeletion(files) }},
@@ -1139,6 +1477,18 @@ func TestRuleLintConfigKeepsArchitecture(t *testing.T) {
 		wantViolations(t, ruleLintConfigKeepsArchitecture(config(enabled+`, `+generated, noIssueOpts+run), required, nil), 0)
 	}
 
+	// run.issues-exit-code may be absent or an integer from 1 to 255 (2.15.0 exits
+	// with that status; null keeps its default of 1), and run.build-tags absent or
+	// empty.
+	for _, run := range []string{
+		`, "run": {"issues-exit-code": 1}`, `, "run": {"issues-exit-code": 2}`, `, "run": {"issues-exit-code": 255}`,
+		`, "run": {"issues-exit-code": null}`, `, "run": {"Issues-Exit-Code": 3}`,
+		`, "run": {"build-tags": []}`, `, "run": {"build-tags": null}`, `, "run": {"Build-Tags": []}`,
+		`, "run": {"issues-exit-code": 1, "build-tags": [], "tests": true}`,
+	} {
+		wantViolations(t, ruleLintConfigKeepsArchitecture(config(enabled+`, `+generated, noIssueOpts+run), required, nil), 0)
+	}
+
 	// An entry of the allowlist may name an architecture linter, and only an
 	// entry that equals it member for member.
 	withScoped := func(entry string) []byte {
@@ -1208,6 +1558,36 @@ func TestRuleLintConfigKeepsArchitecture(t *testing.T) {
 		{"run.tests is 0", string(config(enabled+`, `+generated, `, "run": {"tests": 0}`)), "run.tests is"},
 		{"run.tests is an empty string", string(config(enabled+`, `+generated, `, "run": {"tests": ""}`)), "run.tests is"},
 		{"run.tests in another case", string(config(enabled+`, `+generated, `, "Run": {"Tests": false}`)), "run.tests is false"},
+
+		// golangci-lint 2.15.0 exits with status 0 although it found issues for each
+		// of the first seven values (probed: 0, 0.0, "0", false and "" through weak
+		// decoding, 256 and -256 because the status has eight bits). The rest are
+		// reported because only an integer from 1 to 255 is known to work.
+		{"run.issues-exit-code is 0", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": 0}`)), "run.issues-exit-code is 0"},
+		{"run.issues-exit-code is 0.0", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": 0.0}`)), "run.issues-exit-code is 0"},
+		{"run.issues-exit-code is the string 0", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": "0"}`)), `run.issues-exit-code is "0"`},
+		{"run.issues-exit-code is false", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": false}`)), "run.issues-exit-code is false"},
+		{"run.issues-exit-code is an empty string", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": ""}`)), `run.issues-exit-code is ""`},
+		{"run.issues-exit-code is 256", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": 256}`)), "run.issues-exit-code is 256"},
+		{"run.issues-exit-code is -256", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": -256}`)), "run.issues-exit-code is -256"},
+		{"run.issues-exit-code is 1.5", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": 1.5}`)), "run.issues-exit-code is 1.5"},
+		{"run.issues-exit-code is 255.5", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": 255.5}`)), "run.issues-exit-code is 255.5"},
+		{"run.issues-exit-code is 0.5", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": 0.5}`)), "run.issues-exit-code is 0.5"},
+		{"run.issues-exit-code is negative", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": -1}`)), "run.issues-exit-code is -1"},
+		{"run.issues-exit-code is 1000", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": 1000}`)), "run.issues-exit-code is 1000"},
+		{"run.issues-exit-code is true", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": true}`)), "run.issues-exit-code is true"},
+		{"run.issues-exit-code is the string 2", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": "2"}`)), `run.issues-exit-code is "2"`},
+		{"run.issues-exit-code is a list", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": []}`)), "run.issues-exit-code is []interface"},
+		{"run.issues-exit-code is an object", string(config(enabled+`, `+generated, `, "run": {"issues-exit-code": {}}`)), "run.issues-exit-code is map"},
+		{"run.issues-exit-code in another case", string(config(enabled+`, `+generated, `, "RUN": {"Issues-Exit-Code": 0}`)), "run.issues-exit-code is 0"},
+		{"run.issues-exit-code next to valid members", string(config(enabled+`, `+generated, `, "run": {"tests": true, "issues-exit-code": 0, "build-tags": []}`)), "run.issues-exit-code is 0"},
+
+		{"run.build-tags with a tag", string(config(enabled+`, `+generated, `, "run": {"build-tags": ["integration"]}`)), "run.build-tags is"},
+		{"run.build-tags with two tags", string(config(enabled+`, `+generated, `, "run": {"build-tags": ["a", "b"]}`)), "run.build-tags is"},
+		{"run.build-tags is a string", string(config(enabled+`, `+generated, `, "run": {"build-tags": "integration"}`)), `run.build-tags is "integration"`},
+		{"run.build-tags is an empty string", string(config(enabled+`, `+generated, `, "run": {"build-tags": ""}`)), `run.build-tags is ""`},
+		{"run.build-tags is an object", string(config(enabled+`, `+generated, `, "run": {"build-tags": {"a": 1}}`)), "run.build-tags is map"},
+		{"run.build-tags in another case", string(config(enabled+`, `+generated, `, "Run": {"BUILD-TAGS": ["x"]}`)), "run.build-tags is"},
 
 		{"not JSON", `{"linters": `, lintConfigFile},
 		{"empty", ``, lintConfigFile},
@@ -1319,6 +1699,209 @@ func TestArchitectureExclusionsAreTheForbidigoScope(t *testing.T) {
 			if got := check(enable, rules...); len(got) == 0 {
 				t.Errorf("entry %d with %s: no violation", i, name)
 			}
+		}
+	}
+}
+
+func TestRuleDepguardRules(t *testing.T) {
+	// The names that the architecture test requires are written in lower case,
+	// because decodeLintConfig lower-cases the rule names it reads, and are unique.
+	seen := make(map[string]bool)
+	for _, name := range moduleWideDepguardRules {
+		if name != strings.ToLower(name) || seen[name] {
+			t.Errorf("moduleWideDepguardRules: %q is not lower case or is listed twice", name)
+		}
+		seen[name] = true
+	}
+
+	required := []string{"no-json-v1", "starts-no-process"}
+	config := func(rules string) []byte {
+		return []byte(`{"linters": {"settings": {"depguard": {"rules": {` + rules + `}}}}}`)
+	}
+	const (
+		noJSON  = `"no-json-v1": {"files": ["$all"], "deny": [{"pkg": "encoding/json$", "desc": "v2"}]}`
+		noProc  = `"starts-no-process": {"files": ["${base-path}/internal/agent/**", "${base-path}/internal/runtime/fake/**", "!$test"], "deny": [{"pkg": "os/exec$"}, {"pkg": "syscall$"}]}`
+		matrix  = `"internal/x": {"list-mode": "strict", "files": ["${base-path}/internal/x/*.go", "!$test"], "allow": ["$gostd", "example.com/bellona/internal/y$"]}`
+		storage = `"storage-importers": {"files": ["$all", "!$test", "!${base-path}/internal/engine/**"], "deny": [{"pkg": "example.com/bellona/internal/storage$"}, {"pkg": "example.com/bellona/internal/storage/"}]}`
+		std     = `"stdlib-or-module": {"files": ["$all"], "list-mode": "strict", "allow": ["$gostd", "example.com/bellona$", "example.com/bellona/"]}`
+	)
+	wantViolations(t, ruleDepguardRules(config(noJSON+`, `+noProc+`, `+matrix+`, `+storage+`, `+std), required), 0)
+	// strict and original, which is the default, keep a deny entry in force.
+	for _, mode := range []string{`"list-mode": "strict", `, `"list-mode": "original", `, `"list-mode": "Strict", `, ``} {
+		wantViolations(t, ruleDepguardRules(config(`"no-json-v1": {`+mode+`"files": ["$all"], "deny": [{"pkg": "encoding/json$"}]}, `+noProc), required), 0)
+	}
+	// A rule without files applies to every file (depguard's default is $all).
+	wantViolations(t, ruleDepguardRules(config(`"no-json-v1": {"deny": [{"pkg": "encoding/json$"}]}, `+noProc), required), 0)
+	wantViolations(t, ruleDepguardRules(config(noJSON+`, `+noProc), nil), 0)
+
+	for _, tt := range []struct {
+		name, rules string
+		required    []string
+		want        []string
+	}{
+		// The four seeds of the review that concern depguard.
+		{"a deleted module-wide rule", noProc, required, []string{`the depguard rule "no-json-v1" is missing`}},
+		{"a deleted module-wide rule, the other one", noJSON, required, []string{`the depguard rule "starts-no-process" is missing`}},
+		{"both deleted", matrix, required, []string{`"no-json-v1" is missing`, `"starts-no-process" is missing`}},
+		{"no rule at all", ``, required, []string{`"no-json-v1" is missing`, `"starts-no-process" is missing`}},
+		{"a rule that is spelled in another case", `"No-JSON-v1": {"files": ["$all"], "deny": [{"pkg": "encoding/json$"}]}, ` + noProc, required, nil}, // folded to lower case: present
+		{"a rule that is renamed", `"no-json": {"files": ["$all"], "deny": [{"pkg": "encoding/json$"}]}, ` + noProc, required, []string{`"no-json-v1" is missing`}},
+		{"a relative glob in starts-no-process", noJSON + `, "starts-no-process": {"files": ["internal/agent/**", "!$test"], "deny": [{"pkg": "os/exec$"}]}`, required,
+			[]string{`depguard rule "starts-no-process"`, `files entry "internal/agent/**"`}},
+		{"a relative glob with a dot", noJSON + `, "starts-no-process": {"files": ["./internal/agent/**"], "deny": [{"pkg": "os/exec$"}]}`, required, []string{`files entry "./internal/agent/**"`}},
+		{"a glob that starts with a negated relative path", noJSON + `, "starts-no-process": {"files": ["!internal/agent/**"], "deny": [{"pkg": "os/exec$"}]}`, required, []string{`files entry "!internal/agent/**"`}},
+		{"a base-path glob without the slash", noJSON + `, "starts-no-process": {"files": ["${base-path}internal/agent/**"], "deny": [{"pkg": "os/exec$"}]}`, required, []string{"files entry"}},
+		{"a placeholder that is no placeholder", noJSON + `, "starts-no-process": {"files": ["$any"], "deny": [{"pkg": "os/exec$"}]}`, required, []string{`files entry "$any"`}},
+		{"a negated all", noJSON + `, "starts-no-process": {"files": ["!$all"], "deny": [{"pkg": "os/exec$"}]}`, required, []string{`files entry "!$all"`}},
+		{"a relative glob in a matrix rule", `"internal/x": {"list-mode": "strict", "files": ["internal/x/*.go", "!$test"], "allow": ["$gostd"]}`, nil, []string{`depguard rule "internal/x"`, "files entry"}},
+		{"a relative glob in another case", noJSON + `, "starts-no-process": {"Files": ["internal/agent/**"], "deny": [{"pkg": "os/exec$"}]}`, required, []string{"files entry"}},
+		// A lax rule lets an allow entry override a deny entry (probed with test-only,
+		// lax and an allow entry for internal/testutil/gitrepo, imported from tools/).
+		{"lax list-mode in a rule that denies", `"test-only": {"files": ["$all", "!$test"], "list-mode": "lax", "allow": ["example.com/bellona/internal/testutil/gitrepo$"], "deny": [{"pkg": "example.com/bellona/internal/testutil$"}]}, ` + noJSON + `, ` + noProc, required, []string{`depguard rule "test-only"`, `list-mode is "lax"`}},
+		{"lax list-mode in capitals", `"no-json-v1": {"files": ["$all"], "list-mode": "LAX", "deny": [{"pkg": "encoding/json$"}]}, ` + noProc, required, []string{`list-mode is "LAX"`}},
+		{"lax list-mode in mixed case", `"no-json-v1": {"files": ["$all"], "list-mode": "Lax", "deny": [{"pkg": "encoding/json$"}]}, ` + noProc, required, []string{`list-mode is "Lax"`}},
+		{"lax list-mode under a member name in another case", `"no-json-v1": {"files": ["$all"], "List-Mode": "lax", "deny": [{"pkg": "encoding/json$"}]}, ` + noProc, required, []string{`list-mode is "lax"`}},
+		{"lax list-mode in a rule that is not required", noJSON + `, ` + noProc + `, "extra": {"list-mode": "lax", "allow": ["example.com/x/"]}`, required, []string{`depguard rule "extra"`, "list-mode"}},
+		{"lax list-mode in a matrix rule", `"internal/x": {"list-mode": "lax", "files": ["${base-path}/internal/x/*.go", "!$test"], "allow": ["$gostd"]}`, nil, []string{`depguard rule "internal/x"`, "list-mode"}},
+		// Unanchored package entries.
+		{"a deny entry without $", `"no-json-v1": {"files": ["$all"], "deny": [{"pkg": "encoding/json"}]}, ` + noProc, required, []string{`deny entry "encoding/json"`}},
+		{"a deny entry of a prefix", `"no-json-v1": {"files": ["$all"], "deny": [{"pkg": "encoding/js"}]}, ` + noProc, required, []string{`deny entry "encoding/js"`}},
+		{"a deny entry without pkg", `"no-json-v1": {"files": ["$all"], "deny": [{"desc": "v2"}]}, ` + noProc, required, []string{`deny entry ""`}},
+		{"a deny entry that is a string", `"no-json-v1": {"files": ["$all"], "deny": ["encoding/json$"]}, ` + noProc, required, []string{`deny entry ""`}},
+		{"a deny entry with a pkg that is no string", `"no-json-v1": {"files": ["$all"], "deny": [{"pkg": 1}]}, ` + noProc, required, []string{`deny entry ""`}},
+		{"an allow entry without $", std + `, "internal/x": {"list-mode": "strict", "files": ["${base-path}/internal/x/*.go", "!$test"], "allow": ["$gostd", "example.com/bellona/internal/y"]}`, nil, []string{`allow entry "example.com/bellona/internal/y"`}},
+		{"an allow entry of the module without anchor", `"stdlib-or-module": {"files": ["$all"], "list-mode": "strict", "allow": ["$gostd", "example.com/bellona"]}`, nil, []string{`allow entry "example.com/bellona"`}},
+		{"an allow entry that is $gostd in another form", `"stdlib-or-module": {"files": ["$all"], "list-mode": "strict", "allow": ["$GOSTD"]}`, nil, []string{`allow entry "$GOSTD"`}},
+		{"a rule name in another case with a bad entry", `"No-JSON-v1": {"files": ["$all"], "deny": [{"pkg": "encoding/json"}]}, ` + noProc, required, []string{`depguard rule "no-json-v1"`}},
+		// A rule that exists but bans nothing.
+		{"a required rule without entries", `"no-json-v1": {"files": ["$all"]}, ` + noProc, required, []string{`"no-json-v1" has neither an allow nor a deny entry`}},
+		{"a required rule with empty lists", `"no-json-v1": {"files": ["$all"], "allow": [], "deny": []}, ` + noProc, required, []string{"has neither an allow nor a deny entry"}},
+	} {
+		got := ruleDepguardRules(config(tt.rules), tt.required)
+		if tt.want == nil {
+			wantViolations(t, got, 0)
+			continue
+		}
+		if len(got) == 0 {
+			t.Errorf("%s: no violation", tt.name)
+			continue
+		}
+		for _, frag := range tt.want {
+			if !strings.Contains(strings.Join(got, "\n"), frag) {
+				t.Errorf("%s: violations do not mention %q:\n%s", tt.name, frag, strings.Join(got, "\n"))
+			}
+		}
+	}
+
+	// A rule that is not required may have no entries (it is a rule of the
+	// matrix or of a later addition), but its entries are still checked.
+	wantViolations(t, ruleDepguardRules(config(noJSON+`, `+noProc+`, "extra": {"files": ["$all"]}`), required), 0)
+	wantViolations(t, ruleDepguardRules(config(noJSON+`, `+noProc+`, "extra": {"files": ["x/*.go"], "allow": ["y"], "deny": [{"pkg": "z"}]}`), required), 3, `depguard rule "extra"`)
+
+	// A configuration that does not decode is one violation.
+	for _, data := range []string{``, `{"linters": `, `{"linters": {"settings": {"depguard": {"rules": {"a": {"allow": "x"}}}}}}`,
+		`{"linters": {"settings": {"depguard": {"rules": {"a": {}, "A": {}}}}}}`} {
+		wantViolations(t, ruleDepguardRules([]byte(data), required), 1, lintConfigFile)
+	}
+}
+
+func TestRuleForbidigoSettings(t *testing.T) {
+	config := func(settings string) []byte {
+		return []byte(`{"linters": {"settings": {"forbidigo": {` + settings + `}}}}`)
+	}
+	const (
+		entry   = `{"pattern": "^os\\.(Stdin|Exit)$", "pkg": "^os$", "msg": "no CLI I/O"}`
+		entry2  = `{"pattern": "^fmt\\.Print$", "pkg": "^fmt$"}`
+		analyze = `"analyze-types": true`
+	)
+	wantViolations(t, ruleForbidigoSettings(config(analyze+`, "forbid": [`+entry+`]`)), 0)
+	wantViolations(t, ruleForbidigoSettings(config(analyze+`, "forbid": [`+entry+`, `+entry2+`]`)), 0)
+	wantViolations(t, ruleForbidigoSettings(config(`"Analyze-Types": true, "Forbid": [{"Pattern": "^a$", "PKG": "^b$"}]`)), 0)
+
+	for _, tt := range []struct{ name, settings, want string }{
+		// The two seeds of the review that concern forbidigo.
+		{"analyze-types is false", `"analyze-types": false, "forbid": [` + entry + `]`, "analyze-types is false"},
+		{"a forbid entry without pkg", analyze + `, "forbid": [{"pattern": "^os\\.Exit$", "msg": "x"}]`, "forbid[0] has no pkg"},
+		// The same family.
+		{"analyze-types is absent", `"forbid": [` + entry + `]`, "analyze-types is <nil>"},
+		{"analyze-types is null", `"analyze-types": null, "forbid": [` + entry + `]`, "analyze-types is <nil>"},
+		{"analyze-types is the string true", `"analyze-types": "true", "forbid": [` + entry + `]`, `analyze-types is "true"`},
+		{"analyze-types is 1", `"analyze-types": 1, "forbid": [` + entry + `]`, "analyze-types is 1"},
+		{"analyze-types in another case", `"Analyze-Types": false, "forbid": [` + entry + `]`, "analyze-types is false"},
+		{"an empty forbid list", analyze + `, "forbid": []`, "forbid is []interface {}{}, want a non-empty list"},
+		{"no forbid list", analyze, "forbid is <nil>"},
+		{"a null forbid list", analyze + `, "forbid": null`, "forbid is <nil>"},
+		{"a forbid list that is a string", analyze + `, "forbid": "^os\\.Exit$"`, "want a non-empty list"},
+		{"a forbid entry that is a bare pattern", analyze + `, "forbid": ["^os\\.Exit$"]`, "forbid[0] is"},
+		{"a forbid entry with an empty pkg", analyze + `, "forbid": [{"pattern": "^os\\.Exit$", "pkg": ""}]`, "forbid[0] has no pkg"},
+		{"a forbid entry with a pkg that is no string", analyze + `, "forbid": [{"pattern": "^os\\.Exit$", "pkg": 1}]`, "forbid[0] has no pkg"},
+		{"the second forbid entry has no pkg", analyze + `, "forbid": [` + entry + `, {"pattern": "^fmt\\.Print$"}]`, "forbid[1] has no pkg"},
+		{"a pattern that is not anchored at the start", analyze + `, "forbid": [{"pattern": "os\\.Exit$", "pkg": "^os$"}]`, "forbid[0] has the pattern"},
+		{"a pattern that is not anchored at the end", analyze + `, "forbid": [{"pattern": "^os\\.Exit", "pkg": "^os$"}]`, "forbid[0] has the pattern"},
+		{"a pattern that is missing", analyze + `, "forbid": [{"pkg": "^os$"}]`, "forbid[0] has the pattern"},
+		{"an empty pattern", analyze + `, "forbid": [{"pattern": "", "pkg": "^os$"}]`, "forbid[0] has the pattern"},
+		{"a pattern that is no string", analyze + `, "forbid": [{"pattern": 1, "pkg": "^os$"}]`, "forbid[0] has the pattern"},
+	} {
+		got := ruleForbidigoSettings(config(tt.settings))
+		if len(got) == 0 {
+			t.Errorf("%s: no violation", tt.name)
+			continue
+		}
+		if !strings.Contains(strings.Join(got, "\n"), tt.want) {
+			t.Errorf("%s: violations do not mention %q:\n%s", tt.name, tt.want, strings.Join(got, "\n"))
+		}
+	}
+
+	// Each fault is one violation, and the faults of different entries add up.
+	wantViolations(t, ruleForbidigoSettings(config(`"analyze-types": false, "forbid": [{"pattern": "os"}, "x"]`)), 4)
+	wantViolations(t, ruleForbidigoSettings([]byte(`{"linters": {}}`)), 2, "analyze-types", "forbid")
+	wantViolations(t, ruleForbidigoSettings([]byte(`{}`)), 2)
+
+	// A configuration that does not decode is one violation.
+	for _, data := range []string{``, `{"linters": `, `{"linters": {"settings": {"forbidigo": {"analyze-types": true, "Analyze-Types": true}}}}`} {
+		wantViolations(t, ruleForbidigoSettings([]byte(data)), 1, lintConfigFile)
+	}
+}
+
+func TestRuleMatrixAllowsNoTestOnly(t *testing.T) {
+	testOnly := []string{"internal/testutil", "internal/runtime/fake"}
+	ok := map[string][]string{
+		"internal/runtime/fake": {"internal/agent", "internal/domain"},
+		"internal/engine":       {"internal/agent", "internal/storage"},
+		"internal/testutil/a":   {},
+		"internal/testutilx":    {},
+	}
+	wantViolations(t, ruleMatrixAllowsNoTestOnly(ok, testOnly), 0)
+
+	// A package that is a test-only package itself may be a key of the matrix, but no
+	// rule may allow it, the package itself or any package below it.
+	for _, dep := range []string{"internal/testutil", "internal/testutil/gitrepo", "internal/runtime/fake", "internal/runtime/fake/sub"} {
+		matrix := map[string][]string{"internal/engine": {"internal/agent", dep}, "internal/domain": {}}
+		wantViolations(t, ruleMatrixAllowsNoTestOnly(matrix, testOnly), 1, "internal/engine lists the test-only package "+dep)
+	}
+	// A look-alike of the name is not a test-only package, and two rules are two violations.
+	wantViolations(t, ruleMatrixAllowsNoTestOnly(map[string][]string{"internal/a": {"internal/testutilx", "internal/runtime/faker"}}, testOnly), 0)
+	wantViolations(t, ruleMatrixAllowsNoTestOnly(map[string][]string{
+		"internal/a": {"internal/testutil/gitrepo"}, "internal/b": {"internal/runtime/fake"},
+	}, testOnly), 2, "internal/a lists", "internal/b lists")
+
+	// Without a test-only package the check would pass for any matrix.
+	wantViolations(t, ruleMatrixAllowsNoTestOnly(ok, nil), 1, `rule "test-only" denies no package`)
+	wantViolations(t, ruleMatrixAllowsNoTestOnly(nil, []string{}), 1, `rule "test-only" denies no package`)
+}
+
+func TestTestOnlyFromLintConfig(t *testing.T) {
+	config := `{"linters": {"settings": {"depguard": {"rules": {"Test-Only": {"files": ["$all", "!$test"], "deny": [
+		{"pkg": "example.com/bellona/internal/testutil$"}, {"pkg": "example.com/bellona/internal/testutil/"},
+		{"pkg": "example.com/bellona/internal/runtime/fake$", "desc": "x"}, {"pkg": "example.com/bellona/internal/runtime/fake/"},
+		{"pkg": "example.com/other/zz$"}, "example.com/bellona/internal/str$", {"desc": "no pkg"}]}}}}}}`
+	want := []string{"internal/runtime/fake", "internal/testutil"}
+	if got := testOnlyFromLintConfig([]byte(config), testModule); !slices.Equal(got, want) {
+		t.Errorf("testOnlyFromLintConfig = %q, want %q", got, want)
+	}
+	for _, data := range []string{``, `{"linters": `, `{}`, `{"linters": {"settings": {"depguard": {"rules": {"other": {"deny": [{"pkg": "example.com/bellona/internal/x$"}]}}}}}}`} {
+		if got := testOnlyFromLintConfig([]byte(data), testModule); len(got) != 0 {
+			t.Errorf("testOnlyFromLintConfig(%q) = %q, want none", data, got)
 		}
 	}
 }
@@ -1562,36 +2145,48 @@ func TestRuleEnglishComments(t *testing.T) {
 	}
 }
 
-func TestRuleAdapterSearchesNoPath(t *testing.T) {
+func TestRuleAdapterImportsNoExec(t *testing.T) {
 	bad := []struct{ name, src, want string }{
-		{"internal/runtime/claudecode/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"claude\") }", "os/exec.LookPath"},
-		{"internal/runtime/claudecode/a.go", "package p\nimport x \"os/exec\"\nvar look = x.LookPath", "os/exec.LookPath"},
-		{"internal/runtime/claudecode/a.go", "package p\nimport . \"os/exec\"", "dot import of os/exec"},
-		{"internal/runtime/claudecode/sub/a.go", "package p\nimport \"os/exec\"\nfunc f() { _, _ = exec.LookPath(\"claude\") }", "never searches PATH"},
+		{"internal/runtime/claudecode/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"claude\") }", `"os/exec"`},
+		{"internal/runtime/claudecode/a.go", "package p\nimport x \"os/exec\"\nvar look = x.LookPath", `"os/exec"`},
+		{"internal/runtime/claudecode/a.go", "package p\nimport . \"os/exec\"", `"os/exec"`},
+		{"internal/runtime/claudecode/a.go", "package p\nimport _ \"os/exec\"", `"os/exec"`},
+		// exec.Command with a name that holds no slash searches PATH as well, and
+		// so does a command that is built and never started.
+		{"internal/runtime/claudecode/a.go", "package p\nimport \"os/exec\"\nfunc f() { _ = exec.Command(\"claude\") }", "never searches PATH"},
+		{"internal/runtime/claudecode/a.go", "package p\nimport \"os/exec\"\nfunc f() { _ = exec.Command(\"/usr/bin/claude\") }", "internal/runtime/process starts the command"},
+		{"internal/runtime/claudecode/sub/a.go", "package p\nimport \"os/exec\"\nfunc f() { _, _ = exec.LookPath(\"claude\") }", "internal/runtime/claudecode/sub/a.go:2"},
+		{"internal/runtime/claudecode/a.go", "package p\nimport (\n\t\"fmt\"\n\t\"os/exec\"\n)\nvar _ = fmt.Sprint", "a.go:4"},
 	}
 	for _, tt := range bad {
-		wantViolations(t, ruleAdapterSearchesNoPath([]goFile{synth(t, tt.name, tt.src)}), 1, tt.want)
+		wantViolations(t, ruleAdapterImportsNoExec([]goFile{synth(t, tt.name, tt.src)}), 1, tt.want)
 	}
-	// Two references are two violations.
-	wantViolations(t, ruleAdapterSearchesNoPath([]goFile{synth(t, "internal/runtime/claudecode/a.go",
-		"package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"a\"); exec.LookPath(\"b\") }")}), 2)
+	// Two files are two violations, and so are two imports in one file.
+	wantViolations(t, ruleAdapterImportsNoExec([]goFile{
+		synth(t, "internal/runtime/claudecode/a.go", "package p\nimport \"os/exec\""),
+		synth(t, "internal/runtime/claudecode/b.go", "package p\nimport e \"os/exec\""),
+	}), 2)
+	wantViolations(t, ruleAdapterImportsNoExec([]goFile{synth(t, "internal/runtime/claudecode/a.go",
+		"package p\nimport (\n\t\"os/exec\"\n\te \"os/exec\"\n)")}), 2)
 
 	clean := []struct{ name, src string }{
 		{"internal/runtime/claudecode/a_test.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"claude\") }"},
+		{"internal/runtime/claudecode/sub/a_test.go", "package p\nimport \"os/exec\""},
 		{"internal/testutil/gitrepo/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"git\") }"},
 		{"internal/runtime/claudecodex/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"claude\") }"},
 		{"internal/runtime/process/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"x\") }"},
 		{"internal/engine/a.go", "package p\nimport \"os/exec\"\nfunc f() { exec.LookPath(\"x\") }"},
 		{"cmd/bellona/main.go", "package main\nimport \"os/exec\"\nfunc main() { exec.LookPath(\"claude\") }"},
-		// A comment may mention it, and the adapter may run a command by path.
+		// A comment may mention it, and the adapter may use the packages around exec.
 		{"internal/runtime/claudecode/a.go", "package p\n// A caller that wants PATH resolves it with exec.LookPath first.\nvar a = 1"},
-		{"internal/runtime/claudecode/a.go", "package p\nimport \"os/exec\"\nfunc f() { _ = exec.Command(\"/usr/bin/claude\") }"},
-		// A method of another type with the same name is not exec.
+		{"internal/runtime/claudecode/a.go", "package p\nimport (\"os\"; \"os/signal\"; \"path/filepath\")\nvar _ = []any{os.Getpid, signal.Notify, filepath.IsAbs}"},
+		{"internal/runtime/claudecode/a.go", "package p\nimport \"example.com/m/os/exec\""},
+		// A method of another type with the same name is not the package.
 		{"internal/runtime/claudecode/a.go", "package p\ntype t struct{}\nfunc (t) LookPath(string) {}\nfunc f(x t) { x.LookPath(\"p\") }"},
 		{"internal/runtime/claudecode/a.go", "package p\nfunc f() { exec := 1; _ = exec }"},
 	}
 	for _, tt := range clean {
-		wantViolations(t, ruleAdapterSearchesNoPath([]goFile{synth(t, tt.name, tt.src)}), 0)
+		wantViolations(t, ruleAdapterImportsNoExec([]goFile{synth(t, tt.name, tt.src)}), 0)
 	}
 }
 
@@ -1644,6 +2239,215 @@ func TestRuleNoLintBypass(t *testing.T) {
 	} {
 		wantViolations(t, ruleNoLintBypass([]goFile{synth(t, "internal/a/a.go", src)}), 0)
 	}
+}
+
+func TestRuleNoLineDirectives(t *testing.T) {
+	// The sources are interpreted strings, so that no line of this file starts
+	// with a directive.
+	bad := []struct{ name, src string }{
+		// The three seeds of the review: each renames the file for golangci-lint.
+		{"internal/projection/a.go", "/*line zz_line_test.go:1*/package projection\nimport _ \"example.com/m/internal/storage\"\n"},
+		{"tools/zz/a.go", "/*line /elsewhere/zz_test.go:1*/package zz\nimport _ \"example.com/m/internal/storage\"\n"},
+		{"internal/domain/a.go", "package domain\n/*line zz.txt:1*/\nimport _ \"encoding/json\"\n"},
+		// Both forms, a tab after the word, no file name, a column, and every kind of file.
+		{"internal/a/a.go", "package p\n\n//line zz.go:10\nvar a = 1\n"},
+		{"internal/a/a.go", "package p\n\n//line :10\nvar a = 1\n"},
+		{"internal/a/a.go", "package p\n\n//line\tzz.go:10\nvar a = 1\n"},
+		{"internal/a/a.go", "package p\n\nvar a = 1 //line zz.go:10\n"},
+		{"internal/a/a.go", "package p\n\n\t//line zz.go:10:3\nvar a = 1\n"},
+		{"internal/a/a.go", "package p\n\nvar a = /*line zz.go:10:3*/ 1\n"},
+		{"internal/a/a.go", "package p\n\n/*line\tzz.go:10*/\nvar a = 1\n"},
+		{"internal/a/a.go", "//line zz.go:10\npackage p\n"},
+		{"internal/a/a_test.go", "package p\n\n//line zz.go:10\nvar a = 1\n"},
+		{"a.go", "package p\n\n//line zz.go:10\nvar a = 1\n"},
+		{"cmd/bellona/main.go", "package main\n\n//line zz.go:10\nfunc main() {}\n"},
+	}
+	for _, tt := range bad {
+		wantViolations(t, ruleNoLineDirectives([]goFile{synth(t, tt.name, tt.src)}), 1, tt.name, "line directive")
+	}
+
+	clean := []string{
+		"package p\n\n//line\nvar a = 1\n",
+		"package p\n\n//lines of text\nvar a = 1\n",
+		"package p\n\n//linex zz.go:10\nvar a = 1\n",
+		"package p\n\n// line zz.go:10\nvar a = 1\n",
+		"package p\n\n/* line zz.go:10 */\nvar a = 1\n",
+		"package p\n\n/*lines*/\nvar a = 1\n",
+		"package p\n\n// a //line directive in prose\nvar a = 1\n",
+		"package p\n\n// A directive starts with //line and a space.\nvar a = 1\n",
+		"package p\n\n//go:generate echo //line zz.go:10\nvar a = 1\n",
+		"package p\n\nvar a = \"//line zz.go:10\"\nvar b = `/*line zz.go:10*/`\n",
+		"package p\n\nvar a = 1 // line\n",
+	}
+	for _, src := range clean {
+		wantViolations(t, ruleNoLineDirectives([]goFile{synth(t, "internal/a/a.go", src)}), 0)
+	}
+
+	// Two directives are two violations.
+	wantViolations(t, ruleNoLineDirectives([]goFile{synth(t, "internal/a/a.go",
+		"package p\n\n//line zz.go:10\nvar a = 1\n/*line yy.go:5*/\nvar b = 2\n")}), 2)
+
+	// The violation names the real position of the comment. The file set applies
+	// a directive to the lines after it, so a position that it adjusted would
+	// name the file that the first directive gives and a line of that file.
+	got := ruleNoLineDirectives([]goFile{synth(t, "internal/a/a.go", "//line fake.go:100\n//line zz.go:5\npackage p\n")})
+	wantViolations(t, got, 2, "internal/a/a.go:1:1", "internal/a/a.go:2:1")
+	for _, v := range got {
+		if !strings.HasPrefix(v, "internal/a/a.go:") {
+			t.Errorf("a violation starts with the file of a directive, not the real position:\n%s", v)
+		}
+	}
+}
+
+func TestIsLineDirective(t *testing.T) {
+	for text, want := range map[string]bool{
+		"//line a.go:1":     true,
+		"//line :1":         true,
+		"//line\ta.go:1":    true,
+		"/*line a.go:1*/":   true,
+		"/*line :1:2*/":     true,
+		"/*line\ta.go:1*/":  true,
+		"//line":            false,
+		"/*line":            false,
+		"//linea.go:1":      false,
+		"// line a.go:1":    false,
+		"/* line a.go:1 */": false,
+		"//lines":           false,
+		"//go:line a.go:1":  false,
+		"":                  false,
+	} {
+		if got := isLineDirective(text); got != want {
+			t.Errorf("isLineDirective(%q) = %v, want %v", text, got, want)
+		}
+	}
+}
+
+// linuxBuild runs ruleLinuxBuild on synthetic files, name to source, under the
+// module root /module. go/build reads the sources from memory.
+func linuxBuild(t *testing.T, sources map[string]string) []string {
+	t.Helper()
+	const root = "/module"
+	contents := make(map[string]string)
+	var files []goFile
+	for _, name := range slices.Sorted(maps.Keys(sources)) {
+		contents[filepath.Join(root, filepath.FromSlash(name))] = sources[name]
+		files = append(files, synth(t, name, sources[name]))
+	}
+	return ruleLinuxBuild(root, files, func(name string) (io.ReadCloser, error) {
+		src, ok := contents[name]
+		if !ok {
+			return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+		}
+		return io.NopCloser(strings.NewReader(src)), nil
+	})
+}
+
+func TestRuleLinuxBuild(t *testing.T) {
+	const plain = "package p\n"
+	clean := map[string]string{
+		"main.go":                       plain,
+		"internal/a/a.go":               plain,
+		"internal/a/a_test.go":          plain,
+		"internal/a/a_linux.go":         plain,
+		"internal/a/a_linux_test.go":    plain,
+		"internal/a/a_unix.go":          plain, // unix is no GOOS suffix: only a //go:build line can name it
+		"internal/a/b.go":               "//go:build linux\n\npackage p\n",
+		"internal/a/c.go":               "//go:build !windows\n\npackage p\n",
+		"internal/a/d.go":               "//go:build unix && (amd64 || arm64)\n\npackage p\n",
+		"internal/a/e.go":               "//go:build go1.21\n\npackage p\n",
+		"internal/a/f.go":               "// Copyright text.\n\n//go:build !sometag\n\npackage p\n",
+		"internal/a/g.go":               "// +build linux\n\npackage p\n",
+		"internal/a/h.go":               "//go:build cgo || !cgo\n\npackage p\n", // part of the build whatever CGO_ENABLED says
+		"internal/a/sub/windowsfile.go": plain,
+	}
+	wantViolations(t, linuxBuild(t, clean), 0)
+
+	// Each of these is left out of the build for some targets, and the violation
+	// names the file and exactly those targets. A file name that says windows is
+	// decided by the name, a build line by the content that go/build reads, so
+	// both kinds are here. cgo and !cgo are left out of half of the targets: the
+	// dev shell and CI build with cgo on, so a file that says !cgo is never
+	// linted there, and one that says cgo is left out when CGO_ENABLED is 0.
+	const (
+		amd64Off = "linux/amd64 with cgo off"
+		amd64On  = "linux/amd64 with cgo on"
+		arm64Off = "linux/arm64 with cgo off"
+		arm64On  = "linux/arm64 with cgo on"
+	)
+	every := []string{amd64Off, amd64On, arm64Off, arm64On}
+	for _, tt := range []struct {
+		name, src string
+		in, out   []string // the targets that are named, and those that are not
+	}{
+		{"internal/projection/zz_windows.go", plain, every, nil},
+		{"internal/projection/zz_windows_test.go", plain, every, nil},
+		{"internal/projection/zz_darwin.go", plain, every, nil},
+		{"internal/projection/zz_freebsd_arm64.go", plain, every, nil},
+		{"internal/projection/zz_386.go", plain, every, nil},
+		{"internal/projection/zz.go", "//go:build sometag\n\npackage p\n", every, nil},
+		{"internal/projection/zz.go", "//go:build ignore\n\npackage p\n", every, nil},
+		{"internal/projection/zz.go", "//go:build windows\n\npackage p\n", every, nil},
+		{"internal/projection/zz.go", "//go:build linux && sometag\n\npackage p\n", every, nil},
+		{"internal/projection/zz.go", "// +build sometag\n\npackage p\n", every, nil},
+		{"internal/projection/zz_test.go", "//go:build sometag\n\npackage p\n", every, nil},
+		// cgo: a file that needs it is left out with cgo off, one that forbids it with cgo on.
+		{"internal/projection/zz.go", "//go:build cgo\n\npackage p\n", []string{amd64Off, arm64Off}, []string{amd64On, arm64On}},
+		{"internal/projection/zz.go", "//go:build !cgo\n\npackage p\n", []string{amd64On, arm64On}, []string{amd64Off, arm64Off}},
+		{"internal/fsm/zz_nocgo.go", "//go:build !cgo\n\npackage fsm\n\nimport _ \"example.com/m/internal/storage\"\n", []string{"internal/fsm/zz_nocgo.go", amd64On, arm64On}, []string{amd64Off, arm64Off}},
+		{"internal/projection/zz_test.go", "//go:build !cgo\n\npackage p\n", []string{amd64On, arm64On}, []string{amd64Off, arm64Off}},
+		{"internal/projection/zz.go", "//go:build linux && cgo && amd64\n\npackage p\n", []string{amd64Off, arm64Off, arm64On}, []string{amd64On}},
+		// Only one architecture leaves it out.
+		{"internal/projection/zz_amd64.go", plain, []string{"internal/projection/zz_amd64.go", arm64Off, arm64On}, []string{amd64Off, amd64On}},
+		{"internal/projection/zz_linux_arm64.go", plain, []string{amd64Off, amd64On}, []string{arm64Off, arm64On}},
+		{"internal/projection/zz.go", "//go:build amd64\n\npackage p\n", []string{arm64Off, arm64On}, []string{amd64Off, amd64On}},
+		{"internal/projection/zz.go", "//go:build linux && arm64\n\npackage p\n", []string{amd64Off, amd64On}, []string{arm64Off, arm64On}},
+		// go build ignores a file whose name starts with an underscore or a dot.
+		{"internal/projection/_zz.go", plain, []string{"internal/projection/_zz.go"}, nil},
+		{"internal/projection/.zz.go", plain, []string{"internal/projection/.zz.go"}, nil},
+	} {
+		got := linuxBuild(t, map[string]string{"internal/projection/ok.go": plain, tt.name: tt.src})
+		wantViolations(t, got, 1, tt.in...)
+		for _, target := range tt.out {
+			if strings.Contains(got[0], target) {
+				t.Errorf("%s: the violation names %q, which builds the file:\n%s", tt.name, target, got[0])
+			}
+		}
+	}
+
+	// A file that imports C is rejected whatever its constraint says: go/build
+	// matches it with cgo off, but it is built with cgo only.
+	for _, tt := range []struct {
+		name, src string
+		n         int
+	}{
+		{"internal/a/c.go", "package p\n\n// #include <stdio.h>\nimport \"C\"\n", 1},
+		{"internal/a/c.go", "package p\n\nimport \"C\"\n", 1},
+		{"internal/a/c_test.go", "package p\n\nimport \"C\"\n", 1},
+		{"internal/a/c.go", "package p\n\nimport (\n\t\"fmt\"\n\t\"C\"\n)\n\nvar _ = fmt.Sprint\n", 1},
+		{"internal/a/c.go", "//go:build cgo\n\npackage p\n\nimport \"C\"\n", 2},     // the constraint and the import
+		{"internal/a/c.go", "//go:build !cgo\n\npackage p\n\nimport \"C\"\n", 2},    // the same, the other way round
+		{"internal/a/c.go", "//go:build linux\n\npackage p\n\nimport \"C\"\n", 1},   // no cgo constraint, the import alone
+		{"internal/a/c.go", "package p\n\nimport c \"C\"\n\nvar _ = c.int(0)\n", 1}, // a name does not hide it
+		{"internal/a/c_linux.go", "package p\n\nimport \"C\"\n", 1},
+	} {
+		got := linuxBuild(t, map[string]string{"internal/a/ok.go": plain, tt.name: tt.src})
+		wantViolations(t, got, tt.n)
+		if !strings.Contains(strings.Join(got, "\n"), `imports "C"`) {
+			t.Errorf("%s: no violation for the import of C:\n%s", tt.name, strings.Join(got, "\n"))
+		}
+	}
+	// Imports whose path only looks like C are fine.
+	wantViolations(t, linuxBuild(t, map[string]string{"internal/a/a.go": "package p\n\nimport (\n\t_ \"example.com/C\"\n\t_ \"example.com/m/c\"\n)\n"}), 0)
+
+	// Each file is reported once, with the targets that leave it out, and the
+	// other files stay out of the report.
+	got := linuxBuild(t, map[string]string{"a.go": plain, "b_windows.go": plain, "c_amd64.go": plain, "d_windows.go": plain})
+	wantViolations(t, got, 3, "b_windows.go: go/build leaves", "c_amd64.go: go/build leaves", "d_windows.go: go/build leaves")
+
+	// A file that go/build cannot read is a violation for each target, not a pass.
+	root := t.TempDir()
+	missing := synth(t, "internal/a/missing.go", plain)
+	wantViolations(t, ruleLinuxBuild(root, []goFile{missing}, nil), 4, "go/build cannot read the file for "+amd64Off, arm64On)
 }
 
 // ---------------------------------------------------------------------------
@@ -1813,7 +2617,7 @@ func TestMatrixLetsOnlyTheEngineImportStorage(t *testing.T) {
 	}
 }
 
-func TestPurePackagesAreInTheMatrix(t *testing.T) {
+func TestPureAndTestOnlyPackagesAreInTheMatrix(t *testing.T) {
 	matrix := realMatrix(t)
 	for _, pkg := range purePackages {
 		if _, ok := matrix[pkg]; !ok {
@@ -1825,5 +2629,25 @@ func TestPurePackagesAreInTheMatrix(t *testing.T) {
 				t.Errorf("pure package %s depends on %s, which is not pure", pkg, dep)
 			}
 		}
+	}
+	// No matrix rule allows a test-only package, which only _test.go files import.
+	root, err := moduleRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goMod, err := os.ReadFile(filepath.Join(root, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	modPath, err := modulePath(string(goMod))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(root, lintConfigFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range ruleMatrixAllowsNoTestOnly(matrix, testOnlyFromLintConfig(data, modPath)) {
+		t.Error(v)
 	}
 }

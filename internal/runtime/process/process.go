@@ -449,8 +449,8 @@ func (p *Process) awaitOutput() (held bool) {
 			<-copied
 		}
 	}
-	p.stdout.Close() //nolint:errcheck // closing the read end only ends a blocked read; a close error changes nothing
-	p.stderr.Close() //nolint:errcheck // closing the read end only ends a blocked read; a close error changes nothing
+	p.stdout.Close() //nolint:errcheck // the copiers have finished, so this only releases the read end (after Grace it is a second close); a close error changes nothing
+	p.stderr.Close() //nolint:errcheck // the copiers have finished, so this only releases the read end (after Grace it is a second close); a close error changes nothing
 	return held
 }
 

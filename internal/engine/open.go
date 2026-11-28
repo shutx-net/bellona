@@ -281,12 +281,12 @@ func snapshotIssue(store *storage.Store, state projection.State) (string, error)
 	case errors.Is(err, fs.ErrNotExist):
 		return snapshotMissing, nil
 	case err != nil:
-		return snapshotUnreadable, nil //nolint:nilerr // an unreadable snapshot is a reason to rebuild it, reported in the string result, not an error of Open (SPEC section 12, Crash recovery)
+		return snapshotUnreadable, nil //nolint:nilerr // an unreadable snapshot is a reason to rebuild it, reported in the string result, not an error of Open (SPEC section 12: state.json is a snapshot that can be rebuilt from the journal)
 	}
 	snap, err := projection.DecodeSnapshot(data)
 	switch {
 	case err != nil:
-		return snapshotUnreadable, nil //nolint:nilerr // an unreadable snapshot is a reason to rebuild it, reported in the string result, not an error of Open (SPEC section 12, Crash recovery)
+		return snapshotUnreadable, nil //nolint:nilerr // an unreadable snapshot is a reason to rebuild it, reported in the string result, not an error of Open (SPEC section 12: state.json is a snapshot that can be rebuilt from the journal)
 	case snap.LastSeq > state.LastSeq:
 		return "", fmt.Errorf("%w: the snapshot records event %d, the journal ends at event %d; committed records are missing from the journal",
 			ErrSnapshotAhead, snap.LastSeq, state.LastSeq)
