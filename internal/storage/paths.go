@@ -1,11 +1,18 @@
 // Package storage is the file-based persistence of a Run (SPEC §12): the
 // per-Run OS file lock, immutable artifacts, the append-only event journal,
-// the replaceable snapshot, and the fault-injection points that let tests
-// stop at every step of the persistence order.
+// the replaceable snapshot, the per-Turn logs, and the fault-injection points
+// that let tests stop at every step of the persistence order.
 //
 // The state root holds plain files and directories only; there is no
 // database (R-PER-01). Linux only: it relies on flock(2), on fsync of
 // directories and on os.Root for every access below the Run directory.
+//
+// The three logs of a Turn (stdout.log, stderr.log and events.jsonl) are not
+// artifacts. The engine's control loop creates each one through CreateLog
+// (logs.go), and the runtime and the worker fill it through the writer that
+// the loop hands out. They are reserved paths: no event refers to a log, Open
+// does not verify one, and nothing reads one back to rebuild state, so a log
+// is a record for people and for diagnosis alone.
 //
 // The package never removes or truncates anything on its own (R-PER-10). The
 // single exception is the recovery of an incomplete trailing journal record

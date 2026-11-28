@@ -80,9 +80,12 @@ func (a Agents) Role(r domain.Role) *Agent {
 	return nil
 }
 
-// Agent holds the settings of one role (SPEC §14). Runtime names an adapter;
-// it is checked against the adapters that exist only when a Run starts (M1a).
-// Args are extra command-line arguments for the harness, in the order given.
+// Agent holds the settings of one role (SPEC §14). Runtime names an adapter.
+// This package does not check the name: engine.Create checks it through the
+// agent port (agent.ValidateRole), and in M1a it must name the engine's single
+// runtime; a role without a runtime setting uses that one, and several runtimes
+// arrive in M5. Args are extra command-line arguments for the harness, in the
+// order given.
 // Env names additional environment variables to pass to the agent process.
 // Subagents, ScopeEnforcement and AllowedCommands are described in SPEC §11.1
 // and §14; the last two exist for the Implementer only.
