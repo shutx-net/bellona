@@ -74,7 +74,7 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
 | `internal/workspace` | Git worktrees, Bellona-managed refs, change sets and candidate snapshots; the only package that runs Git |
 | `internal/verification` | Runs one trusted named command (a `workspace.setup` command or a check) in a worktree through `runtime/process`: argv from configuration only, timeout, deadline, staged stop, and a result for the evidence |
-| `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
+| `internal/engine` | Single-writer control loop, Run creation (also for a Git repository and a hand-written plan, which a Planner-only plan runtime serves), resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
@@ -96,7 +96,8 @@ Packages import only what is listed here (each also imports the standard library
 - `workspace` imports `runtime/process`
 - `verification` imports `runtime/process`
 - `engine` imports `agent`, `artifact`, `config`, `domain`, `fsm`, `manifest`, `projection`, `storage`,
-  `strictjson`, `roles` and `version`
+  `strictjson`, `roles`, `version` and `workspace`; it reaches `runtime/planfile` only through
+  `Options.PlannerRuntime` (its tests may import it)
 - `cmd/bellona` imports `domain`, `fsm` and `version`
 
 Besides the matrix, seven `depguard` rules of `.golangci.json` belong to no single package. Two are the standard-library

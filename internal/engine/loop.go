@@ -98,6 +98,10 @@ type loop struct {
 	waiters []waiter
 	desc    agent.Description // what the runtime reported about itself
 	hasDesc bool              // desc is set
+	// plan is the Planner-only runtime of a Run with a hand-written plan. Create
+	// hands it over; after Open the loop builds it at the first launch of the
+	// Planner. nil until then, and for a Run without a plan.
+	plan *planServing
 
 	// workers has the data of every Attempt whose worker has not delivered its
 	// last result, by Attempt ID. Only the loop reads or writes it.
@@ -123,13 +127,29 @@ type attemptWork struct {
 	timeouts agent.Timeouts
 }
 
+// planServing is the Planner-only runtime of a Run with a hand-written plan, with
+// what it described.
+type planServing struct {
+	rt   agent.Runtime
+	desc agent.Description
+}
+
 // startRun starts the control loop of a Run that owns store, with state as the
 // state that the journal produces, m as the manifest and policy as the
 // configuration that the Run froze (policy.json). It returns the handle. desc is
 // the description that Create already obtained from the runtime, so that a
 // created Run describes the runtime once; it is nil for a Run that Open resumes,
-// which describes the runtime at its first StartAttempt.
+// which describes the runtime at its first StartAttempt. A Run that Open resumes
+// builds the plan runtime of a hand-written plan at the first launch of the
+// Planner (runtimeFor).
 func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projection.State, m manifest.Manifest, policy config.Config, desc *agent.Description) *Run {
+	return e.startRunWithPlan(id, store, state, m, policy, desc, nil)
+}
+
+// startRunWithPlan is startRun for a Run whose Create has built the plan runtime
+// from the frozen plan already: plan is that runtime, so that the created handle
+// does not build it twice. It is nil for a Run without a plan.
+func (e *Engine) startRunWithPlan(id domain.RunID, store *storage.Store, state projection.State, m manifest.Manifest, policy config.Config, desc *agent.Description, plan *planServing) *Run {
 	workCtx, cancel := context.WithCancel(context.Background())
 	l := &loop{
 		eng:        e,
@@ -147,6 +167,7 @@ func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projectio
 		exit:       &exitInfo{},
 		workCtx:    workCtx,
 		cancelWork: cancel,
+		plan:       plan,
 	}
 	if desc != nil {
 		l.desc, l.hasDesc = *desc, true
@@ -418,12 +439,13 @@ const maxWorkspaceBytes = 4096
 // startAttempt serves a StartAttempt request, in this order:
 //
 //  1. the guards: the handle is open and has not failed, the role has an output
-//     contract, the engine has a runtime;
+//     contract, the engine has a runtime (unless the plan runtime serves the
+//     role);
 //  2. the workspace is an absolute, clean path of an existing directory and the
 //     base commit is a valid commit ID (ErrInvalidAttemptSpec);
-//  3. the runtime is described, the first time (a created Run already has its
-//     description), and the manifest records this runtime for the role
-//     (ErrRuntimeMismatch);
+//  3. the runtime that serves the role is found and described, the first time (a
+//     created Run already has the descriptions), and the manifest records this
+//     runtime for the role (runtimeFor, ErrRuntimeMismatch);
 //  4. the limits are checked (limitsFor): an exhausted Run time, Phase time or
 //     retry limit refuses the launch (ErrLimitReached), and otherwise the
 //     deadline of the Attempt is computed;
@@ -451,8 +473,7 @@ func (l *loop) startAttempt(req request) reply {
 	if !ok {
 		return reply{err: fmt.Errorf("%w: %q", ErrNoOutputContract, string(spec.Role))}
 	}
-	rt := l.eng.runtime
-	if rt == nil {
+	if l.eng.runtime == nil && !l.servesPlan(spec.Role) {
 		return reply{err: ErrNoRuntime}
 	}
 	if err := checkWorkspace(spec.Workspace); err != nil {
@@ -461,13 +482,9 @@ func (l *loop) startAttempt(req request) reply {
 	if err := spec.BaseCommit.Validate(); err != nil {
 		return reply{err: fmt.Errorf("%w: the base commit: %w", ErrInvalidAttemptSpec, err)}
 	}
-	desc, err := l.describe(req.ctx, rt)
-	if err != nil {
-		return reply{err: err}
-	}
 	// The runtime must be the one that the Run recorded for the role. Nothing is
 	// drawn or committed before this agreement is checked.
-	record, err := l.checkRuntime(spec.Role, desc)
+	rt, desc, record, err := l.runtimeFor(req.ctx, spec.Role)
 	if err != nil {
 		return reply{err: err}
 	}
@@ -896,15 +913,113 @@ func (l *loop) describe(ctx context.Context, rt agent.Runtime) (agent.Descriptio
 // one that the engine has. The error matches ErrRuntimeMismatch. It returns the
 // manifest's record of the role otherwise.
 func (l *loop) checkRuntime(role domain.Role, d agent.Description) (manifest.AgentRecord, error) {
-	i := slices.IndexFunc(l.manifest.Agents, func(a manifest.AgentRecord) bool { return a.Role == role })
+	record, ok := l.agentRecord(role)
 	switch {
-	case i < 0:
+	case !ok:
 		return manifest.AgentRecord{}, fmt.Errorf("%w: the manifest records no launch settings for the %s", ErrRuntimeMismatch, role)
-	case l.manifest.Agents[i].Runtime != d.Name:
+	case record.Runtime != d.Name:
 		return manifest.AgentRecord{}, fmt.Errorf("%w: the Run recorded the runtime %q for the %s, the engine has %q",
-			ErrRuntimeMismatch, l.manifest.Agents[i].Runtime, role, d.Name)
+			ErrRuntimeMismatch, record.Runtime, role, d.Name)
 	}
-	return l.manifest.Agents[i], nil
+	return record, nil
+}
+
+// agentRecord returns the manifest's record of the launch settings of the role.
+func (l *loop) agentRecord(role domain.Role) (manifest.AgentRecord, bool) {
+	i := slices.IndexFunc(l.manifest.Agents, func(a manifest.AgentRecord) bool { return a.Role == role })
+	if i < 0 {
+		return manifest.AgentRecord{}, false
+	}
+	return l.manifest.Agents[i], true
+}
+
+// servesPlan reports whether the Planner-only plan runtime serves the role: the
+// role is the Planner and the Run froze a hand-written plan. Create makes the
+// Planner's record of such a Run name the plan runtime (agents.planner.runtime
+// must be the plan runtime's name) and no other role may name it, so the plan runtime
+// serves the Planner of a Run with a plan and nothing else does.
+func (l *loop) servesPlan(role domain.Role) bool {
+	return role == domain.RolePlanner && !l.manifest.Plan.IsZero()
+}
+
+// runtimeFor finds the runtime that serves an Attempt of the role, its
+// description and the manifest's record of the role, and checks that the Run
+// recorded this runtime for the role (ErrRuntimeMismatch, ErrNoRuntime). It is
+// the one place where a launch chooses its runtime:
+//
+//   - the Planner of a Run that froze a hand-written plan is served by the plan
+//     runtime: the instance that Create built, or, after Open, the result of
+//     Options.PlannerRuntime for the bytes of the frozen plan, read through the
+//     store and verified by their size and hash, never the user's file. It is
+//     described once per handle, and its name must be the one that the record of
+//     the Planner names (ErrRuntimeMismatch otherwise, and when the engine has no
+//     PlannerRuntime). A Run with a plan serves its Planner with this runtime or
+//     not at all: the engine's own runtime is never used for it;
+//   - every other role is served by the engine's runtime, which is described the
+//     first time and must be the one that the manifest records for the role.
+func (l *loop) runtimeFor(ctx context.Context, role domain.Role) (agent.Runtime, agent.Description, manifest.AgentRecord, error) {
+	if l.servesPlan(role) {
+		record, ok := l.agentRecord(role)
+		if !ok {
+			return nil, agent.Description{}, manifest.AgentRecord{}, fmt.Errorf("%w: the manifest records no launch settings for the %s", ErrRuntimeMismatch, role)
+		}
+		serving, err := l.planRuntime(ctx)
+		if err != nil {
+			return nil, agent.Description{}, manifest.AgentRecord{}, err
+		}
+		if record.Runtime != serving.desc.Name {
+			return nil, agent.Description{}, manifest.AgentRecord{}, fmt.Errorf("%w: the Run recorded the runtime %q for the %s, the plan runtime of the engine is %q",
+				ErrRuntimeMismatch, record.Runtime, role, serving.desc.Name)
+		}
+		return serving.rt, serving.desc, record, nil
+	}
+	rt := l.eng.runtime
+	if rt == nil {
+		return nil, agent.Description{}, manifest.AgentRecord{}, ErrNoRuntime
+	}
+	desc, err := l.describe(ctx, rt)
+	if err != nil {
+		return nil, agent.Description{}, manifest.AgentRecord{}, err
+	}
+	record, err := l.checkRuntime(role, desc)
+	if err != nil {
+		return nil, agent.Description{}, manifest.AgentRecord{}, err
+	}
+	return rt, desc, record, nil
+}
+
+// planRuntime returns the plan runtime of the Run, building it the first time.
+// Create hands the loop the instance that it built, so only a Run that Open
+// resumed builds it here: Options.PlannerRuntime gets a copy of the bytes of
+// definitions/plan.json that the store read and verified against the reference of
+// the manifest. The choice and the reason are those of Create: a resumed Run never
+// depends on the user's file still existing or still holding the same plan. A
+// failed construction is not kept.
+func (l *loop) planRuntime(ctx context.Context) (*planServing, error) {
+	if l.plan != nil {
+		return l.plan, nil
+	}
+	build := l.eng.plannerRuntime
+	if build == nil {
+		return nil, fmt.Errorf("%w: the Run froze a hand-written plan for its Planner, and the engine has no Options.PlannerRuntime to serve it", ErrRuntimeMismatch)
+	}
+	data, err := l.store.ReadArtifact(l.manifest.Plan)
+	if err != nil {
+		return nil, fmt.Errorf("engine: read the frozen plan: %w", err)
+	}
+	rt, err := build(slices.Clone(data))
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("engine: build the plan runtime from the frozen plan: %w", err)
+	case rt == nil:
+		return nil, errors.New("engine: Options.PlannerRuntime returned no runtime")
+	}
+	d, err := rt.Describe(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("engine: describe the plan runtime: %w", err)
+	}
+	l.plan = &planServing{rt: rt, desc: d}
+	return l.plan, nil
 }
 
 // attemptBindingFile is the Attempt binding of a launch: the file to finalize

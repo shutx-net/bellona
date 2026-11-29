@@ -25,11 +25,13 @@ type outputContract struct {
 	validate func(output []byte) ([]byte, error)
 }
 
-// contracts is the output contract registry, keyed by role. In M0 only the
-// Implementer has a contract. The plan, evaluation and decision contracts
-// arrive with the milestones that launch those roles (M2 and M3), so a
-// StartAttempt for another role is refused with ErrNoOutputContract.
+// contracts is the output contract registry, keyed by role. The Implementer has
+// one since M0 and the Planner since M1b, whose output is the plan. The
+// evaluation and decision contracts arrive with the milestones that launch those
+// roles (M2 and M3), so a StartAttempt for another role is refused with
+// ErrNoOutputContract.
 var contracts = map[domain.Role]outputContract{
+	domain.RolePlanner:     {schema: artifact.PlanSchema, validate: validatePlan},
 	domain.RoleImplementer: {schema: artifact.ImplementationResultSchema, validate: validateImplementation},
 }
 
@@ -53,6 +55,27 @@ func validateImplementation(output []byte) ([]byte, error) {
 	stored, err := strictjson.EncodeIndent(result)
 	if err != nil {
 		return nil, fmt.Errorf("encode the implementation result: %w", err)
+	}
+	return stored, nil
+}
+
+// validatePlan decodes the output with the strict decoder of the Plan, which also
+// validates it, and returns the canonical indented encoding of the decoded value,
+// which is what the engine stores as output.json. A plan that is longer than
+// maxOutputBytes is invalid, never truncated. It checks the plan alone: that its
+// verificationRefs name commands of the frozen configuration is checked against
+// the policy by resolveVerificationRefs, because the contract has no policy.
+func validatePlan(output []byte) ([]byte, error) {
+	if len(output) > maxOutputBytes {
+		return nil, fmt.Errorf("the output has %d bytes, the limit is %d", len(output), maxOutputBytes)
+	}
+	plan, err := artifact.DecodePlan(output)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := strictjson.EncodeIndent(plan)
+	if err != nil {
+		return nil, fmt.Errorf("encode the plan: %w", err)
 	}
 	return stored, nil
 }

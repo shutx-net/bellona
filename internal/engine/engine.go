@@ -93,14 +93,46 @@
 //
 // # The runtime
 //
-// An engine has one agent runtime (M1a; several arrive in M5). Create asks it
-// to describe itself once, before anything is written, and refuses the Run when
-// the settings of a role cannot be honoured: a runtime other than this one, an
-// argument or a variable that the adapter owns, or a setting that needs a
-// capability that the runtime lacks (agent.ValidateRole). It records the
-// resolved runtime and the launch settings of every role in the manifest, so a
-// Run keeps the runtime it started with. StartAttempt refuses to launch with a
-// runtime that the manifest does not record for the role (ErrRuntimeMismatch).
+// An engine has one agent runtime for every role (M1a; several arrive in M5).
+// Create asks it to describe itself once, before anything is written, and
+// refuses the Run when the settings of a role cannot be honoured: a runtime
+// other than this one, an argument or a variable that the adapter owns, or a
+// setting that needs a capability that the runtime lacks (agent.ValidateRole).
+// It records the resolved runtime and the launch settings of every role in the
+// manifest, so a Run keeps the runtime it started with. StartAttempt refuses to
+// launch with a runtime that the manifest does not record for the role
+// (ErrRuntimeMismatch).
+//
+// There is one exception, the Planner-only plan runtime of a Run with a
+// hand-written plan (SPEC §18, decision of M1b). CreateParams.Plan is the plan
+// that the user wrote; Options.PlannerRuntime builds from its bytes a second
+// runtime that serves the Planner role and no other, and that starts no agent
+// (internal/runtime/planfile is the one that the command line passes). The Run
+// selects it with agents.planner.runtime, and the manifest lists both runtimes
+// and records the Planner as served by the plan runtime, with what that runtime
+// can apply, so that the record is truthful (SPEC §12.4). The engine freezes
+// the plan at Create, validated and in its canonical encoding, as
+// definitions/plan.json, and builds the plan runtime from the frozen bytes at
+// Create and again after Open. The reason is that a resumed Run must not depend
+// on the user's file still existing or still holding the same plan, and that the
+// Run's record of what the Planner produced cannot drift from what the Run
+// froze. No other role can use a second runtime before M5.
+//
+// # Runs with a repository
+//
+// A Run that names a repository (CreateParams.Repository) works on a Git
+// repository that the user owns. Create inspects it through the workspace
+// manager (Options.GitPath, the one component that runs Git) and refuses the
+// Run, before anything is written, when the engine has no Git or the directory
+// is no repository with a commit (ErrNoRepository), when the working tree is
+// dirty and workspace.requireCleanRepository is true (ErrDirtyRepository, R-WS-01),
+// when the workspace root would lie inside the repository (ErrInvalidWorkspaceRoot,
+// R-WS-02), or when the configuration needs something that M1b cannot honour
+// (ErrNotAvailable, see checkAvailable). It freezes the repository in the
+// manifest: the top level, the commit that HEAD names, the ref it points at, the
+// dirty flag, the integration ref refs/bellona/runs/<run-id>/integration and the
+// workspace root. Create writes nothing into the repository and creates no
+// worktree: the worktrees and the integration ref belong to the workflow driver.
 //
 // # Time and retry limits
 //
@@ -178,6 +210,7 @@ import (
 	"github.com/shutx-net/bellona/internal/agent"
 	"github.com/shutx-net/bellona/internal/manifest"
 	"github.com/shutx-net/bellona/internal/storage"
+	"github.com/shutx-net/bellona/internal/workspace"
 )
 
 // Sentinel errors. Errors from the reducer match fsm.ErrIllegalTransition or
@@ -190,11 +223,16 @@ var (
 	// call returns an error that wraps ErrRunFailed and the cause. Close the
 	// handle and open the Run again to recover.
 	ErrRunFailed = errors.New("engine: the Run handle stopped after a storage failure; close it and open the Run again")
-	// ErrNoRuntime: StartAttempt was called on an engine without a Runtime.
+	// ErrNoRuntime: StartAttempt was called on an engine without a Runtime, or
+	// Create was given a plan on an engine without a Runtime or without a
+	// PlannerRuntime.
 	ErrNoRuntime = errors.New("engine: no agent runtime is configured")
 	// ErrRuntimeMismatch: the runtime of the engine is not the one that the Run
 	// recorded for the role, or the manifest records no launch settings for the
-	// role. StartAttempt refuses before it commits or launches anything.
+	// role. For the Planner of a Run with a hand-written plan the runtime is the
+	// plan runtime: the engine has no PlannerRuntime, or the runtime that it
+	// builds does not have the name that the Run recorded. StartAttempt refuses
+	// before it commits or launches anything.
 	ErrRuntimeMismatch = errors.New("engine: the runtime of the engine is not the one the Run recorded for the role")
 	// ErrInvalidAttemptSpec: the AttemptSpec cannot be launched, for example
 	// because the workspace is missing, relative, not in clean form or not a
@@ -210,8 +248,9 @@ var (
 	// refusal commits nothing, except that a Run whose time is used up and that
 	// has no Attempt left is suspended as Blocked (see the package documentation).
 	ErrLimitReached = errors.New("engine: a limit of the Run is reached")
-	// ErrNoOutputContract: the role has no output contract in M0. Only the
-	// Implementer has one; plans, reviews and decisions arrive in M2 and M3.
+	// ErrNoOutputContract: the role has no output contract yet. The Implementer
+	// and, since M1b, the Planner have one; reviews and decisions arrive in M2
+	// and M3.
 	ErrNoOutputContract = errors.New("engine: the role has no output contract")
 	// ErrIncompleteRun: the Run directory has fewer than the two events that
 	// every Run starts with (RunCreated and ManifestFrozen), for example
@@ -234,6 +273,33 @@ var (
 	// ErrIncompatible: the Run was recorded under contracts that this engine
 	// does not support (manifest.ErrIncompatible). Open refuses it.
 	ErrIncompatible = manifest.ErrIncompatible
+
+	// ErrNoRepository: there is no repository to work on. Create matches it when
+	// it is given a repository and the engine has no Git (Options.GitPath is
+	// empty), or the directory is not absolute, is not inside a Git repository,
+	// or the repository has no commit. Run.Execute matches it for a Run without a
+	// repository. Create refuses before it writes anything.
+	ErrNoRepository = errors.New("engine: there is no usable Git repository")
+	// ErrDirtyRepository: the working tree of the repository has uncommitted
+	// changes or untracked files that are not ignored, and
+	// workspace.requireCleanRepository is true (R-WS-01). Create refuses before it
+	// writes anything.
+	ErrDirtyRepository = errors.New("engine: the repository has uncommitted changes")
+	// ErrNotAvailable: the configuration needs a feature that milestone M1b does
+	// not have, for example plan approval or an independent Evaluator. The error
+	// names every offending setting and the milestone that brings the feature
+	// (see checkAvailable). Create refuses a Run with a repository before it
+	// writes anything.
+	ErrNotAvailable = errors.New("engine: the configuration needs a feature that is not available yet")
+	// ErrInvalidPlan: the hand-written plan does not decode, does not validate, or
+	// names a verification command that the configuration does not define
+	// (R-CFG-02). Create refuses before it writes anything.
+	ErrInvalidPlan = errors.New("engine: the plan is invalid")
+	// ErrInvalidWorkspaceRoot: the workspace root of the Run is the repository's
+	// top level or Git directory, or lies inside one of them (R-WS-02, SPEC §13):
+	// worktrees are never created inside the user's working tree. Create refuses
+	// before it writes anything.
+	ErrInvalidWorkspaceRoot = errors.New("engine: the workspace root lies inside the repository")
 )
 
 // Options configures an Engine.
@@ -242,8 +308,9 @@ type Options struct {
 	// value of storage.StateRoot: a Run lives in <StateRoot>/runs/<run-id>.
 	// The caller resolves XDG_STATE_HOME. It must be an absolute path.
 	StateRoot string
-	// Runtime starts the agents. It may be nil when no Attempt is started. In
-	// M1a an engine has one runtime. A role whose configuration names another
+	// Runtime starts the agents. It may be nil when no Attempt is started. An
+	// engine has one runtime for every role, except the Planner of a Run with a
+	// hand-written plan (PlannerRuntime). A role whose configuration names another
 	// runtime fails validation at Create, and a role without a runtime setting
 	// uses this one. The resolution is frozen in the manifest of the Run.
 	Runtime agent.Runtime
@@ -271,6 +338,31 @@ type Options struct {
 	// storage.DefaultMaxLogSize (64 MiB). Bytes beyond the cap are not written;
 	// the Turn record counts them as dropped.
 	MaxLogBytes int64
+	// GitPath is the Git executable: an absolute path, or a bare name that
+	// internal/runtime/process looks up on Bellona's own PATH. Empty means that the
+	// engine has no workspace manager, and Create refuses a Run with a repository
+	// (ErrNoRepository). New builds one workspace.Git from it, the only component
+	// that runs Git.
+	GitPath string
+	// GitEnv is the whole environment of every Git process, as NAME=value entries.
+	// It is never inherited from the process; the workspace manager removes every
+	// GIT_* variable except the few that name configuration files (see package
+	// workspace). Typically PATH and HOME.
+	GitEnv []string
+	// PlannerRuntime builds the Planner-only runtime of a Run with a hand-written
+	// plan from the bytes of the plan (the command line passes a function that
+	// calls planfile.New). The engine, not the caller, decides which bytes it
+	// gets: the plan as the Run froze it, validated and in its canonical encoding,
+	// at Create and again after Open. The reason is that a resumed Run must not
+	// depend on the user's file still existing or still holding the same plan,
+	// and that the Run's record of what the Planner produced cannot drift from
+	// what it froze. The function is called with a copy of the bytes, once for a
+	// Run handle. The returned runtime must describe itself with the name that
+	// agents.planner.runtime of the Run selects, and it serves the Planner role
+	// only: no other role can use a second runtime before M5. It may be nil when
+	// no Run has a plan; Create refuses a plan then (ErrNoRuntime), and an
+	// opened Run that froze a plan cannot launch its Planner (ErrRuntimeMismatch).
+	PlannerRuntime func(plan []byte) (agent.Runtime, error)
 
 	// createLogErr, when set, is asked before the control loop creates a Turn
 	// log, with the Run-relative path of the log; a non-nil error stands for a
@@ -295,6 +387,10 @@ type Engine struct {
 	logger    *slog.Logger
 	faults    storage.FaultInjector
 	maxLog    int64
+	// git is the workspace manager, nil when Options.GitPath is empty.
+	git *workspace.Git
+	// plannerRuntime is Options.PlannerRuntime.
+	plannerRuntime func(plan []byte) (agent.Runtime, error)
 
 	createLogErr      func(rel string) error
 	recordVersions    *manifest.Versions
@@ -315,6 +411,7 @@ func New(opts Options) (*Engine, error) {
 		logger:            opts.Logger,
 		faults:            opts.Faults,
 		maxLog:            opts.MaxLogBytes,
+		plannerRuntime:    opts.PlannerRuntime,
 		createLogErr:      opts.createLogErr,
 		recordVersions:    opts.recordVersions,
 		supportedVersions: opts.supportedVersions,
@@ -332,8 +429,33 @@ func New(opts Options) (*Engine, error) {
 	if e.logger == nil {
 		e.logger = slog.New(slog.DiscardHandler)
 	}
+	if opts.GitPath != "" {
+		g, err := workspace.New(workspace.Options{
+			Git: opts.GitPath, Env: opts.GitEnv, Grace: gitGrace, Clock: clockAdapter{now: e.clock, after: e.after},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("engine: the workspace manager: %w", err)
+		}
+		e.git = g
+	}
 	return e, nil
 }
+
+// gitGrace is the wait at each stage of the staged stop of a Git process.
+const gitGrace = 5 * time.Second
+
+// clockAdapter gives the Clock and After options the method set that the
+// packages that supervise external commands take (workspace.Clock, and
+// verification.Clock), so that a test with one fake clock controls every timer
+// of the engine.
+type clockAdapter struct {
+	now   func() time.Time
+	after func(time.Duration) <-chan time.Time
+}
+
+func (c clockAdapter) Now() time.Time { return c.now() }
+
+func (c clockAdapter) After(d time.Duration) <-chan time.Time { return c.after(d) }
 
 // lockedReader serializes reads from a source that may not be safe for
 // concurrent use.

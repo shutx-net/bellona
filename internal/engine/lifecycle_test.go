@@ -602,7 +602,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		run := v.create()
 		driveToExecuting(t, run, phase1)
 		before := fileSet(t, v.runDir(run.ID()))
-		for _, role := range []domain.Role{domain.RolePlanner, domain.RoleEvaluator, domain.RoleCoordinator, "reviewer"} {
+		for _, role := range []domain.Role{domain.RoleEvaluator, domain.RoleCoordinator, "reviewer"} {
 			spec := implementerSpec(t, phase1)
 			spec.Role = role
 			_, err := run.StartAttempt(testCtx(t), spec)
