@@ -90,7 +90,7 @@ func (f *crashFixture) crashed(err error) map[string][]byte {
 	if _, err := f.run.propose(ctx, domain.PhaseReady{Revision: 1, PhaseID: "phase-02"}); !isRunFailed(err) {
 		t.Errorf("propose after the crash: %v", err)
 	}
-	if _, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1)); !isRunFailed(err) {
+	if _, err := f.run.startAttempt(ctx, implementerSpec(t, phase1)); !isRunFailed(err) {
 		t.Errorf("StartAttempt after the crash: %v", err)
 	}
 	if _, err := f.run.AwaitAttempt(ctx, plannerAttempt); !isRunFailed(err) {
@@ -261,7 +261,7 @@ func TestCrashDuringArtifactCommit(t *testing.T) {
 				return fake.Behavior{Gate: gate, Started: started, Output: output}
 			})
 			ctx := testCtx(t)
-			id, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1))
+			id, err := f.run.startAttempt(ctx, implementerSpec(t, phase1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -349,7 +349,7 @@ func TestCrashDuringLaunchIntent(t *testing.T) {
 			journalBefore := len(readEvents(t, f.runDir))
 
 			f.armed.Store(true)
-			_, err := f.run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+			_, err := f.run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 			if err == nil {
 				t.Fatal("StartAttempt succeeded although the commit of AttemptScheduled crashed")
 			}
@@ -396,14 +396,14 @@ func TestCrashDuringLaunchIntent(t *testing.T) {
 			ctx := testCtx(t)
 			spec := implementerSpec(t, phase1)
 			if tc.want.committed {
-				_, err := run.StartAttempt(ctx, spec)
+				_, err := run.startAttempt(ctx, spec)
 				requireIs(t, err, fsm.ErrIllegalTransition)
 				if f.rt.Starts() != 0 {
 					t.Errorf("a duplicate launch: the runtime was started %d times", f.rt.Starts())
 				}
 				return
 			}
-			id, err := run.StartAttempt(ctx, spec)
+			id, err := run.startAttempt(ctx, spec)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -443,7 +443,7 @@ func TestCrashAfterLaunch(t *testing.T) {
 			// AttemptScheduled is committed when StartAttempt returns. The worker
 			// is held inside Start, so arming now makes the next commit,
 			// AttemptStarted, the one that crashes.
-			id, err := f.run.StartAttempt(ctx, implementerSpec(t, phase1))
+			id, err := f.run.startAttempt(ctx, implementerSpec(t, phase1))
 			if err != nil {
 				t.Fatal(err)
 			}

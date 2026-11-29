@@ -35,6 +35,9 @@ nix develop --command golangci-lint config verify                    # the confi
 nix develop --command golangci-lint run ./...                        # lint; the tree must report 0 issues
 nix develop --command govulncheck ./...                              # known vulnerabilities in the code that is called; needs network access to vuln.go.dev
 nix develop --command go build ./cmd/bellona                         # writes ./bellona, which Git ignores
+nix develop --command bash -c 'd=$(mktemp -d) && go build -o "$d/bellona" ./cmd/bellona && echo "$d"'   # a binary in a fresh directory outside this checkout, to try run by hand (below)
+nix develop --command go test -race -count=1 -v -run 'EndToEndM1b' ./internal/engine/   # the M1b acceptance scenarios, through the adapter on the stub host
+nix develop --command env BELLONA_TEST_GIT_DIRS=<bin directory of a Git>:<bin directory of another> go test -count=1 ./internal/workspace/   # the Git-version-dependent tests also on those Gits (below, Git hygiene)
 nix develop --command env BELLONA_REAL_CLAUDE=1 go test -run TestRealClaudeCode -v ./internal/engine/   # the real CLI: not run in CI, only the maintainer runs it
 ```
 
@@ -53,31 +56,51 @@ quota and writes session data under `~/.claude/projects`, so only the maintainer
 without `BELLONA_REAL_CLAUDE=1` the test is skipped, so the other commands never start the CLI. `BELLONA_REAL_CLAUDE_PATH`
 names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` the model (haiku by default).
 
+To try `run` by hand, build the binary into a directory outside this checkout (the build command above prints it) and
+run it in a throwaway repository, never in this checkout, with a plan of your own and the opt-outs that M1b needs (it
+has no plan approval and no independent review):
+
+```sh
+d=...                                                                # the directory that the build command printed
+git init -q -b main "$d/repo"                                        # commit a bellona.json with your commands; the plan is "$d/plan.json"
+XDG_STATE_HOME="$d/state" "$d/bellona" run --plan "$d/plan.json" --repo "$d/repo" --trust-project \
+  --plan-approval=false --review none "the request"
+```
+
+`run` starts the real Claude Code CLI for the Implementer: it spends subscription quota and writes session data under
+`~/.claude/projects`, so only the maintainer does this, with explicit consent, and only in a repository that is no
+checkout of this project. The tests never do: the tests of `cmd/bellona` run the commands against the stub host
+(`internal/testutil/claudestub`) with an injected `lookPath` that returns the stub for `claude`, an environment whose
+`HOME`, `XDG_STATE_HOME` and `XDG_CONFIG_HOME` are under `t.TempDir()`, and signals that a test sends on a channel.
+
 ## Layout and dependency direction
 
 | Package | Role |
 | --- | --- |
 | `internal/strictjson` | Strict JSON for every contract (`encoding/json/v2` only); checks the contract convention |
-| `internal/domain` | Identifiers, Run/Phase/Attempt states, roles, event catalogue, limits, artifact references, Run file layout |
-| `internal/artifact` | Typed artifact contracts (task, implementation result, Attempt binding, Turn record) |
+| `internal/domain` | Identifiers, Run/Phase/Attempt states, roles, event catalogue, limits, artifact references, the Run file layout, the change-scope grammar, Git object names and the Bellona ref names, command names |
+| `internal/artifact` | Typed artifact contracts: task, plan, the inputs of the Planner and the Implementer, implementation result, Attempt binding, Turn record, check evidence and scope report |
 | `internal/version` | The engine version |
 | `internal/fsm` | The three transition tables as data, check functions and the workflow digest |
 | `internal/projection` | The pure reducer (`Apply`, `Replay`), the projected state and the snapshot shape |
-| `internal/storage` | Run directory, lock, immutable artifacts, event journal, snapshot, Turn logs and crash seams |
+| `internal/storage` | Run directory, lock, immutable artifacts, event journal, snapshot, Turn and command logs, the cancellation request file and crash seams |
 | `internal/config` | Configuration layers, validation and the merge into the effective configuration |
 | `internal/manifest` | The Run manifest: freezing, compatibility and change detection |
-| `roles` | Embedded role definitions (placeholders in M0) |
+| `roles` | Embedded role definitions: the Implementer's is real since M1b, the other three are M0 placeholders |
 | `internal/agent` | The `AgentRuntime` contract, frozen in M1a |
 | `internal/runtime/fake` | A scripted fake runtime for tests |
+| `internal/runtime/planfile` | The runtime that serves a hand-written plan as the Planner's output (SPEC §18); it starts no process and writes no file |
 | `internal/runtime/process` | Supervision of one external command: process group, staged stop, reaping, output draining |
 | `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
-| `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
+| `internal/workspace` | Git worktrees, Bellona-managed refs, change sets, the changes of each commit of a range, candidate snapshots and the read-only check of what a worktree holds that no ref keeps (`Preservation`), and the refusal of a repository with a grafts file (`CheckGrafts`); it reads no replace ref; the only package that runs Git |
+| `internal/verification` | Runs one trusted named command (a `workspace.setup` command or a check) in a worktree through `runtime/process`: argv from configuration only, timeout, deadline, staged stop, and a result for the evidence |
+| `internal/engine` | Single-writer control loop, Run creation (also for a Git repository and a hand-written plan, which a Planner-only plan runtime serves), the workflow driver (`Run.Execute`), Run preparation (integration ref and worktree, workspace setup, baseline checks) and the command lane that runs them, cancellation (`Run.Cancel`, and the request file that another process writes), read-only access to a Run that another process holds (`Engine.Read`, and `Engine.Inspect`, which judges every worktree by its content), Git's top level for the command line (`Engine.RepositoryRoot`, and `CreateParams.ProjectRoot`, which `Create` compares with it), resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
-| `internal/testutil/gitrepo` | Temporary Git repositories for tests |
+| `internal/testutil/gitrepo` | Temporary Git repositories for tests, and the isolated Git environment that every test's Git uses |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
-| `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
-| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, the shape of every `depguard` rule and the presence of the rules outside the matrix, the `forbidigo` settings, that the lint configuration keeps the architecture linters in force and makes `golangci-lint` report what it finds, no line directive and no build-constrained file, purity, host option literals, adapter file writes, no `os/exec` in the adapter, deletion, English comments, no `//nolint` for `depguard` or `forbidigo`) |
-| `cmd/bellona` | The command line; `version` only until M1b adds `run` |
+| `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one; a scenario in the prompt makes it write files into its worktree and wait at a cross-process barrier |
+| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, the shape of every `depguard` rule and the presence of the rules outside the matrix, the `forbidigo` settings, that the lint configuration keeps the architecture linters in force and makes `golangci-lint` report what it finds, no line directive and no build-constrained file, purity, host option literals, adapter file writes, no `os/exec` in the adapter, deletion, English comments, no `//nolint` for `depguard` or `forbidigo`); host option literals are allowed in the adapter of the first host, the test utilities and `internal/workspace` (`hostOptionExempt`: Git's long options are not an agent host's, which R-RUN-01 keeps out of the core) |
+| `cmd/bellona` | The command line of M1b: `run`, `status`, `inspect`, `logs`, `resume`, `cancel` and `version`, with text output and the exit statuses 0 (Completed), 1 (error), 2 (usage), 3 (suspended) and 4 (Cancelled). It is the only package that does terminal I/O; `main` alone supplies the real streams, environment, working directory, `PATH` search (`exec.LookPath`) and signals, and they reach a command through its `deps` value, which the tests replace. It never imports `storage`, `workspace` or `verification` |
 
 Packages import only what is listed here (each also imports the standard library):
 
@@ -88,18 +111,29 @@ Packages import only what is listed here (each also imports the standard library
 - `fsm`, `roles`, `agent` import `domain`
 - `projection` imports `domain`, `fsm` and `strictjson`
 - `manifest` imports `config`, `domain`, `fsm`, `strictjson` and `version`
-- `runtime/fake` imports `agent` and `domain`
+- `runtime/fake` and `runtime/planfile` import `agent` and `domain`
 - `runtime/claudecode` imports `agent`, `domain` and `runtime/process`
+- `workspace` imports `runtime/process`
+- `verification` imports `runtime/process`
 - `engine` imports `agent`, `artifact`, `config`, `domain`, `fsm`, `manifest`, `projection`, `storage`,
-  `strictjson`, `roles` and `version`
-- `cmd/bellona` imports `domain`, `fsm` and `version`
+  `strictjson`, `roles`, `verification`, `version` and `workspace`; it reaches `runtime/planfile` only through
+  `Options.PlannerRuntime` (its tests may import it)
+- `cmd/bellona` imports `agent` (only to name `agent.Runtime` in the `PlannerRuntime` function that wraps
+  `planfile.New`), `config`, `domain`, `engine`, `fsm`, `projection`, `runtime/claudecode`, `runtime/planfile` and
+  `version`
 
-Besides the matrix, six `depguard` rules of `.golangci.json` belong to no single package. Two are the standard-library
-rules of the whole module, `stdlib-or-module` and `no-json-v1` (Rules, below). Four more: only `internal/engine`
+Besides the matrix, seven `depguard` rules of `.golangci.json` belong to no single package. Two are the standard-library
+rules of the whole module, `stdlib-or-module` and `no-json-v1` (Rules, below). Five more: only `internal/engine`
 imports `internal/storage`, anywhere in the module (`storage-importers`); only `_test.go` files import
-`internal/testutil/...` and `internal/runtime/fake`, anywhere in the module (`test-only`); `internal/agent` and
-`internal/runtime/fake`, and only those two packages, import neither `os/exec` nor `syscall` (`starts-no-process`); and
-`no-cli-io` keeps `flag` and `log` out of the non-test files under `internal/` (R-CLI-04, below).
+`internal/testutil/...` and `internal/runtime/fake`, anywhere in the module (`test-only`); `internal/agent`,
+`internal/runtime/fake` and `internal/runtime/planfile`, and only those three packages, import neither `os/exec` nor
+`syscall` (`starts-no-process`); no
+non-test file outside `internal/runtime/process`, `internal/testutil` and `cmd` imports `os/exec`, so that the packages
+that run an external command do it through `internal/runtime/process`: Git through `internal/workspace` and the named
+commands through `internal/verification` (`exec-only-in-process`); and `no-cli-io` keeps `flag` and `log` out of the
+non-test files under `internal/` (R-CLI-04, below). `exec-only-in-process` bans the `os/exec` import only, like
+`starts-no-process`: it does not stop `os.StartProcess` or `syscall.ForkExec`, which a review has to catch, and it does
+not make `internal/runtime/process` the only code that starts a process.
 
 The `depguard` rules of `.golangci.json` hold the authoritative matrix: one rule per package, named after its
 directory, in the fixed shape
@@ -111,10 +145,10 @@ engine, a matrix rule that allows a test-only package (the packages that the den
 package that depends on an impure one. It also checks every `depguard` rule, the matrix ones and the others: each
 `files` entry is `$all`, `$test`, `!$test` or starts with `${base-path}/` or `!${base-path}/`, each `allow` entry and
 each deny `pkg` other than `$gostd` ends in `$` or `/`, no rule has `list-mode` `lax` in any case (there an `allow`
-entry overrides a `deny` entry, so one entry would undo a ban), and the six rules outside the matrix (the two
-standard-library rules and the four above: `no-json-v1`, `stdlib-or-module`, `storage-importers`, `test-only`,
-`starts-no-process` and `no-cli-io`) exist and ban or allow something, because `depguard` cannot report a rule that was
-deleted. What those rules ban stays in `.golangci.json` alone.
+entry overrides a `deny` entry, so one entry would undo a ban), and the seven rules outside the matrix (the two
+standard-library rules and the five above: `no-json-v1`, `stdlib-or-module`, `storage-importers`, `test-only`,
+`starts-no-process`, `exec-only-in-process` and `no-cli-io`) exist and ban or allow something, because `depguard` cannot
+report a rule that was deleted. What those rules ban stays in `.golangci.json` alone.
 
 ## Rules
 
@@ -130,10 +164,20 @@ deleted. What those rules ban stays in `.golangci.json` alone.
   optional if and only if its tag has `omitzero`; JSON `null` is never valid; a value that is unset or not
   measured is an absent member, never zero.
 - The engine's control loop commits events and writes artifacts, the journal and the snapshot, and it creates the
-  per-Turn log files (`stdout.log`, `stderr.log`, `events.jsonl`) through `storage`. The runtime and the worker fill
-  those logs through the writers that the loop hands out, and nothing reads them back to rebuild state. The reducer is
-  pure: no clock, no randomness, no I/O.
-- Bellona never deletes Run files on its own.
+  per-Turn log files (`stdout.log`, `stderr.log`, `events.jsonl`) and the two logs of each run of a setup command or
+  check (`stdout.log`, `stderr.log`) through `storage`. The runtime and the worker fill the Turn logs, and a job on the
+  command lane fills the command logs, through the writers that the loop hands out; a job never touches the store or
+  the projected state. Nothing reads the logs back to rebuild state. The reducer is pure: no clock, no randomness, no
+  I/O.
+- Bellona never deletes anything on its own: no Run file, log or request file, no worktree, no temporary index file,
+  no ref, and no session data of the host. A worktree may hold changes that nothing preserves (R-WS-07), a ref
+  anchors a candidate that a user may need, and the user removes them by hand (the README says how). The test
+  `ruleNoDeletion` of `internal/archtest` reaches Go selectors only: it rejects `Remove`, `RemoveAll`, `Unlink`,
+  `Unlinkat` and `Rmdir` in the non-test files under `internal/` and `cmd/`, and `Create`, `WriteFile` and `O_TRUNC`
+  in `internal/storage` and `internal/engine`. It cannot see the arguments of an external command, so it does not stop
+  `git worktree remove`, `git worktree prune`, `git update-ref -d`, `git clean`, `git gc` or `claude purge`. The rule
+  for those is this text: Bellona never starts them (`internal/workspace` runs only the Git subcommands that it
+  needs, and none of these), and a change that does needs the maintainer's decision first.
 - Tests use `t.TempDir()` as the state root and never touch the user's real state or Git configuration;
   `usetesting` rejects `os.MkdirTemp`, `os.CreateTemp` with an empty directory, `os.TempDir`, `os.Setenv` and
   `os.Chdir` in tests.
@@ -146,6 +190,120 @@ deleted. What those rules ban stays in `.golangci.json` alone.
   `internal/runtime/claudecode`: `exec.LookPath` and `exec.Command` with a name that holds no slash both search `PATH`,
   and `internal/runtime/process` starts the command. The check that `claudecode.New` makes at run time, that
   `Options.Executable` is an absolute path (`filepath.IsAbs`), holds as well.
+- Git hygiene (R-INT-01, R-INT-04): every Git process starts in `internal/workspace`, through `internal/runtime/process`
+  (`exec-only-in-process` keeps `os/exec` out of every other non-test file but `cmd` and the test utilities), as
+  `git -C <dir> -c core.hooksPath=/dev/null -c commit.gpgSign=false -c tag.gpgSign=false -c core.fsmonitor=false
+  -c gc.auto=0 -c maintenance.auto=false`, then the hook switches below, then the subcommand. `commit-tree` also gets
+  `--no-gpg-sign` and `update-ref` gets `--no-deref`, so that a symbolic ref below `refs/bellona/` cannot move a user
+  branch. Bellona creates and moves only refs below `refs/bellona/` and never deletes one, so a user branch never
+  moves, and a ref update is a compare-and-swap.
+  - Hooks are disabled by name as well as by event. Git 2.54 and later have configuration-based hooks
+    (`hook.<name>.event` and `hook.<name>.command`), which ignore `core.hooksPath`. Git 2.54 honours only the switch of
+    one hook, `hook.<name>.enabled`, and not the switch of an event, `hook.<event>.enabled`, which Git 2.55 and later
+    honour as well; a Git before 2.54 has no such hooks. So each command carries `-c hook.<event>.enabled=false` for
+    every event of `hookEvents`, and before every command the package lists the hook names that the effective
+    configuration of the command's directory defines (`git config --null --name-only --get-regexp`, run with the
+    standing settings but without the event switches) and runs the command with each of them disabled by name. The
+    per-name settings travel in `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, not in `-c`
+    arguments, because a `-c` argument splits at the first `=` and a hook name may hold one; the user's own
+    `GIT_CONFIG_*` variables stay removed. Every Git call is therefore two processes. One gap is known on Git 2.54 only
+    (re-review N-4): the read runs in the directory of the command, with that repository's Git directory, but the
+    processes that `git worktree add` starts for the new worktree read the configuration with the new worktree's Git
+    directory, so a hook that only a conditional include defines (`includeIf "gitdir:**/worktrees/**"`) is not in the list
+    and can still run during `worktree add` (`ChangeSet` and `Snapshot` are not affected). Git 2.55 and later switch it
+    off with the event switch, and a Git before 2.54 has no such hooks: use Git 2.55 or later. It is documented, not
+    refused, and CI has no job for it.
+  - Replace refs and grafts cannot change what Bellona judges (N-1). The Implementer can write to the shared Git
+    directory, so it can add replace refs (`git replace`) and a grafts file (`.git/info/grafts`), and both make Git report
+    other parents than the real ones. Every Git command has `GIT_NO_REPLACE_OBJECTS=1` in its fixed environment, which
+    beats `core.useReplaceRefs` in any configuration file and the caller's own value (checked on Git 2.43, 2.54, 2.55 and
+    2.56), so replace refs are never read. That variable does not reach a grafts file, which Git reads whatever the
+    replace settings are (2.56 still does, with a deprecation hint), so every Git command also has
+    `GIT_GRAFT_FILE=/dev/null`: Git reads its grafts from that empty file and never from `info/grafts` (checked on 2.54
+    and 2.56), so a grafts file cannot change any answer, also one that appears between a check and a command. A
+    repository that has one is refused all the same, because the user's own Git shows another history:
+    `Git.CheckGrafts` fails with `ErrGrafts` when `info/grafts` exists in the common Git directory, whatever it holds
+    (it joins the path itself: `rev-parse --git-path` would answer with `GIT_GRAFT_FILE`). `ChangeSet`,
+    `CommitChanges`, `IsAncestor`, `Snapshot` and `UpdateRef` call it first, so a file that appears later is noticed,
+    and the engine turns the error into a Git failure
+    (`missing_environment`) without snapshotting or integrating; `engine.Create` and so `bellona run` refuse such a
+    repository before anything is written. Bellona never deletes the file. `replace_test.go` of `internal/workspace` and
+    `review2_git_test.go` of `internal/engine` hold the controls: each test first shows that plain Git is fooled by the
+    same fixture.
+  - Worktrees are full checkouts, whatever the user's checkout looks like: `worktree add` and the commands of
+    `ChangeSet` that read or fill the private index run with `core.sparseCheckout=false` and
+    `core.sparseCheckoutCone=false` (`Status` and `Inspect` do not, because they describe a worktree as it is). Every
+    diff and status passes `--ignore-submodules=none`, so that no `diff.ignoreSubmodules` or `.gitmodules` setting hides
+    a moved submodule: a user checkout with one is dirty whatever the settings say. A change that has the mode 160000
+    on either side has `Change.Gitlink` set, which the scope check refuses in M1b; Git 2.54 and later skip a submodule
+    that says `ignore = all` in `add -A`, so `ChangeSet` stages that gitlink itself.
+  - Filter drivers are not disabled. Clean and smudge filters (Git LFS, for example) still run during `worktree add`,
+    `add -A` and `hash-object`, because the checkout and the snapshot would otherwise differ from what the user's own
+    Git records, and a filter is the user's or the repository's own configuration, as the ignore rules are.
+  - The environment is `Options.Env` without every `GIT_*` variable except `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+    `GIT_CONFIG_NOSYSTEM` and `GIT_EXEC_PATH`, with `GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS=1`,
+    `GIT_GRAFT_FILE=/dev/null`, `LC_ALL=C` and the
+    identity `Bellona <bellona@localhost>`, besides the per-name hook settings. Tests build the package's `Options.Env` from
+    `gitrepo.Env`.
+  - `TestNoHookRunsAndNoSigningIsNeeded` registers a hook for every event of githooks(5), traditional and
+    configuration-based, and one configuration-based hook whose name no `-c` argument can carry, and is the authority
+    on `hookEvents` and on the per-name switch: when it fails after a new Git subcommand, add the event. It runs with
+    the Git on `PATH` and once more with each Git that `BELLONA_TEST_GIT_DIRS` names, a colon-separated list of
+    directories that each hold a `git` executable (a directory without one fails the test), and so do the other tests
+    whose outcome depends on the Git version (sparse checkouts, submodules, the hooks of one worktree). CI leaves the
+    variable unset and so runs them on its runner's Git only; the dev shell's Git is 2.56, and the guard has run on Git
+    2.54.0, 2.55.0 and 2.56.0 from the Nix store and on 2.43, which has no configuration-based hooks.
+- The M1b Run layout (SPEC §12) adds to the M1a one: `definitions/plan.json` (the hand-written plan that the engine froze
+  at Create, so that a resumed Run never rereads the user's file), `cancel-request.json` (written by another process,
+  never removed), `verification/baseline/NNNN/<check>/`, `verification/final/NNNN/<check>/` and
+  `verification/setup/<worktree>/NNNN/<command>/`, each with `evidence.json`, `stdout.log` and `stderr.log`, and for
+  each Attempt `attempts/<attempt-id>/input.json` and `attempts/<attempt-id>/evidence/NNNN/` with `scope.json`,
+  `setup/<command>/` (the `workspace.setup` commands of the verification worktree of the candidate) and
+  `checks/<check>/` (evidence and logs). `NNNN` is a four-digit run number, the smallest that is free: storage creates
+  logs exclusively and artifacts are immutable, so a rerun never collides with an earlier run. The paths come from
+  the functions of `internal/domain/layout.go`; nobody builds one by hand. The logs and the request file are reserved
+  paths that no artifact may take. A file that no event refers to is no artifact (SPEC §12.2), so the setup evidence of
+  a Phase worktree is referred to by the optional `evidence` member of the `AttemptScheduled` event of the Attempt that
+  starts in it, and that of a verification worktree by the event that ends the verification. The evidence of a setup
+  whose launch did not happen after it ran is kept in memory and referred to by the next suspension that the driver
+  commits, as far as it fits in the event; otherwise only its logs remain.
+- Worktrees live under the workspace root, `<run dir>/worktrees` or `<workspace.root>/<run-id>`, and never inside the
+  user's working tree. Every worktree that the engine creates is a fresh round, `integration/NNNN` for each preparation
+  of the Run, `rev-NNNN/<phase-id>/NNNN` for each dispatch of a Phase, `verify/rev-NNNN/<phase-id>/NNNN` for each
+  verification of a candidate and `final/NNNN` for each final verification, with `NNNN` the smallest round whose path
+  does not exist. None is reused, cleaned, reset or deleted: a setup command or a check can leave a file that Git does
+  not ignore, and a later round that ran over it could have a failure masked by it, while cleaning would delete files.
+  An entry that already exists at a path takes that round and is left alone. The Planner Attempt works in the
+  integration worktree and each Implementer in the worktree of its Phase, at the integration head of its dispatch; the
+  way back to a worktree is the workspace of an Attempt binding or of the evidence that an event refers to. The checks
+  of a candidate never run in the Phase worktree, which the agent may change after the snapshot: they run in a fresh
+  verification worktree at the candidate commit, after the `workspace.setup` commands. A verification or final worktree
+  must keep the commit it checks, so a setup or a check that changes a tracked file or moves HEAD ends the round (a
+  setup that rewrites a tracked file of the commit cannot pass verification). The integration worktree is held to a
+  stricter rule at preparation (N-3): after the `workspace.setup` commands passed and before the baseline checks, the
+  job reads its status, and a tracked change, a moved HEAD or a file that Git does not ignore blocks the Run with
+  `missing_environment` (resume `Created`, the setup evidence referred to, the first paths named) before any check and
+  any agent. So a setup must leave only ignored byproducts in a fresh worktree (README says so); the tests whose setup
+  leaves a file ignore it through `.git/info/exclude` (`ignoreInRepo`), the one thing that a `resume` can fix, since
+  the base commit and the setup are frozen. `bellona inspect` lists every round and judges each by content, with
+  `HeadPreserved` (a ref of Bellona reaches its HEAD) and `UnpreservedPaths` (changed paths that no candidate holds),
+  so that it marks a worktree whose removal loses a commit or content; the user removes a round by hand like any
+  other.
+- The command lane: the preparation of the Run, the creation and setup of a Phase worktree, the verification of a
+  candidate (scope inspection, snapshot and checks) and the final verification, that is the Git work around a worktree,
+  the `workspace.setup` commands and the checks, run as jobs on one lane, at most one at a time across the Run, while
+  agent Attempts run concurrently up to `execution.maxConcurrency`. A job gets everything it needs from the control loop
+  (paths, argument arrays from the frozen policy, the log writers, the deadline) and reports one result; it never
+  touches the store or the projected state. The control loop commits, so the single-writer rule holds, and it alone
+  moves the integration ref, one candidate at a time and only by fast-forward, with a bound of its own on each Git
+  call of an integration (`integrationGitTimeout`). One lane is the safe fallback until resource coordination arrives in
+  M4 (SPEC §10).
+- The cancellation request file, `cancel-request.json`, is permanent until M3 decides otherwise (SPEC §15, R-CLI-08):
+  Bellona never removes it, and the control loop that executes a Run looks for it when `Execute` starts and then at every
+  poll. A request that could not be carried out (an Attempt of unknown outcome, `ErrNeedsReconciliation`) or that
+  outlived its holder (the Run ended Blocked) therefore cancels the Run at the next `Execute`, a `resume` included.
+  Giving a request a lifetime, or a way to withdraw it, needs the maintainer's decision and belongs to M3, which can
+  reconcile an unknown outcome.
 - Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in (R-CLI-04). `forbidigo` rejects, in
   the non-test files under `internal/`, `os.Stdin`, `os.Stdout`, `os.Stderr`, `os.Args` and `os.Exit`, `fmt.Print`,
   `fmt.Printf`, `fmt.Println`, `fmt.Scan`, `fmt.Scanf` and `fmt.Scanln`, and the global functions of `log/slog`
@@ -197,8 +355,9 @@ deleted. What those rules ban stays in `.golangci.json` alone.
     `internal/storagex` and `encoding/json` without `$` would ban `encoding/json/v2`. A `files` glob is `$all`, `$test`,
     `!$test` or starts with `${base-path}/` (negated or not), because a relative glob silently matches nothing;
     `internal/archtest` rejects any other glob and any package entry that is not anchored, and a rule with `list-mode`
-    `lax` in any case (an `allow` entry overrides a `deny` entry there). `starts-no-process` bans the imports only;
-    `os.StartProcess` is not covered.
+    `lax` in any case (an `allow` entry overrides a `deny` entry there). `starts-no-process` and `exec-only-in-process`
+    ban imports only: `os.StartProcess` is covered by neither, and `syscall.ForkExec` only where `starts-no-process` bans
+    the `syscall` import.
   - `${base-path}` is the checkout path put into the glob as it is, without escaping. A checkout whose path holds a glob
     character (`[`, `{`, `*` or `?`) makes every rule that uses `${base-path}` match nothing, without any error, and
     golangci-lint's cache does not notice the location either. CI checks out to a plain path; build and lint in a path
@@ -244,3 +403,19 @@ versions this engine does not support. A change to a contract therefore bumps it
 - Any change to the manifest schema (`manifest.json`) bumps `manifest.SchemaVersion`.
 - Any change to the transition tables bumps `fsm.WorkflowVersion` and replaces the golden digest in
   `internal/fsm/fsm_test.go` in the same change.
+
+The bump counts against the contract versions on `main`, not against each edit of a change that is not merged yet: a
+member added to a contract whose version the same unreleased change has bumped already stays within that version. M1b
+raised `domain.EventSchemaVersion` to 3, `projection.SnapshotSchemaVersion` to 2, `artifact.AttemptBindingSchemaVersion`
+to 2 and `manifest.SchemaVersion` to 3 once. The members that its later phases added did not raise a version again:
+the `evidence` member of `AttemptScheduled` stays within event schema 3, and the gitlinks and the commits of the scope
+report stay within scope report schema 1, a contract that M1b introduced.
+
+One tightening is recorded as a decision, not as a precedent. M1b made `verification.protectedPaths` validate as
+change-scope patterns (`domain.ParseScopePattern`, SPEC §8), so `src/`, `./x`, `a//b` and `!x`, which the validation of
+schema 2 accepted, are refused, and `config.SchemaVersion` stayed 2. The comment on the member had said that the full
+pattern grammar arrives with M1b, the document keeps every member and its type, and no stored Run can meet the stricter
+rule: `Open` requires the exact configuration, manifest and event schema versions that the engine writes, and M1b's
+manifest and event versions (3) refuse every Run that M1a wrote, so a frozen `policy.json` is always one that the
+current validation accepted. What breaks is a user file with such a pattern, which now fails with a message that names
+it. A tightening that a frozen policy could fail on would bump `config.SchemaVersion`.

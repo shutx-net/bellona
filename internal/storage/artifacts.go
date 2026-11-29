@@ -124,6 +124,34 @@ func (s *Store) ReadArtifact(ref domain.ArtifactRef) ([]byte, error) {
 	return s.readArtifact(ref)
 }
 
+// Exists reports whether anything exists at the Run-relative path rel: a file, a
+// directory or any other entry, whatever it holds. The engine asks it before it picks
+// a number for a round of evidence, so that no file of the round meets one that an
+// earlier round, one that crashed or was cut short, left behind. It follows no
+// symbolic link, like every other read: a link at any component, and a component
+// above the last that is not a directory, count as an entry that is there (a write
+// through them would be refused), so the number is not free. The path must pass
+// domain.ValidateRunPath. A missing entry is false and no error; any other failure to
+// examine a component is an error.
+func (s *Store) Exists(rel string) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if err := s.usable(); err != nil {
+		return false, err
+	}
+	if err := domain.ValidateRunPath(rel); err != nil {
+		return false, err
+	}
+	_, err := s.lstatNoFollow(rel)
+	switch {
+	case err == nil, errors.Is(err, ErrSymlink), errors.Is(err, syscall.ENOTDIR):
+		return true, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, nil
+	}
+	return false, err
+}
+
 // VerifyArtifacts reads every referenced artifact as ReadArtifact does and
 // returns the first failure, or nil.
 func (s *Store) VerifyArtifacts(refs []domain.ArtifactRef) error {

@@ -1,6 +1,7 @@
 package projection
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -63,10 +64,10 @@ func TestActiveTimeIsTheUnionOfTheIntervals(t *testing.T) {
 			if got := s.RunActiveTime(now, 0); got != tt.want {
 				t.Errorf("RunActiveTime = %v, want %v", got, tt.want)
 			}
-			if got := s.ActiveTime(now, 0, func(Attempt) bool { return true }); got != tt.want {
+			if got := s.ActiveTime(now, 0, func(Attempt) bool { return true }, nil); got != tt.want {
 				t.Errorf("ActiveTime = %v, want %v", got, tt.want)
 			}
-			if got := s.ActiveTime(now, 0, nil); got != tt.want {
+			if got := s.ActiveTime(now, 0, nil, nil); got != tt.want {
 				t.Errorf("ActiveTime without a filter = %v, want %v", got, tt.want)
 			}
 		})
@@ -157,8 +158,8 @@ func TestActiveTimeOfAPhaseSelectsByRevisionAndPhase(t *testing.T) {
 	if got, want := s.RunActiveTime(now, 0), minutes(75); got != want {
 		t.Errorf("RunActiveTime = %v, want %v", got, want)
 	}
-	// A filter by role.
-	if got, want := s.ActiveTime(now, 0, func(a Attempt) bool { return a.Role == domain.RoleEvaluator }), minutes(25); got != want {
+	// A filter by role. The Attempts have no verification interval to select.
+	if got, want := s.ActiveTime(now, 0, func(a Attempt) bool { return a.Role == domain.RoleEvaluator }, nil), minutes(25); got != want {
 		t.Errorf("ActiveTime of the evaluators = %v, want %v", got, want)
 	}
 }
@@ -231,4 +232,259 @@ func TestPhaseAttemptCount(t *testing.T) {
 	if got := (State{}).PhaseAttemptCount(1, phase1, domain.RoleImplementer); got != 0 {
 		t.Errorf("the empty State: %d", got)
 	}
+}
+
+// verifying builds a verification interval of the Phase of the revision from
+// start to end, in minutes after baseTime. A negative end leaves it open.
+func verifying(revision int, phase domain.PhaseID, start, end float64) VerificationInterval {
+	v := VerificationInterval{Revision: revision, PhaseID: phase, Start: at(start)}
+	if end >= 0 {
+		v.End = at(end)
+	}
+	return v
+}
+
+// The verification intervals count as active time next to the Attempts, and
+// overlapping intervals count once (SPEC §11.2).
+func TestActiveTimeIncludesTheVerificationIntervals(t *testing.T) {
+	const impl = domain.RoleImplementer
+	finalCheck := verifying(0, "", 100, 130) // the final verification belongs to no Phase
+	tests := []struct {
+		name          string
+		attempts      []Attempt
+		verifications []VerificationInterval
+		run           time.Duration
+		phase1        time.Duration // PhaseActiveTime of phase-01 of revision 1
+	}{
+		{"a verification alone", nil, []VerificationInterval{verifying(1, phase1, 0, 7)}, minutes(7), minutes(7)},
+		{"a verification after the Attempt ended adds to it",
+			[]Attempt{span(1, impl, 1, phase1, 0, 10)}, []VerificationInterval{verifying(1, phase1, 10, 25)}, minutes(25), minutes(25)},
+		{"a verification apart from the Attempt adds up",
+			[]Attempt{span(1, impl, 1, phase1, 0, 10)}, []VerificationInterval{verifying(1, phase1, 20, 25)}, minutes(15), minutes(15)},
+		{"a verification that overlaps an Attempt counts the overlap once",
+			[]Attempt{span(1, impl, 1, phase1, 0, 10)}, []VerificationInterval{verifying(1, phase1, 5, 15)}, minutes(15), minutes(15)},
+		{"a verification inside an Attempt of the same Phase adds nothing",
+			[]Attempt{span(1, impl, 1, phase1, 0, 30)}, []VerificationInterval{verifying(1, phase1, 5, 10)}, minutes(30), minutes(30)},
+		{"verifications of two Phases that run together are not added together",
+			nil, []VerificationInterval{verifying(1, phase1, 0, 10), verifying(1, phase2, 0, 10)}, minutes(10), minutes(10)},
+		{"the verification of another Phase is not the Phase's",
+			[]Attempt{span(1, impl, 1, phase1, 0, 10)}, []VerificationInterval{verifying(1, phase2, 20, 30)}, minutes(20), minutes(10)},
+		{"the verification of the same Phase in another revision is not the Phase's",
+			nil, []VerificationInterval{verifying(2, phase1, 0, 10)}, minutes(10), 0},
+		{"two verifications of one Phase, one after a retry", nil,
+			[]VerificationInterval{verifying(1, phase1, 0, 4), verifying(1, phase1, 20, 26)}, minutes(10), minutes(10)},
+		{"the final verification counts for the Run, and for no Phase",
+			[]Attempt{span(1, impl, 1, phase1, 0, 10)}, []VerificationInterval{finalCheck}, minutes(40), minutes(10)},
+		{"the final verification overlapping a verification counts once",
+			nil, []VerificationInterval{verifying(1, phase1, 90, 110), finalCheck}, minutes(40), minutes(20)},
+		{"an interval whose end is not after its start is empty", nil, []VerificationInterval{verifying(1, phase1, 5, 5)}, 0, 0},
+		{"an interval that ends before it starts is empty", nil, []VerificationInterval{verifying(1, phase1, 9, 5)}, 0, 0},
+	}
+	now := at(1000)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := State{Attempts: tt.attempts, Verifications: tt.verifications}
+			if got := s.RunActiveTime(now, 0); got != tt.run {
+				t.Errorf("RunActiveTime = %v, want %v", got, tt.run)
+			}
+			if got := s.PhaseActiveTime(1, phase1, now, 0); got != tt.phase1 {
+				t.Errorf("PhaseActiveTime = %v, want %v", got, tt.phase1)
+			}
+			// The Attempt filter and the verification filter select independently.
+			attemptsOnly := s.ActiveTime(now, 0, nil, func(VerificationInterval) bool { return false })
+			verificationsOnly := s.ActiveTime(now, 0, func(Attempt) bool { return false }, nil)
+			if got, want := (State{Attempts: tt.attempts}).RunActiveTime(now, 0), attemptsOnly; got != want {
+				t.Errorf("the Attempts alone: %v, ActiveTime without the verifications %v", got, want)
+			}
+			if got, want := (State{Verifications: tt.verifications}).RunActiveTime(now, 0), verificationsOnly; got != want {
+				t.Errorf("the verifications alone: %v, ActiveTime without the Attempts %v", got, want)
+			}
+		})
+	}
+}
+
+// A verification interval that was never closed is charged up to now and at most
+// up to its start plus the Turn timeout, like an Attempt without a recorded end:
+// the Run crashed while it verified, or the process is still running.
+func TestActiveTimeChargesAnOpenVerificationInterval(t *testing.T) {
+	open := verifying(1, phase1, 10, -1)
+	tests := []struct {
+		name    string
+		now     float64
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{"up to now", 17, 0, minutes(7)},
+		{"up to now within the Turn timeout", 17, time.Hour, minutes(7)},
+		{"a crash three hours ago costs the Turn timeout, not three hours", 190, time.Hour, time.Hour},
+		{"without a Turn timeout the whole time is charged", 190, 0, minutes(180)},
+		{"now before the start charges nothing", 5, 0, 0},
+		{"now at the start charges nothing", 10, time.Hour, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := State{Verifications: []VerificationInterval{open}}
+			if got := s.RunActiveTime(at(tt.now), tt.timeout); got != tt.want {
+				t.Errorf("RunActiveTime = %v, want %v", got, tt.want)
+			}
+			if got := s.PhaseActiveTime(1, phase1, at(tt.now), tt.timeout); got != tt.want {
+				t.Errorf("PhaseActiveTime = %v, want %v", got, tt.want)
+			}
+		})
+	}
+	// A closed interval is not cut by the Turn timeout.
+	closed := State{Verifications: []VerificationInterval{verifying(1, phase1, 0, 90)}}
+	if got, want := closed.RunActiveTime(at(500), time.Hour), minutes(90); got != want {
+		t.Errorf("a closed interval: %v, want %v", got, want)
+	}
+}
+
+// TestVerificationIntervalsOfAnEventDrivenRun: the reducer opens the interval of a
+// Phase at PhaseVerificationStarted and closes it at the event that moves the
+// Phase out of Verifying, whichever that is, and does the same for the Run at
+// FinalVerificationStarted and the event that leaves FinalVerification.
+func TestVerificationIntervalsOfAnEventDrivenRun(t *testing.T) {
+	intervalsOf := func(s State) []VerificationInterval { return s.Verifications }
+	// runIntervals returns the intervals of the Run itself: the Phases of a Run in
+	// FinalVerification are Accepted and have intervals of their own.
+	runIntervals := func(s State) []VerificationInterval {
+		var out []VerificationInterval
+		for _, v := range s.Verifications {
+			if v.PhaseID == "" {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
+	t.Run("a Phase is verified, then queued", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateRunning)
+		if got := intervalsOf(r.state); len(got) != 0 {
+			t.Fatalf("intervals before verification: %+v", got)
+		}
+		id := r.lastAttempt()
+		r.finish(id)
+		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: id})
+		started := timeAt(r.state.LastSeq)
+		want := []VerificationInterval{{Revision: 1, PhaseID: phase1, Start: started}}
+		if got := intervalsOf(r.state); !reflect.DeepEqual(got, want) {
+			t.Fatalf("open interval %+v, want %+v", got, want)
+		}
+		if got := r.state.PhaseActiveTime(1, phase1, started.Add(time.Minute), 0); got < time.Minute {
+			t.Errorf("the open interval is not charged: %v", got)
+		}
+		r.do(r.queued(phase1))
+		queued := timeAt(r.state.LastSeq)
+		want[0].End = queued
+		if got := intervalsOf(r.state); !reflect.DeepEqual(got, want) {
+			t.Fatalf("closed interval %+v, want %+v", got, want)
+		}
+		// The interval is charged for what it lasted, whenever it is measured.
+		if got := r.state.PhaseActiveTime(1, phase1, queued.Add(24*time.Hour), time.Hour); got < queued.Sub(started) {
+			t.Errorf("the closed interval is charged %v, want at least %v", got, queued.Sub(started))
+		}
+		r.do(r.intent(phase1))
+		r.do(r.accepted(phase1))
+		if got := intervalsOf(r.state); !reflect.DeepEqual(got, want) {
+			t.Errorf("integrating changed the intervals: %+v", got)
+		}
+	})
+	t.Run("whatever leaves Verifying closes the interval", func(t *testing.T) {
+		for name, leave := range map[string]func(r *run) domain.Payload{
+			"a failed check": func(r *run) domain.Payload {
+				return domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseChecksFailed}
+			},
+			"a review": func(r *run) domain.Payload { return domain.PhaseEvaluationStarted{Revision: 1, PhaseID: phase1} },
+			"an unknown state": func(r *run) domain.Payload {
+				return domain.PhaseSuspended{Revision: 1, PhaseID: phase1, To: domain.PhaseStateRecoveryRequired, ResumeState: domain.PhaseStateVerifying}
+			},
+			"supersession": func(r *run) domain.Payload { return domain.PhaseSuperseded{Revision: 1, PhaseID: phase1} },
+		} {
+			t.Run(name, func(t *testing.T) {
+				r := reachPhase(t, domain.PhaseStateVerifying)
+				r.do(leave(r))
+				got := intervalsOf(r.state)
+				if len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
+					t.Errorf("intervals %+v, want one that ends at the event", got)
+				}
+			})
+		}
+	})
+	t.Run("a second verification opens a second interval", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		r.do(domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseChecksFailed})
+		r.do(domain.PhaseRetryAuthorized{Revision: 1, PhaseID: phase1})
+		id := r.implement(phase1)
+		r.finish(id)
+		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: id})
+		got := intervalsOf(r.state)
+		if len(got) != 2 || got[0].End.IsZero() || !got[1].End.IsZero() {
+			t.Fatalf("intervals %+v, want a closed one and an open one", got)
+		}
+	})
+	t.Run("a Phase that is reconciled into Verifying is charged again", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		r.do(domain.PhaseSuspended{Revision: 1, PhaseID: phase1, To: domain.PhaseStateRecoveryRequired, ResumeState: domain.PhaseStateVerifying})
+		r.do(domain.PhaseReconciled{Revision: 1, PhaseID: phase1, To: domain.PhaseStateVerifying})
+		got := intervalsOf(r.state)
+		if len(got) != 2 || got[0].End.IsZero() || !got[1].End.IsZero() {
+			t.Fatalf("intervals %+v, want a closed one and an open one", got)
+		}
+	})
+	t.Run("final verification", func(t *testing.T) {
+		r := reachRun(t, domain.RunStateExecuting).acceptAll()
+		r.do(r.finalStarted())
+		started := timeAt(r.state.LastSeq)
+		if got, want := runIntervals(r.state), []VerificationInterval{{Start: started}}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("open interval %+v, want %+v", got, want)
+		}
+		// The Planner Attempt of the prefix is charged as well; the open interval
+		// adds what has passed since its start.
+		if got := r.state.RunActiveTime(started.Add(time.Minute), 0) - r.state.RunActiveTime(started, 0); got != time.Minute {
+			t.Errorf("the open interval is charged %v after a minute, want a minute", got)
+		}
+		if got := r.state.PhaseActiveTime(1, phase1, started.Add(time.Minute), 0) - r.state.PhaseActiveTime(1, phase1, started, 0); got != 0 {
+			t.Errorf("a Phase is charged the final verification: %v", got)
+		}
+		r.do(r.completed())
+		got := runIntervals(r.state)
+		if len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) || got[0].PhaseID != "" || got[0].Revision != 0 {
+			t.Errorf("intervals %+v, want the final verification, closed at RunCompleted", got)
+		}
+	})
+	t.Run("the Run leaves final verification by suspension, resumes into it and by cancellation", func(t *testing.T) {
+		r := reachRun(t, domain.RunStateFinalVerification)
+		r.suspend(domain.RunStateBlocked)
+		if got := runIntervals(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
+			t.Fatalf("after the suspension: %+v", got)
+		}
+		r.do(domain.RunResumed{To: domain.RunStateFinalVerification})
+		if got := runIntervals(r.state); len(got) != 2 || !got[1].End.IsZero() || !got[1].Start.Equal(timeAt(r.state.LastSeq)) {
+			t.Fatalf("after the resumption: %+v", got)
+		}
+		r.do(domain.RunCancelled{Reason: domain.CancelReasonUserRequest})
+		if got := runIntervals(r.state); len(got) != 2 || !got[1].End.Equal(timeAt(r.state.LastSeq)) {
+			t.Fatalf("after the cancellation: %+v", got)
+		}
+	})
+	t.Run("final verification that fails returns to Planning", func(t *testing.T) {
+		r := reachRun(t, domain.RunStateFinalVerification)
+		r.do(domain.ReplanningStarted{Cause: domain.ReplanCauseFinalVerificationFailed})
+		if got := runIntervals(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
+			t.Fatalf("intervals %+v", got)
+		}
+	})
+	t.Run("a Run that goes to the final evaluation closes it", func(t *testing.T) {
+		r := reachRun(t, domain.RunStateFinalVerification)
+		r.do(domain.FinalEvaluationStarted{})
+		if got := runIntervals(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
+			t.Fatalf("intervals %+v", got)
+		}
+	})
+	t.Run("a rejected event opens nothing", func(t *testing.T) {
+		r := reachRun(t, domain.RunStateExecuting)
+		r.reject(domain.FinalVerificationStarted{Commit: commitFrom("not the head")}, ErrInvalidEvent)
+		if got := intervalsOf(r.state); len(got) != 0 {
+			t.Errorf("intervals %+v", got)
+		}
+	})
 }

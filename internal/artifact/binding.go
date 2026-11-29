@@ -11,7 +11,9 @@ import (
 )
 
 // AttemptBindingSchemaVersion is the schema version of an Attempt binding.
-const AttemptBindingSchemaVersion = 1
+// Version 2 added baseCommit (SPEC §8, M1b); the subject member arrives in M3
+// under a later version.
+const AttemptBindingSchemaVersion = 2
 
 const (
 	// maxBindingTextBytes is the longest runtime, model or effort text of an
@@ -70,9 +72,10 @@ func checkLimitedText(pointer, s string, limit int) error {
 //
 // The M1a members are the Attempt ID, the role, the Plan Revision and Phase of a
 // phase-bound Attempt, the session, the adapter name, the requested model and
-// effort, and the workspace. The base commit arrives in M1b and the subject (the
-// Implementer Attempt and the candidate commit that an Evaluator reviews)
-// arrives in M3, each under a new binding schema version.
+// effort, and the workspace. Schema version 2 (M1b) adds the base commit, the
+// commit that the worktree of the Attempt starts from; every Attempt has one.
+// The subject (the Implementer Attempt and the candidate commit that an
+// Evaluator reviews) arrives in M3 under a new binding schema version.
 //
 // A member that is unset is absent, never zero.
 type AttemptBinding struct {
@@ -88,6 +91,9 @@ type AttemptBinding struct {
 	Effort  string `json:"effort,omitzero"`
 	// Workspace is the absolute, clean working directory of the Attempt.
 	Workspace string `json:"workspace,omitzero"`
+	// BaseCommit is the commit that the worktree of the Attempt starts from. It
+	// is required.
+	BaseCommit domain.CommitID `json:"baseCommit"`
 }
 
 // Validate checks the schema version, the identifiers and the role, and the
@@ -95,7 +101,8 @@ type AttemptBinding struct {
 // Implementer has both, an Evaluator has both (a phase review) or neither (the
 // final evaluation), and any other role has no Phase. The runtime, model and
 // effort are valid UTF-8 of at most 256 bytes. The workspace is valid UTF-8 of at
-// most 4096 bytes, absolute and in clean form.
+// most 4096 bytes, absolute and in clean form. The base commit is required and a
+// valid domain.CommitID.
 func (b AttemptBinding) Validate() error {
 	if b.SchemaVersion != AttemptBindingSchemaVersion {
 		return invalid("/schemaVersion", "schema version %d is not supported, want %d", b.SchemaVersion, AttemptBindingSchemaVersion)
@@ -145,7 +152,13 @@ func (b AttemptBinding) Validate() error {
 			return invalid(c.pointer, "contains a NUL byte")
 		}
 	}
-	return checkWorkspace("/workspace", b.Workspace)
+	if err := checkWorkspace("/workspace", b.Workspace); err != nil {
+		return err
+	}
+	if err := b.BaseCommit.Validate(); err != nil {
+		return invalidCause("/baseCommit", err)
+	}
+	return nil
 }
 
 // checkWorkspace checks a workspace path that may be absent: valid UTF-8 of at

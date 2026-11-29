@@ -50,7 +50,7 @@ func readyRun(t *testing.T, v *env, phases ...domain.PhaseID) *Run {
 // startAndAwait starts the Attempt and waits for its end.
 func startAndAwait(t *testing.T, run *Run, spec AttemptSpec) (domain.AttemptID, projection.Attempt) {
 	t.Helper()
-	id, err := run.StartAttempt(testCtx(t), spec)
+	id, err := run.startAttempt(testCtx(t), spec)
 	if err != nil {
 		t.Fatalf("StartAttempt: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestLaunchRequestComesFromTheFrozenSources(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := fileSet(t, runDir)
-		_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, storage.ErrArtifactMismatch)
 		sameFiles(t, "a refused StartAttempt", before, fileSet(t, runDir))
 		if rt.Starts() != 0 {
@@ -438,7 +438,7 @@ func TestLaunchRefusesAnInvalidWorkspace(t *testing.T) {
 			events := len(readEvents(t, runDir))
 			spec := implementerSpec(t, phase1)
 			spec.Workspace = tc.workspace
-			_, err := run.StartAttempt(testCtx(t), spec)
+			_, err := run.startAttempt(testCtx(t), spec)
 			requireIs(t, err, ErrInvalidAttemptSpec)
 			sameFiles(t, "a refused StartAttempt", before, fileSet(t, runDir))
 			if got := len(readEvents(t, runDir)); got != events {
@@ -458,7 +458,7 @@ func TestLaunchRefusesAnInvalidWorkspace(t *testing.T) {
 		run := readyRun(t, v, phase1)
 		spec := implementerSpec(t, phase1)
 		spec.Workspace = filepath.Join(base, "missing")
-		_, err := run.StartAttempt(testCtx(t), spec)
+		_, err := run.startAttempt(testCtx(t), spec)
 		requireIs(t, err, fs.ErrNotExist)
 	})
 
@@ -588,7 +588,7 @@ func TestLogCreationFailureStopsTheRunHandle(t *testing.T) {
 			})
 			run := readyRun(t, v, phase1)
 			runDir := v.runDir(run.ID())
-			_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+			_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 			requireIs(t, err, ErrRunFailed)
 			if rt.Starts() != 0 {
 				t.Errorf("the runtime was started %d times", rt.Starts())
@@ -596,7 +596,7 @@ func TestLogCreationFailureStopsTheRunHandle(t *testing.T) {
 			if _, err := run.State(testCtx(t)); !errors.Is(err, ErrRunFailed) {
 				t.Errorf("State after the failure: %v", err)
 			}
-			if _, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1)); !errors.Is(err, ErrRunFailed) {
+			if _, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1)); !errors.Is(err, ErrRunFailed) {
 				t.Errorf("a second StartAttempt: %v", err)
 			}
 			if err := run.Close(testCtx(t)); err != nil {
@@ -801,7 +801,7 @@ func TestCancelAttemptHook(t *testing.T) {
 		v := newEnv(t, rt)
 		run := readyRun(t, v, phase1)
 		runDir := v.runDir(run.ID())
-		id, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		id, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -841,7 +841,7 @@ func TestCancelAttemptHook(t *testing.T) {
 		rt := fakeRuntime(func(fake.Call) fake.Behavior { return fake.Behavior{Gate: gate} })
 		v := newEnv(t, rt)
 		run := readyRun(t, v, phase1)
-		id, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		id, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -869,7 +869,7 @@ func TestCancelAttemptHook(t *testing.T) {
 		slow := newSlowRuntime(t, valid)
 		v := newEnv(t, nil, func(o *Options) { o.Runtime = slow })
 		run := readyRun(t, v, phase1)
-		id, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		id, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1527,7 +1527,7 @@ func TestLaunchRefusedAttemptCreatesNoLogs(t *testing.T) {
 	driveToExecuting(t, run, phase1) // the Phase is Pending
 	runDir := v.runDir(run.ID())
 	before := fileSet(t, runDir)
-	_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+	_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 	requireIs(t, err, fsm.ErrIllegalTransition)
 	sameFiles(t, "a refused StartAttempt", before, fileSet(t, runDir))
 	if rt.Starts() != 0 {

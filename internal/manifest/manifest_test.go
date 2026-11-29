@@ -153,8 +153,8 @@ func TestBuildRecordsTheContracts(t *testing.T) {
 	if m.SchemaVersion != SchemaVersion || m.RunID != testRunID || m.EngineVersion != version.Engine {
 		t.Errorf("manifest header = %+v", m)
 	}
-	if SchemaVersion != 2 {
-		t.Errorf("SchemaVersion = %d, want 2 (M1a added runtimes and agents)", SchemaVersion)
+	if SchemaVersion != 3 {
+		t.Errorf("SchemaVersion = %d, want 3 (M1b added the repository and the plan)", SchemaVersion)
 	}
 	// Without runtime records the two lists are empty, never absent.
 	if m.Runtimes == nil || len(m.Runtimes) != 0 || m.Agents == nil || len(m.Agents) != 0 {
@@ -467,6 +467,7 @@ func TestDecodeReportsAnotherSchemaVersionAsIncompatible(t *testing.T) {
 	for name, data := range map[string][]byte{
 		"the next version":         edit(t, valid, func(m map[string]any) { m["schemaVersion"] = SchemaVersion + 1 }),
 		"the version before":       edit(t, valid, func(m map[string]any) { m["schemaVersion"] = SchemaVersion - 1 }),
+		"version 2, of M1a":        edit(t, valid, func(m map[string]any) { m["schemaVersion"] = 2 }),
 		"version 0":                edit(t, valid, func(m map[string]any) { m["schemaVersion"] = 0 }),
 		"negative version":         edit(t, valid, func(m map[string]any) { m["schemaVersion"] = -4 }),
 		"members of another shape": []byte(fmt.Sprintf(`{"schemaVersion":%d,"runId":"run-0123456789abcdef","somethingNew":{"x":[1,2]}}`, SchemaVersion+1)),
@@ -801,7 +802,7 @@ func TestCompare(t *testing.T) {
 }
 
 func TestContractTypes(t *testing.T) {
-	for _, v := range []any{Manifest{}, RoleDefinitionRef{}, RuntimeRecord{}, AgentRecord{}} {
+	for _, v := range []any{Manifest{}, RoleDefinitionRef{}, RuntimeRecord{}, AgentRecord{}, RepositoryRecord{}} {
 		typ := reflect.TypeOf(v)
 		t.Run(typ.Name(), func(t *testing.T) {
 			if err := strictjson.CheckContractType(typ); err != nil {
@@ -1208,4 +1209,382 @@ func TestCompareRuntimes(t *testing.T) {
 			t.Error("two calls differ")
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------
+// The repository record and the frozen plan (M1b)
+// ---------------------------------------------------------------------------
+
+// testPlan stands in for the bytes of a hand-written plan: the package does not
+// interpret them.
+var testPlan = []byte("{\n  \"schemaVersion\": 1\n}\n")
+
+// repositoryRecord returns a valid record for testRunID: a repository under
+// /home/user and a workspace root beside it.
+func repositoryRecord() RepositoryRecord {
+	return RepositoryRecord{
+		Root:           "/home/user/project",
+		BaseCommit:     "0123456789abcdef0123456789abcdef01234567",
+		BaseRef:        "refs/heads/main",
+		Dirty:          true,
+		IntegrationRef: domain.IntegrationRef(testRunID),
+		WorkspaceRoot:  "/home/user/.local/state/bellona/runs/" + string(testRunID) + "/worktrees",
+	}
+}
+
+// pipelineInput is input with a repository record and a plan.
+func pipelineInput(t *testing.T) BuildInput {
+	t.Helper()
+	in := input(t)
+	r := repositoryRecord()
+	in.Repository = &r
+	in.Plan = slices.Clone(testPlan)
+	return in
+}
+
+func TestBuildRecordsTheRepositoryAndTheFrozenPlan(t *testing.T) {
+	in := pipelineInput(t)
+	f := build(t, in)
+	wantPaths := []string{
+		"policy.json",
+		"definitions/roles/coordinator.md", "definitions/roles/planner.md",
+		"definitions/roles/implementer.md", "definitions/roles/evaluator.md",
+		"definitions/plan.json",
+		"manifest.json",
+	}
+	var gotPaths []string
+	for _, file := range f.Files {
+		gotPaths = append(gotPaths, file.Path)
+	}
+	if !slices.Equal(gotPaths, wantPaths) {
+		t.Fatalf("file paths = %v, want %v", gotPaths, wantPaths)
+	}
+	files := fileMap(f)
+	if !bytes.Equal(files[domain.PlanInputPath], testPlan) {
+		t.Errorf("the frozen plan is not a verbatim copy:\n%q", files[domain.PlanInputPath])
+	}
+	m := f.Manifest
+	wantRef := domain.ArtifactRef{Path: domain.PlanInputPath, Size: int64(len(testPlan)), SHA256: sum(testPlan)}
+	if m.Plan != wantRef {
+		t.Errorf("Plan = %+v, want %+v", m.Plan, wantRef)
+	}
+	if m.Repository != repositoryRecord() {
+		t.Errorf("Repository = %+v, want %+v", m.Repository, repositoryRecord())
+	}
+	if m.SchemaVersion != 3 || SchemaVersion != 3 {
+		t.Errorf("the manifest schema version is %d (constant %d), want 3", m.SchemaVersion, SchemaVersion)
+	}
+	if got := Current().ManifestSchema; got != SchemaVersion {
+		t.Errorf("Current().ManifestSchema = %d, want %d", got, SchemaVersion)
+	}
+	// The manifest is the last file, decodes to the manifest, and holds both
+	// members.
+	data := f.Files[len(f.Files)-1].Data
+	decoded, err := Decode(data)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if !reflect.DeepEqual(decoded, m) {
+		t.Errorf("the decoded manifest differs:\n%+v\n%+v", decoded, m)
+	}
+	for _, member := range []string{`"repository": {`, `"plan": {`, `"dirty": true`, `"baseRef": "refs/heads/main"`} {
+		if !bytes.Contains(data, []byte(member)) {
+			t.Errorf("manifest.json lacks %s:\n%s", member, data)
+		}
+	}
+	// The plan is not part of the role definitions digest, and the build is
+	// deterministic.
+	if m.RoleDefinitionsDigest != build(t, input(t)).Manifest.RoleDefinitionsDigest {
+		t.Error("the plan changed the role definitions digest")
+	}
+	again := build(t, pipelineInput(t))
+	if !reflect.DeepEqual(again, f) {
+		t.Error("two builds of the same input differ")
+	}
+	// The frozen bytes are a copy: changing the input afterwards changes nothing.
+	in.Plan[0] = 'X'
+	if !bytes.Equal(files[domain.PlanInputPath], testPlan) {
+		t.Error("the frozen plan shares memory with the input")
+	}
+	if err := CheckCompatible(m, Current()); err != nil {
+		t.Errorf("CheckCompatible: %v", err)
+	}
+}
+
+func TestBuildWithoutARepositoryOrAPlanRecordsNeither(t *testing.T) {
+	f := build(t, input(t))
+	if f.Manifest.Repository != (RepositoryRecord{}) || !f.Manifest.Plan.IsZero() {
+		t.Errorf("Repository = %+v, Plan = %+v", f.Manifest.Repository, f.Manifest.Plan)
+	}
+	data := f.Files[len(f.Files)-1].Data
+	for _, member := range []string{`"repository"`, `"plan"`} {
+		if bytes.Contains(data, []byte(member)) {
+			t.Errorf("manifest.json holds an unset %s:\n%s", member, data)
+		}
+	}
+	for _, file := range f.Files {
+		if file.Path == domain.PlanInputPath {
+			t.Error("a plan file was frozen without a plan")
+		}
+	}
+	// Each one alone.
+	in := input(t)
+	in.Plan = testPlan
+	onlyPlan := build(t, in)
+	if onlyPlan.Manifest.Plan.IsZero() || onlyPlan.Manifest.Repository != (RepositoryRecord{}) {
+		t.Errorf("a plan without a repository: %+v", onlyPlan.Manifest)
+	}
+	in = input(t)
+	r := repositoryRecord()
+	r.BaseRef, r.Dirty = "", false
+	in.Repository = &r
+	onlyRepository := build(t, in)
+	if !onlyRepository.Manifest.Plan.IsZero() || onlyRepository.Manifest.Repository != r {
+		t.Errorf("a repository without a plan: %+v", onlyRepository.Manifest)
+	}
+	data = onlyRepository.Files[len(onlyRepository.Files)-1].Data
+	for _, member := range []string{`"baseRef"`, `"dirty"`, `"plan"`} {
+		if bytes.Contains(data, []byte(member)) {
+			t.Errorf("manifest.json holds an unset %s:\n%s", member, data)
+		}
+	}
+	if _, err := Decode(data); err != nil {
+		t.Errorf("Decode: %v", err)
+	}
+}
+
+// repositoryRejections lists a defect of the repository record, and the JSON
+// Pointer that names it. Both Build and Validate are held to it.
+var repositoryRejections = []struct {
+	name    string
+	mutate  func(*RepositoryRecord)
+	pointer string
+}{
+	{"an empty root", func(r *RepositoryRecord) { r.Root = "" }, "/repository/root"},
+	{"a relative root", func(r *RepositoryRecord) { r.Root = "project" }, "/repository/root"},
+	{"a root that is not clean", func(r *RepositoryRecord) { r.Root = "/home/user/../user/project" }, "/repository/root"},
+	{"a root with a trailing slash", func(r *RepositoryRecord) { r.Root = "/home/user/project/" }, "/repository/root"},
+	{"a root with a NUL byte", func(r *RepositoryRecord) { r.Root = "/home/user/pro\x00ject" }, "/repository/root"},
+	{"a root that is not UTF-8", func(r *RepositoryRecord) { r.Root = "/home/user/pro\xffject" }, "/repository/root"},
+	{"a root over 4096 bytes", func(r *RepositoryRecord) { r.Root = "/" + strings.Repeat("a", 4096) }, "/repository/root"},
+	{"no base commit", func(r *RepositoryRecord) { r.BaseCommit = "" }, "/repository/baseCommit"},
+	{"a base commit that is not hex", func(r *RepositoryRecord) { r.BaseCommit = "main" }, "/repository/baseCommit"},
+	{"an abbreviated base commit", func(r *RepositoryRecord) { r.BaseCommit = r.BaseCommit[:12] }, "/repository/baseCommit"},
+	{"an upper case base commit", func(r *RepositoryRecord) { r.BaseCommit = domain.CommitID(strings.ToUpper(string(r.BaseCommit))) }, "/repository/baseCommit"},
+	{"a base ref that does not start with refs/", func(r *RepositoryRecord) { r.BaseRef = "main" }, "/repository/baseRef"},
+	{"a base ref of HEAD", func(r *RepositoryRecord) { r.BaseRef = "HEAD" }, "/repository/baseRef"},
+	{"a base ref with a newline", func(r *RepositoryRecord) { r.BaseRef = "refs/heads/a\nb" }, "/repository/baseRef"},
+	{"a base ref with a DEL", func(r *RepositoryRecord) { r.BaseRef = "refs/heads/a\x7fb" }, "/repository/baseRef"},
+	{"a base ref that is not UTF-8", func(r *RepositoryRecord) { r.BaseRef = "refs/heads/\xff" }, "/repository/baseRef"},
+	{"a base ref over 1024 bytes", func(r *RepositoryRecord) { r.BaseRef = "refs/heads/" + strings.Repeat("a", 1024) }, "/repository/baseRef"},
+	{"no integration ref", func(r *RepositoryRecord) { r.IntegrationRef = "" }, "/repository/integrationRef"},
+	{"the integration ref of another Run", func(r *RepositoryRecord) { r.IntegrationRef = domain.IntegrationRef("run-fedcba9876543210") }, "/repository/integrationRef"},
+	{"a candidate ref as the integration ref", func(r *RepositoryRecord) {
+		r.IntegrationRef = domain.CandidateRef(testRunID, "attempt-0123456789abcdef")
+	}, "/repository/integrationRef"},
+	{"a user branch as the integration ref", func(r *RepositoryRecord) { r.IntegrationRef = "refs/heads/main" }, "/repository/integrationRef"},
+	{"an empty workspace root", func(r *RepositoryRecord) { r.WorkspaceRoot = "" }, "/repository/workspaceRoot"},
+	{"a relative workspace root", func(r *RepositoryRecord) { r.WorkspaceRoot = "worktrees" }, "/repository/workspaceRoot"},
+	{"a workspace root that is not clean", func(r *RepositoryRecord) { r.WorkspaceRoot = "/home/user/./worktrees" }, "/repository/workspaceRoot"},
+	{"the repository root as the workspace root", func(r *RepositoryRecord) { r.WorkspaceRoot = r.Root }, "/repository/workspaceRoot"},
+	{"a workspace root inside the repository", func(r *RepositoryRecord) { r.WorkspaceRoot = r.Root + "/.bellona/worktrees" }, "/repository/workspaceRoot"},
+	{"a workspace root in a directory of the repository", func(r *RepositoryRecord) { r.WorkspaceRoot = r.Root + "/a" }, "/repository/workspaceRoot"},
+}
+
+func TestBuildRejectsAnInvalidRepositoryRecord(t *testing.T) {
+	for _, tt := range repositoryRejections {
+		t.Run(tt.name, func(t *testing.T) {
+			in := pipelineInput(t)
+			tt.mutate(in.Repository)
+			got, err := Build(in)
+			if !errors.Is(err, ErrInvalidManifest) || !errors.Is(err, strictjson.ErrInvalidValue) {
+				t.Fatalf("Build error = %v, want an invalid manifest error", err)
+			}
+			if p := pointerOf(err); p != tt.pointer {
+				t.Errorf("pointer = %q, want %q (%v)", p, tt.pointer, err)
+			}
+			if got.Files != nil || got.Manifest.RunID != "" {
+				t.Errorf("Build returned %+v with an error", got)
+			}
+		})
+	}
+	// A sibling directory whose name starts like the root is outside it.
+	in := pipelineInput(t)
+	in.Repository.WorkspaceRoot = in.Repository.Root + "-worktrees"
+	build(t, in)
+	in = pipelineInput(t)
+	in.Repository.WorkspaceRoot = "/"
+	build(t, in) // the file system root is not inside the repository
+	// An empty record is not a record.
+	in = pipelineInput(t)
+	in.Repository = &RepositoryRecord{}
+	if _, err := Build(in); !errors.Is(err, ErrInvalidManifest) {
+		t.Errorf("Build of an empty repository record: %v", err)
+	}
+}
+
+func TestValidateRejectsAnInvalidRepositoryRecord(t *testing.T) {
+	base := build(t, pipelineInput(t)).Manifest
+	for _, tt := range repositoryRejections {
+		t.Run(tt.name, func(t *testing.T) {
+			m := clone(base)
+			tt.mutate(&m.Repository)
+			err := m.Validate()
+			if !errors.Is(err, ErrInvalidManifest) || !errors.Is(err, strictjson.ErrInvalidValue) {
+				t.Fatalf("Validate = %v, want an invalid manifest error", err)
+			}
+			if p := pointerOf(err); p != tt.pointer {
+				t.Errorf("pointer = %q, want %q (%v)", p, tt.pointer, err)
+			}
+			// Decode of the encoded form refuses it as well.
+			if data, encErr := strictjson.Encode(m); encErr == nil {
+				if _, err := Decode(data); !errors.Is(err, ErrInvalidManifest) {
+					t.Errorf("Decode of the invalid manifest = %v", err)
+				}
+			}
+		})
+	}
+	// The record is validated only when it is set: a record with only the dirty
+	// flag is set, and invalid.
+	m := clone(base)
+	m.Repository = RepositoryRecord{Dirty: true}
+	if err := m.Validate(); pointerOf(err) != "/repository/root" {
+		t.Errorf("a record with only the dirty flag: %v", err)
+	}
+	// A repository record never fails for a missing plan, and the other way
+	// round.
+	m = clone(base)
+	m.Plan = domain.ArtifactRef{}
+	if err := m.Validate(); err != nil {
+		t.Errorf("a repository without a plan: %v", err)
+	}
+	m = clone(base)
+	m.Repository = RepositoryRecord{}
+	if err := m.Validate(); err != nil {
+		t.Errorf("a plan without a repository: %v", err)
+	}
+}
+
+func TestValidateRejectsAnInvalidPlanReference(t *testing.T) {
+	base := build(t, pipelineInput(t)).Manifest
+	tests := []struct {
+		name    string
+		mutate  func(*domain.ArtifactRef)
+		pointer string
+	}{
+		{"a plan at another path", func(r *domain.ArtifactRef) { r.Path = "plan.json" }, "/plan/path"},
+		{"a plan under the plans directory", func(r *domain.ArtifactRef) { r.Path = domain.PlanPath(1) }, "/plan/path"},
+		{"a role definition as the plan", func(r *domain.ArtifactRef) { r.Path = domain.RoleDefinitionPath(domain.RolePlanner) }, "/plan/path"},
+		{"an invalid path", func(r *domain.ArtifactRef) { r.Path = "../definitions/plan.json" }, "/plan"},
+		{"a malformed digest", func(r *domain.ArtifactRef) { r.SHA256 = "abc" }, "/plan"},
+		{"an upper case digest", func(r *domain.ArtifactRef) { r.SHA256 = strings.ToUpper(strings.Repeat("ab", 32)) }, "/plan"},
+		{"a negative size", func(r *domain.ArtifactRef) { r.Size = -1 }, "/plan"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := clone(base)
+			tt.mutate(&m.Plan)
+			err := m.Validate()
+			if !errors.Is(err, ErrInvalidManifest) || !errors.Is(err, strictjson.ErrInvalidValue) {
+				t.Fatalf("Validate = %v, want an invalid manifest error", err)
+			}
+			if p := pointerOf(err); p != tt.pointer {
+				t.Errorf("pointer = %q, want %q (%v)", p, tt.pointer, err)
+			}
+		})
+	}
+	// A plan that is present but empty is refused by Build.
+	in := pipelineInput(t)
+	in.Plan = []byte{}
+	if _, err := Build(in); !errors.Is(err, ErrInvalidManifest) {
+		t.Errorf("Build of an empty plan: %v", err)
+	}
+}
+
+func TestDecodeRepositoryAndPlanMembersStrictly(t *testing.T) {
+	valid := build(t, pipelineInput(t)).Files
+	data := valid[len(valid)-1].Data
+	if _, err := Decode(data); err != nil {
+		t.Fatalf("Decode of a valid manifest: %v", err)
+	}
+	repo := func(m map[string]any) map[string]any { return m["repository"].(map[string]any) }
+	type tc struct {
+		name    string
+		data    []byte
+		want    error
+		pointer string
+	}
+	var tests []tc
+	for _, member := range []string{"root", "baseCommit", "integrationRef", "workspaceRoot"} {
+		tests = append(tests,
+			tc{"missing " + member, edit(t, data, func(m map[string]any) { delete(repo(m), member) }), strictjson.ErrMissingMember, "/repository/" + member},
+			tc{"null " + member, withNull(edit(t, data, func(m map[string]any) { repo(m)[member] = nullMark })), strictjson.ErrNull, "/repository/" + member},
+			tc{"wrong type of " + member, edit(t, data, func(m map[string]any) { repo(m)[member] = true }), strictjson.ErrInvalidValue, "/repository/" + member},
+		)
+	}
+	for _, member := range []string{"baseRef", "dirty"} {
+		tests = append(tests,
+			tc{"null " + member, withNull(edit(t, data, func(m map[string]any) { repo(m)[member] = nullMark })), strictjson.ErrNull, "/repository/" + member},
+		)
+	}
+	tests = append(tests,
+		tc{"wrong type of baseRef", edit(t, data, func(m map[string]any) { repo(m)["baseRef"] = 1 }), strictjson.ErrInvalidValue, "/repository/baseRef"},
+		tc{"wrong type of dirty", edit(t, data, func(m map[string]any) { repo(m)["dirty"] = "yes" }), strictjson.ErrInvalidValue, "/repository/dirty"},
+		tc{"an unknown member of the repository", edit(t, data, func(m map[string]any) { repo(m)["extra"] = 1 }), strictjson.ErrUnknownMember, "/repository/extra"},
+		tc{"null repository", withNull(edit(t, data, func(m map[string]any) { m["repository"] = nullMark })), strictjson.ErrNull, "/repository"},
+		tc{"null plan", withNull(edit(t, data, func(m map[string]any) { m["plan"] = nullMark })), strictjson.ErrNull, "/plan"},
+		tc{"a plan without a digest", edit(t, data, func(m map[string]any) { delete(m["plan"].(map[string]any), "sha256") }), strictjson.ErrMissingMember, "/plan/sha256"},
+		tc{"an unknown member of the plan", edit(t, data, func(m map[string]any) { m["plan"].(map[string]any)["extra"] = 1 }), strictjson.ErrUnknownMember, "/plan/extra"},
+		tc{"a plan at another path", edit(t, data, func(m map[string]any) { m["plan"].(map[string]any)["path"] = "plan.json" }), strictjson.ErrInvalidValue, "/plan/path"},
+	)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := Decode(tt.data)
+			if !errors.Is(err, tt.want) || !errors.Is(err, ErrInvalidManifest) {
+				t.Fatalf("Decode error = %v, want %v and ErrInvalidManifest", err, tt.want)
+			}
+			if p := pointerOf(err); p != tt.pointer {
+				t.Errorf("pointer = %q, want %q (%v)", p, tt.pointer, err)
+			}
+			if !reflect.DeepEqual(got, Manifest{}) {
+				t.Errorf("Decode returned a non-zero value with an error: %+v", got)
+			}
+		})
+	}
+	// The optional members of the repository may be absent.
+	m := edit(t, data, func(m map[string]any) { delete(repo(m), "baseRef"); delete(repo(m), "dirty") })
+	if _, err := Decode(m); err != nil {
+		t.Errorf("Decode without the optional members: %v", err)
+	}
+}
+
+// TestAManifestOfSchemaVersion2IsIncompatible: a Run that M1a recorded is
+// refused, because version 3 added members and this engine writes none of
+// those Runs.
+func TestAManifestOfSchemaVersion2IsIncompatible(t *testing.T) {
+	v2 := edit(t, manifestBytes(t), func(m map[string]any) { m["schemaVersion"] = 2; m["eventSchemaVersion"] = 2 })
+	_, err := Decode(v2)
+	var ie *IncompatibleError
+	if !errors.As(err, &ie) || len(ie.Mismatches) != 1 || ie.Mismatches[0].Field != "schemaVersion" ||
+		ie.Mismatches[0].Recorded != "2" || ie.Mismatches[0].Supported != "3" {
+		t.Fatalf("Decode of a version 2 manifest = %v", err)
+	}
+	// The same, found by the check on the recorded versions, when a manifest of
+	// another version was built for the test.
+	in := input(t)
+	in.Versions = Current()
+	in.Versions.ManifestSchema = 2
+	in.Versions.EventSchema = 2
+	f := build(t, in)
+	err = CheckCompatible(f.Manifest, Current())
+	if !errors.As(err, &ie) {
+		t.Fatalf("CheckCompatible = %v", err)
+	}
+	fields := make([]string, len(ie.Mismatches))
+	for i, mm := range ie.Mismatches {
+		fields[i] = mm.Field
+	}
+	if want := []string{"schemaVersion", "eventSchemaVersion"}; !slices.Equal(fields, want) {
+		t.Errorf("mismatched fields = %v, want %v", fields, want)
+	}
 }

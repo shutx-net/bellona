@@ -86,9 +86,9 @@ type OpenReport struct {
 //     the supported ones (ErrIncompatible), before any event is interpreted;
 //  5. replay the events with the reducer, which refuses a record that it
 //     rejects (fsm.ErrIllegalTransition, projection.ErrInvalidEvent);
-//  6. verify every artifact reference of the state and the role definitions of
-//     the manifest: a missing, modified, oversized or symbolic-link file stops
-//     the resume (R-PER-07);
+//  6. verify every artifact reference of the state, the role definitions of
+//     the manifest and the frozen plan when the manifest names one: a missing,
+//     modified, oversized or symbolic-link file stops the resume (R-PER-07);
 //  7. check that the frozen files agree with ManifestFrozen (ErrInconsistentRun);
 //  8. compare state.json with the replayed state: a missing, unreadable, stale
 //     or mismatching snapshot is rebuilt, a snapshot ahead of the journal is
@@ -198,9 +198,12 @@ func (e *Engine) resume(store *storage.Store, id domain.RunID, p OpenParams, rep
 	if err := store.VerifyArtifacts(state.Artifacts); err != nil {
 		return projection.State{}, err
 	}
-	definitions := make([]domain.ArtifactRef, len(m.RoleDefinitions))
+	definitions := make([]domain.ArtifactRef, len(m.RoleDefinitions), len(m.RoleDefinitions)+1)
 	for i, r := range m.RoleDefinitions {
 		definitions[i] = r.Definition
+	}
+	if !m.Plan.IsZero() {
+		definitions = append(definitions, m.Plan) // the hand-written plan that the Run froze
 	}
 	if err := store.VerifyArtifacts(definitions); err != nil {
 		return projection.State{}, err

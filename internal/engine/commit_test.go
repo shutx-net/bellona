@@ -38,8 +38,8 @@ func TestCommitRejectionLeavesEverythingUnchanged(t *testing.T) {
 	// A launch intent that is invalid on purpose (an Implementer without a
 	// revision) with the binding file that belongs to it, and a valid one whose
 	// binding file is left out.
-	invalidIntent, invalidBinding := withBinding(t, domain.AttemptScheduled{AttemptID: "attempt-00000000000000be", Role: domain.RoleImplementer, PhaseID: phase1})
-	unbackedIntent, _ := withBinding(t, domain.AttemptScheduled{AttemptID: "attempt-00000000000000bf", Role: domain.RolePlanner})
+	invalidIntent, invalidBinding := withBinding(t, domain.AttemptScheduled{AttemptID: "attempt-00000000000000be", Role: domain.RoleImplementer, PhaseID: phase1, BaseCommit: testBase})
+	unbackedIntent, _ := withBinding(t, domain.AttemptScheduled{AttemptID: "attempt-00000000000000bf", Role: domain.RolePlanner, BaseCommit: testBase})
 
 	cases := []struct {
 		name    string
@@ -50,13 +50,13 @@ func TestCommitRejectionLeavesEverythingUnchanged(t *testing.T) {
 	}{
 		{
 			name:    "an unlisted Phase transition (Ready to Accepted)",
-			payload: domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: plannerAttempt},
+			payload: domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: plannerAttempt, IntegrationCommit: targetOf(plannerAttempt)},
 			want:    fsm.ErrIllegalTransition,
 			not:     []error{projection.ErrInvalidEvent},
 		},
 		{
 			name:    "an unlisted Run transition (Executing to Completed)",
-			payload: domain.RunCompleted{},
+			payload: completedAt(testBase),
 			want:    fsm.ErrIllegalTransition,
 			not:     []error{projection.ErrInvalidEvent},
 		},

@@ -157,6 +157,50 @@ func TestCopyTreeRejectsIrregularEntries(t *testing.T) {
 	})
 }
 
+func TestEnv(t *testing.T) {
+	env := Env(t)
+	have := make(map[string]string, len(env))
+	for _, kv := range env {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok {
+			t.Fatalf("entry %q is not NAME=value", kv)
+		}
+		if _, dup := have[name]; dup {
+			t.Errorf("%s is set twice", name)
+		}
+		have[name] = value
+	}
+	for name, want := range map[string]string{
+		"LC_ALL":              "C",
+		"GIT_CONFIG_GLOBAL":   "/dev/null",
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_AUTHOR_NAME":     "bellona-test",
+		"GIT_AUTHOR_DATE":     "2026-01-01T00:00:00Z",
+	} {
+		if have[name] != want {
+			t.Errorf("%s = %q, want %q", name, have[name], want)
+		}
+	}
+	if have["PATH"] != os.Getenv("PATH") {
+		t.Errorf("PATH = %q, want the caller's", have["PATH"])
+	}
+	if home := have["HOME"]; home == "" || home == os.Getenv("HOME") {
+		t.Errorf("HOME = %q, want a fresh directory that is not the caller's", home)
+	}
+	if other := Env(t); envValue(other, "HOME") == have["HOME"] {
+		t.Errorf("two calls share HOME %q", have["HOME"])
+	}
+}
+
+func envValue(env []string, name string) string {
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, name+"="); ok {
+			return v
+		}
+	}
+	return ""
+}
+
 func TestGitRunsInTheGivenDirectory(t *testing.T) {
 	dir := New(t)
 	if got := Git(t, dir, "rev-parse", "--show-toplevel"); !strings.HasSuffix(got, filepath.Base(dir)) {
@@ -182,5 +226,10 @@ func TestHelpersSkipWithoutGit(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 		Git(t, t.TempDir(), "status")
 		t.Error("Git did not skip")
+	})
+	t.Run("Env", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		Env(t)
+		t.Error("Env did not skip")
 	})
 }

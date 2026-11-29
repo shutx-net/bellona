@@ -276,6 +276,7 @@ func validBinding() AttemptBinding {
 		Model:         "sonnet",
 		Effort:        "high",
 		Workspace:     "/tmp/work/repo",
+		BaseCommit:    testCommit,
 	}
 }
 
@@ -289,7 +290,7 @@ func TestAttemptBindingFollowsTheContractConvention(t *testing.T) {
 
 func TestAttemptBindingRoundTrip(t *testing.T) {
 	full := validBinding()
-	minimal := AttemptBinding{SchemaVersion: 1, AttemptID: testAttempt, Role: domain.RolePlanner}
+	minimal := AttemptBinding{SchemaVersion: AttemptBindingSchemaVersion, AttemptID: testAttempt, Role: domain.RolePlanner, BaseCommit: testCommit}
 	for name, b := range map[string]AttemptBinding{"full": full, "minimal": minimal} {
 		data, err := strictjson.EncodeIndent(b)
 		if err != nil {
@@ -309,40 +310,52 @@ func TestAttemptBindingRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := `{"schemaVersion":1,"attemptId":"attempt-0123456789abcdef","role":"planner"}`; string(data) != want {
+	if want := `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner","baseCommit":"` + string(testCommit) + `"}`; string(data) != want {
 		t.Errorf("the minimal binding is encoded as %s, want %s", data, want)
 	}
 	data, err = strictjson.Encode(full)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"schemaVersion":1,"attemptId":"attempt-0123456789abcdef","role":"implementer","planRevision":2,` +
+	want := `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"implementer","planRevision":2,` +
 		`"phaseId":"phase-01","sessionId":"0b0f1f0e-1d2c-4b3a-8f4e-5d6c7b8a9f01","runtime":"claude-code",` +
-		`"model":"sonnet","effort":"high","workspace":"/tmp/work/repo"}`
+		`"model":"sonnet","effort":"high","workspace":"/tmp/work/repo","baseCommit":"` + string(testCommit) + `"}`
 	if string(data) != want {
 		t.Errorf("the full binding is encoded as %s, want %s", data, want)
 	}
 }
 
 func TestAttemptBindingDecodeRejects(t *testing.T) {
-	const head = `"schemaVersion":1,"attemptId":"attempt-0123456789abcdef","role":"planner"`
+	const (
+		base = `"baseCommit":"0123456789abcdef0123456789abcdef01234567"`
+		head = `"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner",` + base
+	)
 	tests := []decodeCase{
 		{"minimal", `{` + head + `}`, nil, ""},
-		{"an unknown member", `{` + head + `,"baseCommit":"abc"}`, strictjson.ErrUnknownMember, "/baseCommit"},
+		{"an unknown member", `{` + head + `,"subject":{}}`, strictjson.ErrUnknownMember, "/subject"},
+		{"a missing baseCommit", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner"}`, strictjson.ErrMissingMember, "/baseCommit"},
+		{"a null baseCommit", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner","baseCommit":null}`, strictjson.ErrNull, "/baseCommit"},
+		{"an empty baseCommit", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner","baseCommit":""}`, strictjson.ErrInvalidValue, "/baseCommit"},
+		{"a baseCommit that is not a commit", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner","baseCommit":"main"}`, strictjson.ErrInvalidValue, "/baseCommit"},
+		{"an abbreviated baseCommit", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner","baseCommit":"0123456"}`, strictjson.ErrInvalidValue, "/baseCommit"},
+		{"an upper case baseCommit", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner","baseCommit":"0123456789ABCDEF0123456789ABCDEF01234567"}`, strictjson.ErrInvalidValue, "/baseCommit"},
+		{"a baseCommit of 64 digits", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner","baseCommit":"` + strings.Repeat("ab", 32) + `"}`, nil, ""},
+		{"schema version 1 with a baseCommit", `{"schemaVersion":1,"attemptId":"attempt-0123456789abcdef","role":"planner",` + base + `}`, strictjson.ErrInvalidValue, "/schemaVersion"},
+		{"a binding of schema version 1", `{"schemaVersion":1,"attemptId":"attempt-0123456789abcdef","role":"planner"}`, strictjson.ErrMissingMember, "/baseCommit"},
 		{"a member of another case", `{` + head + `,"Model":"m"}`, strictjson.ErrUnknownMember, "/Model"},
-		{"a missing schemaVersion", `{"attemptId":"attempt-0123456789abcdef","role":"planner"}`, strictjson.ErrMissingMember, "/schemaVersion"},
-		{"a missing attemptId", `{"schemaVersion":1,"role":"planner"}`, strictjson.ErrMissingMember, "/attemptId"},
-		{"a missing role", `{"schemaVersion":1,"attemptId":"attempt-0123456789abcdef"}`, strictjson.ErrMissingMember, "/role"},
-		{"a null role", `{"schemaVersion":1,"attemptId":"attempt-0123456789abcdef","role":null}`, strictjson.ErrNull, "/role"},
+		{"a missing schemaVersion", `{"attemptId":"attempt-0123456789abcdef","role":"planner",` + base + `}`, strictjson.ErrMissingMember, "/schemaVersion"},
+		{"a missing attemptId", `{"schemaVersion":2,"role":"planner",` + base + `}`, strictjson.ErrMissingMember, "/attemptId"},
+		{"a missing role", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef",` + base + `}`, strictjson.ErrMissingMember, "/role"},
+		{"a null role", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":null,` + base + `}`, strictjson.ErrNull, "/role"},
 		{"a null optional member", `{` + head + `,"model":null}`, strictjson.ErrNull, "/model"},
 		{"a null phaseId", `{` + head + `,"phaseId":null}`, strictjson.ErrNull, "/phaseId"},
 		{"a duplicate member", `{` + head + `,"model":"a","model":"b"}`, strictjson.ErrDuplicateMember, "/model"},
 		{"a wrong type", `{` + head + `,"planRevision":"1"}`, strictjson.ErrInvalidValue, "/planRevision"},
-		{"another schemaVersion", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"planner"}`, strictjson.ErrInvalidValue, "/schemaVersion"},
-		{"an invalid attempt ID", `{"schemaVersion":1,"attemptId":"attempt-1","role":"planner"}`, strictjson.ErrInvalidValue, "/attemptId"},
-		{"an unknown role", `{"schemaVersion":1,"attemptId":"attempt-0123456789abcdef","role":"judge"}`, strictjson.ErrInvalidValue, "/role"},
+		{"another schemaVersion", `{"schemaVersion":3,"attemptId":"attempt-0123456789abcdef","role":"planner",` + base + `}`, strictjson.ErrInvalidValue, "/schemaVersion"},
+		{"an invalid attempt ID", `{"schemaVersion":2,"attemptId":"attempt-1","role":"planner",` + base + `}`, strictjson.ErrInvalidValue, "/attemptId"},
+		{"an unknown role", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"judge",` + base + `}`, strictjson.ErrInvalidValue, "/role"},
 		{"a negative revision", `{` + head + `,"planRevision":-1}`, strictjson.ErrInvalidValue, "/planRevision"},
-		{"an implementer without a phase", `{"schemaVersion":1,"attemptId":"attempt-0123456789abcdef","role":"implementer"}`, strictjson.ErrInvalidValue, ""},
+		{"an implementer without a phase", `{"schemaVersion":2,"attemptId":"attempt-0123456789abcdef","role":"implementer",` + base + `}`, strictjson.ErrInvalidValue, ""},
 		{"a planner with a phase", `{` + head + `,"phaseId":"phase-01"}`, strictjson.ErrInvalidValue, "/phaseId"},
 		{"a relative workspace", `{` + head + `,"workspace":"repo"}`, strictjson.ErrInvalidValue, "/workspace"},
 		{"an empty workspace", `{` + head + `,"workspace":""}`, nil, ""},
@@ -381,7 +394,8 @@ func TestAttemptBindingValidateRules(t *testing.T) {
 		is     error
 	}{
 		{"the valid binding", func(b *AttemptBinding) {}, "", nil},
-		{"another schema version", func(b *AttemptBinding) { b.SchemaVersion = 2 }, "/schemaVersion", nil},
+		{"schema version 1", func(b *AttemptBinding) { b.SchemaVersion = 1 }, "/schemaVersion", nil},
+		{"a newer schema version", func(b *AttemptBinding) { b.SchemaVersion = AttemptBindingSchemaVersion + 1 }, "/schemaVersion", nil},
 		{"schema version 0", func(b *AttemptBinding) { b.SchemaVersion = 0 }, "/schemaVersion", nil},
 		{"an invalid attempt ID", func(b *AttemptBinding) { b.AttemptID = "a1" }, "/attemptId", domain.ErrInvalidID},
 		{"no attempt ID", func(b *AttemptBinding) { b.AttemptID = "" }, "/attemptId", domain.ErrInvalidID},
@@ -415,6 +429,11 @@ func TestAttemptBindingValidateRules(t *testing.T) {
 		{"a workspace with a trailing slash", func(b *AttemptBinding) { b.Workspace = "/work/repo/" }, "/workspace", nil},
 		{"a workspace with a double slash", func(b *AttemptBinding) { b.Workspace = "/work//repo" }, "/workspace", nil},
 		{"the root as the workspace", func(b *AttemptBinding) { b.Workspace = "/" }, "", nil},
+		{"no base commit", func(b *AttemptBinding) { b.BaseCommit = "" }, "/baseCommit", domain.ErrInvalidID},
+		{"a base commit that is not hex", func(b *AttemptBinding) { b.BaseCommit = "main" }, "/baseCommit", domain.ErrInvalidID},
+		{"an abbreviated base commit", func(b *AttemptBinding) { b.BaseCommit = testCommit[:7] }, "/baseCommit", domain.ErrInvalidID},
+		{"an upper case base commit", func(b *AttemptBinding) { b.BaseCommit = domain.CommitID(strings.ToUpper(string(testCommit))) }, "/baseCommit", domain.ErrInvalidID},
+		{"a base commit of 64 digits", func(b *AttemptBinding) { b.BaseCommit = domain.CommitID(strings.Repeat("0f", 32)) }, "", nil},
 		{"no optional member", func(b *AttemptBinding) {
 			b.SessionID, b.Runtime, b.Model, b.Effort, b.Workspace = "", "", "", "", ""
 		}, "", nil},
@@ -458,8 +477,8 @@ func TestAttemptBindingMatchesTheRulesOfAttemptScheduled(t *testing.T) {
 	for _, role := range append(domain.Roles(), "judge") {
 		for _, revision := range []int{-1, 0, 1} {
 			for _, phase := range []domain.PhaseID{"", "phase-01", "a b"} {
-				binding := AttemptBinding{SchemaVersion: 1, AttemptID: testAttempt, Role: role, PlanRevision: revision, PhaseID: phase}
-				event := domain.AttemptScheduled{AttemptID: testAttempt, Role: role, Revision: revision, PhaseID: phase, Binding: bindingRef}
+				binding := AttemptBinding{SchemaVersion: AttemptBindingSchemaVersion, AttemptID: testAttempt, Role: role, PlanRevision: revision, PhaseID: phase, BaseCommit: testCommit}
+				event := domain.AttemptScheduled{AttemptID: testAttempt, Role: role, Revision: revision, PhaseID: phase, BaseCommit: testCommit, Binding: bindingRef}
 				if got, want := binding.Validate() == nil, event.Validate() == nil; got != want {
 					t.Errorf("role %q, revision %d, phase %q: the binding is valid=%v, the event is valid=%v", role, revision, phase, got, want)
 				}

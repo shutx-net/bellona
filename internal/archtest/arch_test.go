@@ -68,16 +68,24 @@ var managedTrees = []string{"internal", "cmd", "roles"}
 
 // moduleWideDepguardRules are the depguard rules of the lint configuration that
 // are no rule of the matrix and belong to no single package: some select every
-// file of the module, starts-no-process two packages and no-cli-io the packages
-// under internal/. Each must exist: a deleted rule would drop its import ban
-// without any other error, and no linter reports a rule that is missing. What a
-// rule bans stays in .golangci.json, its only source.
+// file of the module, exec-only-in-process every non-test file outside
+// internal/runtime/process, internal/testutil and cmd (so that
+// internal/runtime/process is the one place that starts an external command),
+// starts-no-process three packages (internal/agent, internal/runtime/fake and
+// internal/runtime/planfile) and no-cli-io the packages under internal/.
+// Each must exist: a deleted rule would drop its import ban without any other
+// error, and no linter reports a rule that is missing. What a rule bans stays in
+// .golangci.json, its only source.
 var moduleWideDepguardRules = []string{
-	"no-json-v1", "stdlib-or-module", "storage-importers", "test-only", "starts-no-process", "no-cli-io",
+	"no-json-v1", "stdlib-or-module", "storage-importers", "test-only", "starts-no-process", "exec-only-in-process",
+	"no-cli-io",
 }
 
 // purePackages are the packages that state reconstruction depends on. They do
-// no I/O, read no clock and draw no randomness (R-PER-06).
+// no I/O, read no clock and draw no randomness (R-PER-06). internal/runtime/planfile
+// and internal/runtime/fake start no process (starts-no-process) but are not in
+// the list: they import internal/agent, which is not pure, and replay never
+// reaches them.
 var purePackages = []string{
 	"internal/strictjson", "internal/domain", "internal/artifact", "internal/fsm", "internal/projection",
 }
@@ -97,8 +105,11 @@ var bannedPureTimeFuncs = []string{
 
 // hostOptionExempt are the trees under internal/ whose non-test files may hold
 // string literals that look like command-line options: the adapter of the
-// first host, and the test utilities that stand in for a host.
-var hostOptionExempt = []string{"internal/runtime/claudecode", "internal/testutil"}
+// first host, the test utilities that stand in for a host, and the workspace
+// manager. Git is the host of the workspace manager and its long options are
+// Git's, not an agent host's: R-RUN-01 keeps the argument names of an agent host
+// out of the core, and the agents never run through internal/workspace.
+var hostOptionExempt = []string{"internal/runtime/claudecode", "internal/testutil", "internal/workspace"}
 
 // hostOptionLiteral matches a string value that starts like a long option: two
 // hyphens and a letter.
@@ -1969,6 +1980,7 @@ func TestRuleNoHostOptionLiterals(t *testing.T) {
 		{"internal/runtime/process/a.go", "package process\nvar a = \"--session-id\"", `"--session-id"`},
 		{"internal/runtime/claudecodex/a.go", "package claudecodex\nvar a = \"--model\"", `"--model"`},
 		{"internal/testutilx/a.go", "package testutilx\nvar a = \"--model\"", `"--model"`},
+		{"internal/workspacex/a.go", "package workspacex\nvar a = \"--detach\"", `"--detach"`},
 		{"internal/engine/a.go", "package engine\nvar a = \"\\x2d\\x2dmodel\"", `\x2d`}, // escapes are decoded
 	}
 	for _, tt := range bad {
@@ -1986,6 +1998,8 @@ func TestRuleNoHostOptionLiterals(t *testing.T) {
 		{"internal/runtime/claudecode/args/a.go", "package args\nvar a = \"--output-format\""},
 		{"internal/testutil/claudestub/a.go", "package claudestub\nvar a = \"--output-format\""},
 		{"internal/testutil/gitrepo/a.go", "package gitrepo\nvar a = \"--no-verify\""},
+		{"internal/workspace/a.go", "package workspace\nvar a = []string{\"--detach\", \"--no-gpg-sign\"}"},
+		{"internal/workspace/sub/a.go", "package sub\nvar a = \"--detach\""},
 		{"cmd/bellona/main.go", "package main\nvar a = \"--version\""},
 		{"internal/engine/a.go", "package engine\nvar a = []string{\"-p\", \"-\", \"--\", \"---x\", \"--1\", \"-x\", \"x--y\", \" --x\", \"use --flag\", \"\"}"},
 		{"internal/engine/a.go", "package engine\nimport \"strings\"\nfunc f(arg string) bool { return strings.HasPrefix(arg, \"--\") }"},

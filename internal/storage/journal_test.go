@@ -33,7 +33,7 @@ func recordFor(t *testing.T, runID domain.RunID, seq uint64) []byte {
 			Limits:   domain.Limits{MaxPhaseRetries: 2, MaxReplans: 1},
 		}
 	default:
-		p = domain.RunPrepared{}
+		p = domain.RunPrepared{BaseCommit: "0123456789abcdef0123456789abcdef01234567", Evidence: []domain.ArtifactRef{}}
 	}
 	rec, err := domain.EncodeEvent(domain.Event{
 		SchemaVersion: domain.EventSchemaVersion,

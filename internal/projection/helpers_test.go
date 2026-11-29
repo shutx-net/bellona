@@ -2,6 +2,8 @@ package projection
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"testing"
@@ -32,6 +34,53 @@ func timeAt(seq uint64) time.Time { return baseTime.Add(time.Duration(seq) * tim
 func attemptID(n int) domain.AttemptID { return domain.AttemptID(fmt.Sprintf("attempt-%016x", n)) }
 func requestID(n int) domain.RequestID { return domain.RequestID(fmt.Sprintf("req-%016x", n)) }
 
+// sessionOf returns the session of the Attempt: one session for each Attempt, so
+// that the fixtures never share a session (R-RUN-12). The tests of the session
+// rules choose the sessions themselves.
+func sessionOf(id domain.AttemptID) domain.SessionID {
+	return domain.SessionID("session-" + string(id)[len("attempt-"):])
+}
+
+// testBase is the base commit of the Run of the fixtures: the first integration
+// head.
+var testBase = commitFrom("base of the run")
+
+// commitFrom returns a commit ID that is derived from the label: 40 lowercase
+// hex digits.
+func commitFrom(label string) domain.CommitID {
+	sum := sha256.Sum256([]byte(label))
+	return domain.CommitID(hex.EncodeToString(sum[:])[:40])
+}
+
+// candidateOf, treeOf and targetOf are the candidate commit and tree that the
+// fixtures give an Implementer Attempt, and the integration commit that results
+// from integrating that candidate.
+func candidateOf(id domain.AttemptID) domain.CommitID {
+	return commitFrom("candidate of " + string(id))
+}
+func treeOf(id domain.AttemptID) domain.TreeID {
+	return domain.TreeID(commitFrom("tree of " + string(id)))
+}
+func targetOf(id domain.AttemptID) domain.CommitID { return commitFrom("integration of " + string(id)) }
+
+// preparedPayload is the payload of RunPrepared of the fixtures.
+func preparedPayload() domain.RunPrepared {
+	return domain.RunPrepared{BaseCommit: testBase, Evidence: []domain.ArtifactRef{}}
+}
+
+// queuedPayload is the payload of PhaseIntegrationQueued for the Attempt: the
+// candidate of the fixtures, with the scope report and the evidence of one check.
+func queuedPayload(tb testing.TB, phase domain.PhaseID, id domain.AttemptID) domain.PhaseIntegrationQueued {
+	tb.Helper()
+	return domain.PhaseIntegrationQueued{
+		Revision: 1, PhaseID: phase, AttemptID: id, Candidate: candidateOf(id), Tree: treeOf(id),
+		Evidence: []domain.ArtifactRef{
+			ref(tb, domain.ScopeReportPath(id, 1)),
+			ref(tb, domain.CheckEvidencePath(domain.CandidateCheckDir(id, 1, "unit-tests"))),
+		},
+	}
+}
+
 // ref returns a valid reference to a file at path whose content is derived from
 // the path.
 func ref(tb testing.TB, path string) domain.ArtifactRef {
@@ -61,9 +110,13 @@ func bindingRef(id domain.AttemptID) domain.ArtifactRef {
 }
 
 // withBinding sets the binding of an AttemptScheduled payload to the reference
-// that belongs to its Attempt, which every such payload needs.
+// that belongs to its Attempt, which every such payload needs, and the base
+// commit of the fixtures when the payload names none.
 func withBinding(p domain.AttemptScheduled) domain.AttemptScheduled {
 	p.Binding = bindingRef(p.AttemptID)
+	if p.BaseCommit == "" {
+		p.BaseCommit = testBase
+	}
 	return p
 }
 
@@ -226,12 +279,100 @@ func (r *run) created() *run {
 	})
 }
 
-// schedule schedules an Attempt with the payload and returns its ID.
+// schedule schedules an Attempt with the payload and returns its ID. The Attempt
+// has a session of its own (sessionOf) and the base commit of the Run.
 func (r *run) schedule(role domain.Role, revision int, phase domain.PhaseID) domain.AttemptID {
 	r.tb.Helper()
+	return r.scheduleWith(role, revision, phase, func(*domain.AttemptScheduled) {})
+}
+
+// scheduleWith is schedule for a payload that the caller adjusts: the Attempt
+// ID, the role, the revision, the Phase, the session and the base commit are set
+// before adjust runs, and the binding after.
+func (r *run) scheduleWith(role domain.Role, revision int, phase domain.PhaseID, adjust func(*domain.AttemptScheduled)) domain.AttemptID {
+	r.tb.Helper()
 	id := r.newAttempt()
-	r.do(withBinding(domain.AttemptScheduled{AttemptID: id, Role: role, Revision: revision, PhaseID: phase, SessionID: session1}))
+	p := domain.AttemptScheduled{AttemptID: id, Role: role, Revision: revision, PhaseID: phase, SessionID: sessionOf(id), BaseCommit: testBase}
+	adjust(&p)
+	r.do(withBinding(p))
 	return id
+}
+
+// implementerOf returns the Implementer Attempt of the Phase that was scheduled
+// last, or an Attempt that does not exist.
+func (r *run) implementerOf(phase domain.PhaseID) domain.AttemptID {
+	for i := len(r.state.Attempts) - 1; i >= 0; i-- {
+		if a := r.state.Attempts[i]; a.Role == domain.RoleImplementer && a.PhaseID == phase {
+			return a.ID
+		}
+	}
+	return attemptID(90)
+}
+
+// head returns the integration head of the run, or the base commit of the
+// fixtures before the Run was prepared: a payload built from it is valid in
+// every state.
+func (r *run) head() domain.CommitID {
+	if h := r.state.Run.IntegrationHead; h != "" {
+		return h
+	}
+	return testBase
+}
+
+// queued returns the PhaseIntegrationQueued payload of the latest Implementer
+// Attempt of the Phase of revision 1.
+func (r *run) queued(phase domain.PhaseID) domain.PhaseIntegrationQueued {
+	r.tb.Helper()
+	return queuedPayload(r.tb, phase, r.implementerOf(phase))
+}
+
+// intent returns the PhaseIntegrationStarted payload for the candidate of the
+// Phase of revision 1: the integration head as the expected commit, and the
+// target of the fixtures. The candidate of an unqueued Phase is the one that its
+// latest Implementer Attempt would have.
+func (r *run) intent(phase domain.PhaseID) domain.PhaseIntegrationStarted {
+	r.tb.Helper()
+	ph, _ := r.state.Phase(1, phase)
+	id := ph.Candidate.AttemptID
+	if id == "" {
+		id = r.implementerOf(phase)
+	}
+	return domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase, Candidate: candidateOf(id), Expected: r.head(), Target: targetOf(id)}
+}
+
+// accepted returns the PhaseAccepted payload for the Phase of revision 1, which
+// names the Attempt of its candidate and the target of its intent.
+func (r *run) accepted(phase domain.PhaseID) domain.PhaseAccepted {
+	r.tb.Helper()
+	ph, _ := r.state.Phase(1, phase)
+	id := ph.Candidate.AttemptID
+	if id == "" {
+		id = r.implementerOf(phase)
+	}
+	target := ph.Integration.Target
+	if target == "" {
+		target = targetOf(id)
+	}
+	return domain.PhaseAccepted{Revision: 1, PhaseID: phase, AttemptID: id, IntegrationCommit: target}
+}
+
+// integrate takes a Verifying Phase of revision 1 through queueing, the
+// integration intent and acceptance.
+func (r *run) integrate(phase domain.PhaseID) *run {
+	r.tb.Helper()
+	r.do(r.queued(phase))
+	r.do(r.intent(phase))
+	return r.do(r.accepted(phase))
+}
+
+// finalStarted returns the FinalVerificationStarted payload for the integration
+// head, and completed the RunCompleted payload for it.
+func (r *run) finalStarted() domain.FinalVerificationStarted {
+	return domain.FinalVerificationStarted{Commit: r.head()}
+}
+
+func (r *run) completed() domain.RunCompleted {
+	return domain.RunCompleted{IntegrationCommit: r.head(), Evidence: []domain.ArtifactRef{}}
 }
 
 // finish takes a Scheduled Attempt through AttemptStarted and AttemptFinished
@@ -291,24 +432,24 @@ func reachRun(tb testing.TB, target domain.RunState) *run {
 	switch target {
 	case domain.RunStateCreated:
 	case domain.RunStateStrategySelection:
-		r.do(domain.RunPrepared{})
+		r.do(preparedPayload())
 	case domain.RunStatePlanning:
-		r.do(domain.RunPrepared{}).do(domain.StrategySelected{})
+		r.do(preparedPayload()).do(domain.StrategySelected{})
 	case domain.RunStatePlanValidation:
-		r.do(domain.RunPrepared{}).do(domain.StrategySelected{})
+		r.do(preparedPayload()).do(domain.StrategySelected{})
 		r.planCandidate()
 	case domain.RunStateWaitingApproval:
-		r.do(domain.RunPrepared{}).do(domain.StrategySelected{})
+		r.do(preparedPayload()).do(domain.StrategySelected{})
 		out := r.planCandidate()
 		r.do(domain.PlanApprovalRequested{Artifact: out})
 	case domain.RunStateExecuting:
 		r.toExecuting()
 	case domain.RunStateFinalVerification:
-		r.toExecuting()
-		r.do(domain.FinalVerificationStarted{})
+		r.toExecuting().acceptAll()
+		r.do(r.finalStarted())
 	case domain.RunStateFinalEvaluation:
-		r.toExecuting()
-		r.do(domain.FinalVerificationStarted{}).do(domain.FinalEvaluationStarted{})
+		r.toExecuting().acceptAll()
+		r.do(r.finalStarted()).do(domain.FinalEvaluationStarted{})
 	case domain.RunStateWaitingForUser, domain.RunStateBlocked, domain.RunStateRecoveryRequired:
 		r.toExecuting()
 		r.suspend(target)
@@ -322,7 +463,7 @@ func reachRun(tb testing.TB, target domain.RunState) *run {
 // prefix of the tests.
 func (r *run) toExecuting() *run {
 	r.tb.Helper()
-	r.do(domain.RunPrepared{}).do(domain.StrategySelected{})
+	r.do(preparedPayload()).do(domain.StrategySelected{})
 	r.planCandidate()
 	return r.accept()
 }
@@ -392,12 +533,12 @@ func reachPhase(tb testing.TB, state domain.PhaseState) *run {
 		case domain.PhaseStateEvaluating:
 			p(domain.PhaseEvaluationStarted{Revision: 1, PhaseID: phase1})
 		case domain.PhaseStateIntegrationPending, domain.PhaseStateIntegrating, domain.PhaseStateAccepted:
-			p(domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase1})
+			p(r.queued(phase1))
 			if state != domain.PhaseStateIntegrationPending {
-				p(domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1})
+				p(r.intent(phase1))
 			}
 			if state == domain.PhaseStateAccepted {
-				p(domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: r.lastAttempt()})
+				p(r.accepted(phase1))
 			}
 		}
 	case domain.PhaseStateRecovering, domain.PhaseStateFailed:

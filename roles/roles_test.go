@@ -24,13 +24,19 @@ func TestDefinitionsAreValidAndInRoleOrder(t *testing.T) {
 		}
 		text := string(defs[i].Content)
 		if !strings.HasPrefix(text, "# ") || !strings.Contains(strings.ToLower(text), strings.ToLower(string(r))) {
-			t.Errorf("the definition of %s does not look like its placeholder:\n%s", r, text)
-		}
-		if !strings.Contains(text, "placeholder") {
-			t.Errorf("the definition of %s does not say that it is a placeholder:\n%s", r, text)
+			t.Errorf("the definition of %s does not look like a definition of that role:\n%s", r, text)
 		}
 		if !strings.HasSuffix(text, "\n") {
 			t.Errorf("the definition of %s does not end with a newline", r)
+		}
+		// The Implementer is the one role that M1b launches with a definition of its own
+		// (TestImplementerDefinition). The other three are M0 placeholders until the milestones
+		// that launch them.
+		if r == domain.RoleImplementer {
+			continue
+		}
+		if !strings.Contains(text, "placeholder") {
+			t.Errorf("the definition of %s does not say that it is a placeholder:\n%s", r, text)
 		}
 	}
 	// The four definitions differ, so that a change of one is detectable.
@@ -40,6 +46,75 @@ func TestDefinitionsAreValidAndInRoleOrder(t *testing.T) {
 			t.Errorf("the definitions of %s and %s are identical", d.Role, other)
 		}
 		seen[string(d.Content)] = d.Role
+	}
+}
+
+// adapterRoleDefinitionLimit is the longest role definition that the Claude Code adapter
+// accepts (maxRoleDefinitionBytes in internal/runtime/claudecode, which this package cannot
+// import: the host takes the definition as one argument of the command line). The end to end
+// tests of internal/engine create Runs with the real definitions, and Create refuses one that
+// is longer.
+const adapterRoleDefinitionLimit = 131071
+
+// implementerContract is what the definition of the Implementer must keep saying: the role
+// contract of SPEC §4, §8, §11.1 and §13 in the words that the agent reads. Each entry is a
+// phrase and the reason for it.
+var implementerContract = []struct{ phrase, why string }{
+	{"Git worktree that is your working directory", "work only in the given worktree"},
+	{"not the user's working tree", "never in the user's working tree"},
+	{"change scope", "work within the change scope"},
+	{"needs_replan", "a file outside the scope is reported, not edited"},
+	{"protected", "protected files need a step that names them"},
+	{"actual change set", "the engine snapshots the actual change set"},
+	{"Do not start other agents", "no delegation (SPEC §11.1)"},
+	{"refused", "refusals of the host are evidence, not something to work around"},
+	{"not evidence", "the Implementer's own runs are no evidence"},
+	{"`implemented`", "the status that the plan relies on"},
+	{"`blocked`", "a status other than implemented is reported honestly"},
+	{"`failed`", "a status other than implemented is reported honestly"},
+	{"reportedChangedFiles", "the member that the engine compares with the diff"},
+	{"`issues`", "refusals and doubts are listed"},
+	{"Report honestly", "the report is honest, and the engine verifies it"},
+}
+
+// The Implementer has the real definition of M1b: not a placeholder, valid text of a size that
+// the adapter accepts, and it states the role contract. The text is the same for every Attempt
+// (R-RUN-08), so it names no Phase and no Run.
+func TestImplementerDefinition(t *testing.T) {
+	var def domain.RoleDefinition
+	for _, d := range Definitions() {
+		if d.Role == domain.RoleImplementer {
+			def = d
+		}
+	}
+	text := string(def.Content)
+	if text == "" {
+		t.Fatal("there is no definition of the Implementer")
+	}
+	if strings.Contains(strings.ToLower(text), "placeholder") || strings.Contains(text, "M0") {
+		t.Errorf("the definition of the Implementer is still a placeholder:\n%s", text)
+	}
+	if !utf8.Valid(def.Content) || bytes.IndexByte(def.Content, 0) >= 0 {
+		t.Error("the definition is not valid UTF-8 text without NUL bytes")
+	}
+	if len(def.Content) > adapterRoleDefinitionLimit || len(def.Content) > domain.MaxRoleDefinitionBytes {
+		t.Errorf("the definition has %d bytes, the adapter accepts at most %d", len(def.Content), adapterRoleDefinitionLimit)
+	}
+	if !strings.HasPrefix(text, "# ") || !strings.HasSuffix(text, "\n") {
+		t.Error("the definition does not start with a heading and end with a newline")
+	}
+	for _, c := range implementerContract {
+		if !strings.Contains(text, c.phrase) {
+			t.Errorf("the definition does not contain %q (%s)", c.phrase, c.why)
+		}
+	}
+	for _, prefix := range []string{"phase-", "attempt-", "run-"} {
+		if strings.Contains(strings.ToLower(text), prefix) {
+			t.Errorf("the definition contains %q: it is frozen into every Run and must not name a Phase, an Attempt or a Run", prefix)
+		}
+	}
+	if err := domain.ValidateRoleDefinitions(Definitions()); err != nil {
+		t.Errorf("the definitions are invalid: %v", err)
 	}
 }
 

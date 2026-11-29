@@ -38,6 +38,10 @@ const (
 	reqStart
 	reqAwait
 	reqCancel
+	reqCancelRun
+	reqResume
+	reqExecute
+	reqHold
 	reqClose
 )
 
@@ -48,9 +52,10 @@ type request struct {
 	ctx     context.Context
 	reply   chan reply
 	payload domain.Payload   // reqPropose
-	files   []newFile        // reqPropose
+	files   []newFile        // reqPropose; reqStart: the evidence records of the workspace setup, which the commit of the launch intent finalizes and AttemptScheduled refers to
 	spec    AttemptSpec      // reqStart
 	attempt domain.AttemptID // reqAwait, reqCancel
+	hold    domain.RunState  // reqHold
 }
 
 // reply is the answer to a request.
@@ -85,19 +90,53 @@ type loop struct {
 
 	requests chan request
 	results  chan workerResult
-	force    chan struct{} // closed to stop at once, without waiting for workers
-	done     chan struct{} // closed when the loop has stopped
+	jobs     chan jobResult // the results of the job on the command lane
+	force    chan struct{}  // closed to stop at once, without waiting for workers
+	done     chan struct{}  // closed when the loop has stopped
 	exit     *exitInfo
 
 	workCtx    context.Context // parent of every worker context; lives as long as the loop
 	cancelWork context.CancelFunc
 
-	active  int   // workers that have not delivered their last result
-	closing bool  // Close was requested: no new work, wait for the workers
+	active  int   // workers and jobs that have not delivered their last result
+	closing bool  // Close was requested: no new work, wait for the workers and the job
 	failed  error // a storage failure stopped the Run handle (fail-stop)
 	waiters []waiter
+
+	// job is the job on the command lane, nil when the lane is free; it counts in
+	// active. driving is set by the first Execute and stays set: from then on the
+	// workflow driver follows every change of the Run (see driver.go). executing
+	// holds the Execute calls that wait for the Run to settle, and driveErr is why
+	// the driver stopped on a commit that was rejected.
+	job       *laneJob
+	driving   bool
+	executing []chan reply
+	driveErr  error
+	// holdAt, when set, is a Run state in which the driver takes no step: it
+	// stops there and Execute returns. It is set by holdDriverAt and exists for
+	// the tests of this package, which pin the driver to the part of the workflow
+	// that they examine; nothing in the engine sets it.
+	holdAt domain.RunState
+	// sched is what the scheduler keeps that the projected state does not hold: the
+	// Phase that the job on the command lane prepares, the Phases whose launch a
+	// limit refused, and a missing environment that stops the dispatch (driver.go).
+	// None of it is needed to replay the journal.
+	sched scheduling
+	// cancel is the cancellation that is under way, nil when there is none; poll is
+	// the timer that asks, every Options.PollInterval, whether another process
+	// requested one (nil until the first Execute); cancelRefused is the last reason
+	// that a request found by the poll was refused for, so that it is logged once
+	// (cancel.go).
+	cancel        *cancellation
+	poll          <-chan time.Time
+	cancelRefused string
+
 	desc    agent.Description // what the runtime reported about itself
 	hasDesc bool              // desc is set
+	// plan is the Planner-only runtime of a Run with a hand-written plan. Create
+	// hands it over; after Open the loop builds it at the first launch of the
+	// Planner. nil until then, and for a Run without a plan.
+	plan *planServing
 
 	// workers has the data of every Attempt whose worker has not delivered its
 	// last result, by Attempt ID. Only the loop reads or writes it.
@@ -123,13 +162,29 @@ type attemptWork struct {
 	timeouts agent.Timeouts
 }
 
+// planServing is the Planner-only runtime of a Run with a hand-written plan, with
+// what it described.
+type planServing struct {
+	rt   agent.Runtime
+	desc agent.Description
+}
+
 // startRun starts the control loop of a Run that owns store, with state as the
 // state that the journal produces, m as the manifest and policy as the
 // configuration that the Run froze (policy.json). It returns the handle. desc is
 // the description that Create already obtained from the runtime, so that a
 // created Run describes the runtime once; it is nil for a Run that Open resumes,
-// which describes the runtime at its first StartAttempt.
+// which describes the runtime at its first launch of an Attempt. A Run that Open resumes
+// builds the plan runtime of a hand-written plan at the first launch of the
+// Planner (runtimeFor).
 func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projection.State, m manifest.Manifest, policy config.Config, desc *agent.Description) *Run {
+	return e.startRunWithPlan(id, store, state, m, policy, desc, nil)
+}
+
+// startRunWithPlan is startRun for a Run whose Create has built the plan runtime
+// from the frozen plan already: plan is that runtime, so that the created handle
+// does not build it twice. It is nil for a Run without a plan.
+func (e *Engine) startRunWithPlan(id domain.RunID, store *storage.Store, state projection.State, m manifest.Manifest, policy config.Config, desc *agent.Description, plan *planServing) *Run {
 	workCtx, cancel := context.WithCancel(context.Background())
 	l := &loop{
 		eng:        e,
@@ -142,11 +197,13 @@ func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projectio
 		roleDefs:   make(map[domain.Role][]byte),
 		requests:   make(chan request),
 		results:    make(chan workerResult),
+		jobs:       make(chan jobResult),
 		force:      make(chan struct{}),
 		done:       make(chan struct{}),
 		exit:       &exitInfo{},
 		workCtx:    workCtx,
 		cancelWork: cancel,
+		plan:       plan,
 	}
 	if desc != nil {
 		l.desc, l.hasDesc = *desc, true
@@ -155,8 +212,12 @@ func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projectio
 	return newRun(l)
 }
 
-// run is the loop. It serves requests and worker results one at a time until a
-// Close finds no worker left (or the Run failed), or a forced stop arrives.
+// run is the loop. It serves requests, worker results, job results and the poll
+// timer one at a time until a Close finds no worker and no job left (or the Run
+// failed), or a forced stop arrives. After each of them a cancellation that is under
+// way is completed when nothing runs any more (stepCancel), and, when Execute has
+// started the workflow driver, the driver takes what steps the change allows
+// (advance).
 func (l *loop) run() {
 	for {
 		select {
@@ -164,9 +225,17 @@ func (l *loop) run() {
 			l.handle(req)
 		case res := <-l.results:
 			l.handleResult(res)
+		case res := <-l.jobs:
+			l.handleJob(res)
+		case <-l.poll:
+			l.pollFired()
 		case <-l.force:
 			l.finish()
 			return
+		}
+		l.stepCancel()
+		if l.driving {
+			l.advance()
 		}
 		if l.closing && (l.active == 0 || l.failed != nil) {
 			l.finish()
@@ -175,8 +244,8 @@ func (l *loop) run() {
 	}
 }
 
-// finish stops the loop: it cancels the workers, releases the Run lock, which
-// writes nothing, and answers everyone who still waits.
+// finish stops the loop: it cancels the workers and the job, releases the Run
+// lock, which writes nothing, and answers everyone who still waits.
 func (l *loop) finish() {
 	l.cancelWork()
 	err := l.store.Close()
@@ -191,6 +260,11 @@ func (l *loop) finish() {
 		w.reply <- reply{err: waitErr}
 	}
 	l.waiters = nil
+	for _, w := range l.executing {
+		w <- reply{err: waitErr}
+	}
+	l.executing = nil
+	l.answerCancel(waitErr)
 	l.exit.err = err
 	close(l.done)
 }
@@ -211,6 +285,11 @@ func (l *loop) fail(what string, cause error) error {
 			w.reply <- reply{err: l.failedErr()}
 		}
 		l.waiters = nil
+		for _, w := range l.executing {
+			w <- reply{err: l.failedErr()}
+		}
+		l.executing = nil
+		l.answerCancel(l.failedErr())
 	}
 	return l.failedErr()
 }
@@ -219,6 +298,9 @@ func (l *loop) fail(what string, cause error) error {
 func (l *loop) handle(req request) {
 	if req.kind == reqClose {
 		l.closing = true
+		// A job that is running is stopped in stages and its result commits nothing
+		// (handleJob); the Attempts that run are given the time to end.
+		l.cancelJob()
 		return
 	}
 	if err := req.ctx.Err(); err != nil {
@@ -245,6 +327,15 @@ func (l *loop) handle(req request) {
 		l.await(req)
 	case reqCancel:
 		req.reply <- reply{err: l.cancelAttempt(req.attempt)}
+	case reqCancelRun:
+		l.beginCancel(req.reply)
+	case reqResume:
+		req.reply <- reply{err: l.resume()}
+	case reqExecute:
+		l.execute(req)
+	case reqHold:
+		l.holdAt = req.hold
+		req.reply <- reply{}
 	}
 }
 
@@ -264,7 +355,8 @@ func (l *loop) handle(req request) {
 //  7. append and sync the event;
 //  8. adopt the new state;
 //  9. replace the snapshot;
-//  10. answer the waiters.
+//  10. log the event at Info level with the Run ID, the sequence number and the
+//     type, and answer the waiters.
 //
 // A storage error in steps 6 to 9 stops the Run handle.
 func (l *loop) commit(payload domain.Payload, files []newFile) (domain.Event, error) {
@@ -313,6 +405,7 @@ func (l *loop) commit(payload domain.Payload, files []newFile) (domain.Event, er
 		return domain.Event{}, l.fail(fmt.Sprintf("append %s (seq %d)", ev.Type, ev.Seq), err)
 	}
 	l.state = next
+	l.pruneKept()
 	snapshot, err := projection.EncodeSnapshot(next)
 	if err != nil {
 		return applied, l.fail("encode the snapshot", err)
@@ -320,6 +413,7 @@ func (l *loop) commit(payload domain.Payload, files []newFile) (domain.Event, er
 	if err := l.store.WriteSnapshot(snapshot); err != nil {
 		return applied, l.fail(fmt.Sprintf("update the snapshot after %s (seq %d)", ev.Type, ev.Seq), err)
 	}
+	l.eng.logger.Info("event committed", "run", l.id, "seq", ev.Seq, "type", string(ev.Type))
 	l.resolveWaiters()
 	return applied, nil
 }
@@ -415,23 +509,29 @@ const turnNumber = 1
 // the Turn record hold.
 const maxWorkspaceBytes = 4096
 
-// startAttempt serves a StartAttempt request, in this order:
+// startAttempt serves a request to launch an Attempt (the driver's and, in the
+// tests, Run.startAttempt's), in this order:
 //
 //  1. the guards: the handle is open and has not failed, the role has an output
-//     contract, the engine has a runtime;
-//  2. the workspace is an absolute, clean path of an existing directory
-//     (ErrInvalidAttemptSpec);
-//  3. the runtime is described, the first time (a created Run already has its
-//     description), and the manifest records this runtime for the role
-//     (ErrRuntimeMismatch);
+//     contract, the engine has a runtime (unless the plan runtime serves the
+//     role);
+//  2. the workspace is an absolute, clean path of an existing directory, the
+//     input, when there is one, fits an artifact, and the base commit is a valid
+//     commit ID (ErrInvalidAttemptSpec);
+//  3. the runtime that serves the role is found and described, the first time (a
+//     created Run already has the descriptions), and the manifest records this
+//     runtime for the role (runtimeFor, ErrRuntimeMismatch);
 //  4. the limits are checked (limitsFor): an exhausted Run time, Phase time or
 //     retry limit refuses the launch (ErrLimitReached), and otherwise the
 //     deadline of the Attempt is computed;
 //  5. the frozen role definition is read and verified by its hash;
 //  6. the Attempt ID and, where the runtime assigns it, the session ID are drawn;
 //  7. the Attempt binding and the request are built from frozen sources only;
-//  8. AttemptScheduled and the binding file are committed: nothing is launched
-//     before the intent is durable;
+//  8. AttemptScheduled, the binding file, the input file, when the spec has an
+//     input, and the files of the request (the driver's evidence of the workspace
+//     setup that ran before the launch, which AttemptScheduled refers to in its
+//     Evidence member) are committed: nothing is launched before the intent is
+//     durable;
 //  9. the three Turn logs are created, and a failure stops the Run handle;
 //  10. the data of the worker is registered and the deadline timer is started;
 //  11. the worker starts.
@@ -446,25 +546,28 @@ func (l *loop) startAttempt(req request) reply {
 		return reply{err: l.failedErr()}
 	case l.closing:
 		return reply{err: ErrClosed}
+	case l.cancel != nil:
+		return reply{err: ErrCancelling}
 	}
 	contract, ok := contractFor(spec.Role)
 	if !ok {
 		return reply{err: fmt.Errorf("%w: %q", ErrNoOutputContract, string(spec.Role))}
 	}
-	rt := l.eng.runtime
-	if rt == nil {
+	if l.eng.runtime == nil && !l.servesPlan(spec.Role) {
 		return reply{err: ErrNoRuntime}
 	}
 	if err := checkWorkspace(spec.Workspace); err != nil {
 		return reply{err: err}
 	}
-	desc, err := l.describe(req.ctx, rt)
-	if err != nil {
-		return reply{err: err}
+	if int64(len(spec.Input)) > storage.DefaultMaxArtifactSize {
+		return reply{err: fmt.Errorf("%w: the input has %d bytes, the limit is %d", ErrInvalidAttemptSpec, len(spec.Input), storage.DefaultMaxArtifactSize)}
+	}
+	if err := spec.BaseCommit.Validate(); err != nil {
+		return reply{err: fmt.Errorf("%w: the base commit: %w", ErrInvalidAttemptSpec, err)}
 	}
 	// The runtime must be the one that the Run recorded for the role. Nothing is
 	// drawn or committed before this agreement is checked.
-	record, err := l.checkRuntime(spec.Role, desc)
+	rt, desc, record, err := l.runtimeFor(req.ctx, spec.Role)
 	if err != nil {
 		return reply{err: err}
 	}
@@ -498,7 +601,7 @@ func (l *loop) startAttempt(req request) reply {
 			return reply{err: fmt.Errorf("engine: draw a session ID: %w", err)}
 		}
 	}
-	scheduled := domain.AttemptScheduled{AttemptID: id, Role: spec.Role, PhaseID: spec.PhaseID, SessionID: session}
+	scheduled := domain.AttemptScheduled{AttemptID: id, Role: spec.Role, PhaseID: spec.PhaseID, SessionID: session, BaseCommit: spec.BaseCommit}
 	if spec.Role.PhaseBound() {
 		scheduled.Revision = l.state.Run.PlanRevision
 	}
@@ -543,13 +646,30 @@ func (l *loop) startAttempt(req request) reply {
 	// validate is a rejected proposal like an event that does not validate: the
 	// error matches projection.ErrInvalidEvent, and nothing was committed.
 	binding, err := l.attemptBinding(scheduled, bindingValues{
-		runtime: desc.Name, model: model, effort: effort, workspace: spec.Workspace,
+		runtime: desc.Name, model: model, effort: effort, workspace: spec.Workspace, baseCommit: spec.BaseCommit,
 	})
 	if err != nil {
 		return reply{err: err}
 	}
 	scheduled.Binding = binding.ref
-	if _, err := l.commit(scheduled, []newFile{binding.file}); err != nil {
+	intent := append([]newFile{binding.file}, req.files...)
+	for _, f := range req.files {
+		// The evidence of the setup is finalized with the launch intent, and the event
+		// refers to it: a file that no event refers to is no artifact (SPEC §12.2).
+		scheduled.Evidence = append(scheduled.Evidence, refOfFile(f))
+	}
+	if len(spec.Input) > 0 {
+		// The fixed input of the Attempt (R-CTX-02) is finalized in the same commit as
+		// the launch intent, and AttemptScheduled refers to it.
+		input := newFile{Path: domain.AttemptInputPath(id), Data: slices.Clone(spec.Input)}
+		ref, err := domain.NewArtifactRef(input.Path, input.Data)
+		if err != nil {
+			return reply{err: fmt.Errorf("%w: the Attempt input: %w", projection.ErrInvalidEvent, err)}
+		}
+		scheduled.Input = ref
+		intent = append(intent, input)
+	}
+	if _, err := l.commit(scheduled, intent); err != nil {
 		return reply{err: err}
 	}
 
@@ -656,6 +776,34 @@ func runTimeLimit(limits domain.Limits) (time.Duration, error) {
 // therefore at least the remaining time, so the used time is at or above the limit
 // afterwards, however long the launch took.
 func (l *loop) limitsFor(spec AttemptSpec, tl config.TimeLimits, now time.Time) (launchCut, error) {
+	phase := spec.PhaseID
+	if !spec.Role.PhaseBound() {
+		phase = "" // the Run time is the only time limit of a role that works for no Phase
+	}
+	cut, err := l.timeCut(phase, tl, now)
+	if err != nil {
+		return launchCut{}, err
+	}
+	if phase != "" && spec.Role == domain.RoleImplementer {
+		revision := l.state.Run.PlanRevision
+		attempts := l.state.PhaseAttemptCount(revision, spec.PhaseID, spec.Role)
+		if allowed := 1 + l.state.Limits.MaxPhaseRetries; attempts >= allowed {
+			return launchCut{}, &limitRefusal{msg: fmt.Sprintf(
+				"the retry limit is reached for %s: %d Implementer Attempts, maxPhaseRetries %d allows %d",
+				spec.PhaseID, attempts, l.state.Limits.MaxPhaseRetries, allowed)}
+		}
+	}
+	return cut, nil
+}
+
+// timeCut is the time part of limitsFor, for any work of the Run or of one Phase of
+// the current Plan Revision, an agent's Attempt or the verification of a candidate:
+// the checks 1 and 2 of limitsFor and the deadline that follows from them, measured at
+// now. phase is empty for work that belongs to no Phase, which only the Run time
+// bounds. It refuses with a *limitRefusal when the Run time or the Phase time is used
+// up, and otherwise returns the smaller of the remaining times, with the Run limit
+// named on a tie; cause is empty when no time limit applies.
+func (l *loop) timeCut(phase domain.PhaseID, tl config.TimeLimits, now time.Time) (launchCut, error) {
 	runLimit, err := runTimeLimit(l.state.Limits)
 	if err != nil {
 		return launchCut{}, err
@@ -671,28 +819,17 @@ func (l *loop) limitsFor(spec AttemptSpec, tl config.TimeLimits, now time.Time) 
 		}
 		cut = launchCut{remaining: runLimit - used, cause: artifact.CancelCauseRunTimeLimit}
 	}
-	if !spec.Role.PhaseBound() || spec.PhaseID == "" {
+	if phase == "" || tl.Phase <= 0 {
 		return cut, nil
 	}
-	revision := l.state.Run.PlanRevision
-	if tl.Phase > 0 {
-		used := l.state.PhaseActiveTime(revision, spec.PhaseID, now, tl.Turn)
-		if used >= tl.Phase {
-			return launchCut{}, &limitRefusal{
-				msg: fmt.Sprintf("the Phase time limit of %s is reached for %s (%s used)", tl.Phase, spec.PhaseID, used),
-			}
-		}
-		if remaining := tl.Phase - used; cut.cause == "" || remaining < cut.remaining {
-			cut = launchCut{remaining: remaining, cause: artifact.CancelCausePhaseTimeLimit}
+	used := l.state.PhaseActiveTime(l.state.Run.PlanRevision, phase, now, tl.Turn)
+	if used >= tl.Phase {
+		return launchCut{}, &limitRefusal{
+			msg: fmt.Sprintf("the Phase time limit of %s is reached for %s (%s used)", tl.Phase, phase, used),
 		}
 	}
-	if spec.Role == domain.RoleImplementer {
-		attempts := l.state.PhaseAttemptCount(revision, spec.PhaseID, spec.Role)
-		if allowed := 1 + l.state.Limits.MaxPhaseRetries; attempts >= allowed {
-			return launchCut{}, &limitRefusal{msg: fmt.Sprintf(
-				"the retry limit is reached for %s: %d Implementer Attempts, maxPhaseRetries %d allows %d",
-				spec.PhaseID, attempts, l.state.Limits.MaxPhaseRetries, allowed)}
-		}
+	if remaining := tl.Phase - used; cut.cause == "" || remaining < cut.remaining {
+		cut = launchCut{remaining: remaining, cause: artifact.CancelCausePhaseTimeLimit}
 	}
 	return cut, nil
 }
@@ -710,7 +847,9 @@ func (l *loop) limitsFor(spec AttemptSpec, tl config.TimeLimits, now time.Time) 
 //     still have one: the reconciliation of M3 decides such a Run, so the Run is
 //     not blocked here.
 //
-// A rejected commit is logged by record. Nothing else changes the Run or a Phase:
+// The suspension refers to the evidence of a workspace setup whose launch did not happen, as
+// far as the event holds it (attachKept): the refusal of a launch for this limit can be what
+// ends it. A rejected commit is logged by record. Nothing else changes the Run or a Phase:
 // the Phase and retry limits only refuse launches.
 func (l *loop) checkRunTime(now time.Time) {
 	if l.failed != nil || l.active > 0 {
@@ -736,12 +875,13 @@ func (l *loop) checkRunTime(now time.Time) {
 	if l.state.RunActiveTime(now, timeouts.Turn) < limit {
 		return
 	}
-	l.record(domain.RunSuspended{
+	p, files := l.attachKept(domain.RunSuspended{
 		To:          domain.RunStateBlocked,
 		Reason:      domain.SuspendReasonLimitReached,
 		ResumeState: from,
 		Detail:      fmt.Sprintf("the Run time limit of %s is reached", limit),
-	})
+	}, nil)
+	l.record(p, files...)
 }
 
 // mayDelegate reports whether a role may start host subagents: only the Planner
@@ -815,13 +955,7 @@ type turnLogs struct {
 func (l *loop) createLogs(id domain.AttemptID) (turnLogs, error) {
 	var created []*storage.LogFile
 	create := func(name domain.LogName) (*storage.LogFile, error) {
-		rel := domain.TurnLogPath(id, turnNumber, name)
-		if hook := l.eng.createLogErr; hook != nil {
-			if err := hook(rel); err != nil {
-				return nil, fmt.Errorf("create %s: %w", rel, err)
-			}
-		}
-		f, err := l.store.CreateLog(rel, l.eng.maxLog)
+		f, err := l.createLog(domain.TurnLogPath(id, turnNumber, name))
 		if err != nil {
 			return nil, err
 		}
@@ -893,15 +1027,113 @@ func (l *loop) describe(ctx context.Context, rt agent.Runtime) (agent.Descriptio
 // one that the engine has. The error matches ErrRuntimeMismatch. It returns the
 // manifest's record of the role otherwise.
 func (l *loop) checkRuntime(role domain.Role, d agent.Description) (manifest.AgentRecord, error) {
-	i := slices.IndexFunc(l.manifest.Agents, func(a manifest.AgentRecord) bool { return a.Role == role })
+	record, ok := l.agentRecord(role)
 	switch {
-	case i < 0:
+	case !ok:
 		return manifest.AgentRecord{}, fmt.Errorf("%w: the manifest records no launch settings for the %s", ErrRuntimeMismatch, role)
-	case l.manifest.Agents[i].Runtime != d.Name:
+	case record.Runtime != d.Name:
 		return manifest.AgentRecord{}, fmt.Errorf("%w: the Run recorded the runtime %q for the %s, the engine has %q",
-			ErrRuntimeMismatch, l.manifest.Agents[i].Runtime, role, d.Name)
+			ErrRuntimeMismatch, record.Runtime, role, d.Name)
 	}
-	return l.manifest.Agents[i], nil
+	return record, nil
+}
+
+// agentRecord returns the manifest's record of the launch settings of the role.
+func (l *loop) agentRecord(role domain.Role) (manifest.AgentRecord, bool) {
+	i := slices.IndexFunc(l.manifest.Agents, func(a manifest.AgentRecord) bool { return a.Role == role })
+	if i < 0 {
+		return manifest.AgentRecord{}, false
+	}
+	return l.manifest.Agents[i], true
+}
+
+// servesPlan reports whether the Planner-only plan runtime serves the role: the
+// role is the Planner and the Run froze a hand-written plan. Create makes the
+// Planner's record of such a Run name the plan runtime (agents.planner.runtime
+// must be the plan runtime's name) and no other role may name it, so the plan runtime
+// serves the Planner of a Run with a plan and nothing else does.
+func (l *loop) servesPlan(role domain.Role) bool {
+	return role == domain.RolePlanner && !l.manifest.Plan.IsZero()
+}
+
+// runtimeFor finds the runtime that serves an Attempt of the role, its
+// description and the manifest's record of the role, and checks that the Run
+// recorded this runtime for the role (ErrRuntimeMismatch, ErrNoRuntime). It is
+// the one place where a launch chooses its runtime:
+//
+//   - the Planner of a Run that froze a hand-written plan is served by the plan
+//     runtime: the instance that Create built, or, after Open, the result of
+//     Options.PlannerRuntime for the bytes of the frozen plan, read through the
+//     store and verified by their size and hash, never the user's file. It is
+//     described once per handle, and its name must be the one that the record of
+//     the Planner names (ErrRuntimeMismatch otherwise, and when the engine has no
+//     PlannerRuntime). A Run with a plan serves its Planner with this runtime or
+//     not at all: the engine's own runtime is never used for it;
+//   - every other role is served by the engine's runtime, which is described the
+//     first time and must be the one that the manifest records for the role.
+func (l *loop) runtimeFor(ctx context.Context, role domain.Role) (agent.Runtime, agent.Description, manifest.AgentRecord, error) {
+	if l.servesPlan(role) {
+		record, ok := l.agentRecord(role)
+		if !ok {
+			return nil, agent.Description{}, manifest.AgentRecord{}, fmt.Errorf("%w: the manifest records no launch settings for the %s", ErrRuntimeMismatch, role)
+		}
+		serving, err := l.planRuntime(ctx)
+		if err != nil {
+			return nil, agent.Description{}, manifest.AgentRecord{}, err
+		}
+		if record.Runtime != serving.desc.Name {
+			return nil, agent.Description{}, manifest.AgentRecord{}, fmt.Errorf("%w: the Run recorded the runtime %q for the %s, the plan runtime of the engine is %q",
+				ErrRuntimeMismatch, record.Runtime, role, serving.desc.Name)
+		}
+		return serving.rt, serving.desc, record, nil
+	}
+	rt := l.eng.runtime
+	if rt == nil {
+		return nil, agent.Description{}, manifest.AgentRecord{}, ErrNoRuntime
+	}
+	desc, err := l.describe(ctx, rt)
+	if err != nil {
+		return nil, agent.Description{}, manifest.AgentRecord{}, err
+	}
+	record, err := l.checkRuntime(role, desc)
+	if err != nil {
+		return nil, agent.Description{}, manifest.AgentRecord{}, err
+	}
+	return rt, desc, record, nil
+}
+
+// planRuntime returns the plan runtime of the Run, building it the first time.
+// Create hands the loop the instance that it built, so only a Run that Open
+// resumed builds it here: Options.PlannerRuntime gets a copy of the bytes of
+// definitions/plan.json that the store read and verified against the reference of
+// the manifest. The choice and the reason are those of Create: a resumed Run never
+// depends on the user's file still existing or still holding the same plan. A
+// failed construction is not kept.
+func (l *loop) planRuntime(ctx context.Context) (*planServing, error) {
+	if l.plan != nil {
+		return l.plan, nil
+	}
+	build := l.eng.plannerRuntime
+	if build == nil {
+		return nil, fmt.Errorf("%w: the Run froze a hand-written plan for its Planner, and the engine has no Options.PlannerRuntime to serve it", ErrRuntimeMismatch)
+	}
+	data, err := l.store.ReadArtifact(l.manifest.Plan)
+	if err != nil {
+		return nil, fmt.Errorf("engine: read the frozen plan: %w", err)
+	}
+	rt, err := build(slices.Clone(data))
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("engine: build the plan runtime from the frozen plan: %w", err)
+	case rt == nil:
+		return nil, errors.New("engine: Options.PlannerRuntime returned no runtime")
+	}
+	d, err := rt.Describe(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("engine: describe the plan runtime: %w", err)
+	}
+	l.plan = &planServing{rt: rt, desc: d}
+	return l.plan, nil
 }
 
 // attemptBindingFile is the Attempt binding of a launch: the file to finalize
@@ -913,15 +1145,17 @@ type attemptBindingFile struct {
 
 // bindingValues are the members of the Attempt binding that the launch resolves:
 // the runtime that serves the Attempt, the model and effort after the settings of
-// the role were applied, and the workspace.
+// the role were applied, the workspace, and the base commit that the workspace
+// starts from.
 type bindingValues struct {
 	runtime, model, effort, workspace string
+	baseCommit                        domain.CommitID
 }
 
 // attemptBinding builds the Attempt binding of the Attempt that scheduled
 // describes: schema version, Attempt ID, role, Plan Revision and Phase, session
-// ID, and the runtime, model, effort and workspace of v, and encodes it
-// canonically. It validates the binding itself, because encoding does not, and
+// ID, and the runtime, model, effort, workspace and base commit of v, and encodes
+// it canonically. It validates the binding itself, because encoding does not, and
 // wraps a failure in projection.ErrInvalidEvent.
 func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, v bindingValues) (attemptBindingFile, error) {
 	binding := artifact.AttemptBinding{
@@ -935,6 +1169,7 @@ func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, v bindingValues
 		Model:         v.model,
 		Effort:        v.effort,
 		Workspace:     v.workspace,
+		BaseCommit:    v.baseCommit,
 	}
 	if err := binding.Validate(); err != nil {
 		return attemptBindingFile{}, fmt.Errorf("%w: the Attempt binding: %w", projection.ErrInvalidEvent, err)
@@ -979,8 +1214,12 @@ func (l *loop) handleResult(res workerResult) {
 		l.finishAttempt(res, work)
 	}
 	// A final result may have used up the Run time. The Run is blocked when this
-	// was its last execution.
-	if res.final() {
+	// was its last execution, unless the driver follows this result: it settles the
+	// Phases of a Run in Executing first (the event that the end of an Attempt calls
+	// for) and then decides on the limit itself, after a missing environment that it
+	// has to report, which outranks the limit (stepIdle). Nothing but the completion
+	// events of the Attempts is committed while a cancellation is under way.
+	if res.final() && l.sched.environment == nil && l.cancel == nil && !l.driverSettles() {
 		l.checkRunTime(l.eng.clock())
 	}
 }

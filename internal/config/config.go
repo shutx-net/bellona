@@ -29,7 +29,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/strictjson"
@@ -150,8 +149,8 @@ type Command struct {
 }
 
 // Verification holds the verification settings (SPEC §9). RequiredChecks
-// names commands. ProtectedPaths are path patterns; the full pattern grammar
-// arrives with M1b.
+// names commands. ProtectedPaths are patterns in the change-scope grammar of
+// SPEC §8 (domain.ParseScopePattern); Validate applies the whole grammar.
 type Verification struct {
 	IndependentReview string   `json:"independentReview,omitzero"`
 	RequiredChecks    []string `json:"requiredChecks,omitzero"`
@@ -193,7 +192,6 @@ var (
 	runtimePattern     = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
 	effortTokenPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 	envNamePattern     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	commandNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 )
 
 // valueError is the Err of every validation error: it matches
@@ -483,8 +481,8 @@ func parseDuration(member, s string) (time.Duration, error) {
 }
 
 func (c Command) validate(name string) error {
-	if !commandNamePattern.MatchString(name) {
-		return invalid(pointer("commands", name), "command name %q does not match %s", name, commandNamePattern)
+	if domain.ValidateCommandName(name) != nil {
+		return invalid(pointer("commands", name), "command name %q does not match %s", name, domain.CommandNamePattern)
 	}
 	switch {
 	case len(c.Argv) == 0:
@@ -505,18 +503,8 @@ func (v Verification) validate() error {
 		return err
 	}
 	for i, p := range v.ProtectedPaths {
-		at := pointer("verification", "protectedPaths", strconv.Itoa(i))
-		switch {
-		case p == "":
-			return invalid(at, "a protected path is empty")
-		case !utf8.ValidString(p) || strings.ContainsRune(p, 0):
-			return invalid(at, "a protected path must be valid UTF-8 without NUL")
-		case strings.HasPrefix(p, "/"):
-			return invalid(at, "%q is absolute; protected paths are relative to the repository root", p)
-		case strings.Contains(p, `\`):
-			return invalid(at, "%q contains a backslash; use / as the separator", p)
-		case slices.Contains(strings.Split(p, "/"), ".."):
-			return invalid(at, "%q has a .. segment", p)
+		if _, err := domain.ParseScopePattern(p); err != nil {
+			return invalid(pointer("verification", "protectedPaths", strconv.Itoa(i)), "protected path: %v", err)
 		}
 	}
 	return nil
@@ -537,8 +525,8 @@ func validateNames(names []string, at string) error {
 	seen := make(map[string]bool)
 	for i, name := range names {
 		switch {
-		case !commandNamePattern.MatchString(name):
-			return invalid(at+"/"+strconv.Itoa(i), "%q is not a command name (%s)", name, commandNamePattern)
+		case domain.ValidateCommandName(name) != nil:
+			return invalid(at+"/"+strconv.Itoa(i), "%q is not a command name (%s)", name, domain.CommandNamePattern)
 		case seen[name]:
 			return invalid(at+"/"+strconv.Itoa(i), "command %q is listed twice", name)
 		}

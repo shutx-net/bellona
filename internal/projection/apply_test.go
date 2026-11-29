@@ -30,10 +30,10 @@ func TestApplyIllegalTransitions(t *testing.T) {
 	}{
 		{"PhaseAccepted on a Ready Phase", func(t *testing.T) *run { return reachPhase(t, domain.PhaseStateReady) },
 			func(r *run) domain.Payload {
-				return domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: attemptID(40)}
+				return r.accepted(phase1)
 			}},
 		{"RunCompleted from Executing", func(t *testing.T) *run { return reachRun(t, domain.RunStateExecuting) },
-			func(r *run) domain.Payload { return domain.RunCompleted{} }},
+			func(r *run) domain.Payload { return r.completed() }},
 		{"AttemptFinished on a Scheduled Attempt", func(t *testing.T) *run { return reachAttempt(t, domain.AttemptStateScheduled) },
 			func(r *run) domain.Payload {
 				id := r.lastAttempt()
@@ -214,10 +214,11 @@ func TestApplyAttemptScheduled(t *testing.T) {
 	t.Run("a planner, a coordinator and the payload fields", func(t *testing.T) {
 		r := reachRun(t, domain.RunStatePlanning)
 		id := r.newAttempt()
-		r.do(withBinding(domain.AttemptScheduled{AttemptID: id, Role: domain.RolePlanner, SessionID: session1}))
+		input := ref(t, domain.AttemptInputPath(id))
+		r.do(withBinding(domain.AttemptScheduled{AttemptID: id, Role: domain.RolePlanner, SessionID: session1, BaseCommit: commitFrom("a base"), Input: input}))
 		got := attemptOf(t, r.state, id)
-		want := Attempt{ID: id, Role: domain.RolePlanner, SessionID: session1, Binding: bindingRef(id), State: domain.AttemptStateScheduled,
-			ScheduledAt: timeAt(r.state.LastSeq), UpdatedAt: timeAt(r.state.LastSeq)}
+		want := Attempt{ID: id, Role: domain.RolePlanner, SessionID: session1, BaseCommit: commitFrom("a base"), Binding: bindingRef(id), Input: input,
+			State: domain.AttemptStateScheduled, ScheduledAt: timeAt(r.state.LastSeq), UpdatedAt: timeAt(r.state.LastSeq)}
 		if got != want {
 			t.Errorf("got %+v, want %+v", got, want)
 		}
@@ -389,7 +390,7 @@ func TestApplyFinalEvaluationRetried(t *testing.T) {
 	pid := planner.newAttempt()
 	planner.do(withBinding(domain.AttemptScheduled{AttemptID: pid, Role: domain.RoleCoordinator}))
 	planner.do(domain.AttemptStarted{AttemptID: pid}).do(domain.AttemptFailed{AttemptID: pid, Outcome: domain.OutcomeFailed})
-	planner.do(domain.FinalVerificationStarted{}).do(domain.FinalEvaluationStarted{})
+	planner.acceptAll().do(planner.finalStarted()).do(domain.FinalEvaluationStarted{})
 	planner.reject(domain.FinalEvaluationRetried{FailedAttemptID: pid}, inv) // not an evaluator
 	r.do(domain.FinalEvaluationRetried{FailedAttemptID: failed})
 	r.do(domain.FinalEvaluationRetried{FailedAttemptID: timedOut})
@@ -402,7 +403,7 @@ func TestApplyFinalEvaluationRetried(t *testing.T) {
 	eval := pr.schedule(domain.RoleEvaluator, 1, phase1)
 	pr.fail(eval)
 	pr.do(domain.PhaseEvaluationRetried{Revision: 1, PhaseID: phase1, FailedAttemptID: eval})
-	pr.do(domain.FinalVerificationStarted{}).do(domain.FinalEvaluationStarted{})
+	pr.supersedeAll().do(pr.finalStarted()).do(domain.FinalEvaluationStarted{})
 	pr.reject(domain.FinalEvaluationRetried{FailedAttemptID: eval}, inv)
 }
 
@@ -449,18 +450,18 @@ func TestApplyPhaseRules(t *testing.T) {
 		r.finish(first)
 		// A finished Attempt of another Phase does not do.
 		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: first})
-		r.do(domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase1})
-		r.do(domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1})
-		r.do(domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: first})
+		r.integrate(phase1)
 		r.do(domain.PhaseReady{Revision: 1, PhaseID: phase2})
 		second := r.implement(phase2)
 		r.finish(second)
 		r.reject(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase2, AttemptID: first}, inv)
 		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase2, AttemptID: second})
-		r.do(domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase2})
-		r.do(domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase2})
-		r.reject(domain.PhaseAccepted{Revision: 1, PhaseID: phase2, AttemptID: first}, inv)
-		r.do(domain.PhaseAccepted{Revision: 1, PhaseID: phase2, AttemptID: second})
+		r.do(r.queued(phase2))
+		r.do(r.intent(phase2))
+		wrong := r.accepted(phase2)
+		wrong.AttemptID = first
+		r.reject(wrong, inv)
+		r.do(r.accepted(phase2))
 	})
 	t.Run("PhaseRecovering's cause names the source state", func(t *testing.T) {
 		for _, from := range []domain.PhaseState{domain.PhaseStateRunning, domain.PhaseStateVerifying, domain.PhaseStateEvaluating, domain.PhaseStateIntegrating} {
@@ -529,10 +530,10 @@ func TestApplyPhaseRules(t *testing.T) {
 func TestApplyAttemptRules(t *testing.T) {
 	t.Run("a session that differs from the recorded one", func(t *testing.T) {
 		r := reachRun(t, domain.RunStatePlanning)
-		id := r.schedule(domain.RolePlanner, 0, "") // scheduled with session1
+		id := r.schedule(domain.RolePlanner, 0, "") // scheduled with sessionOf(id)
 		r.reject(domain.AttemptStarted{AttemptID: id, SessionID: "another-session"}, inv)
-		r.do(domain.AttemptStarted{AttemptID: id, SessionID: session1})
-		if got := attemptOf(t, r.state, id).SessionID; got != session1 {
+		r.do(domain.AttemptStarted{AttemptID: id, SessionID: sessionOf(id)})
+		if got := attemptOf(t, r.state, id).SessionID; got != sessionOf(id) {
 			t.Errorf("SessionID is %q", got)
 		}
 	})
@@ -547,7 +548,7 @@ func TestApplyAttemptRules(t *testing.T) {
 	})
 	t.Run("no session reported keeps the assigned one", func(t *testing.T) {
 		r := reachAttempt(t, domain.AttemptStateRunning)
-		if got := attemptOf(t, r.state, r.lastAttempt()).SessionID; got != session1 {
+		if got := attemptOf(t, r.state, r.lastAttempt()).SessionID; got != sessionOf(r.lastAttempt()) {
 			t.Errorf("SessionID is %q", got)
 		}
 	})
@@ -799,7 +800,7 @@ func TestApplyGlobalRules(t *testing.T) {
 		mf := domain.ManifestFrozen{Manifest: ref(t, domain.ManifestPath), Policy: ref(t, domain.PolicyPath), Limits: domain.Limits{}}
 		mustReject(t, s, mf, inv)
 		first := apply(t, State{}, domain.RunCreated{Task: ref(t, domain.TaskPath)})
-		mustReject(t, first, domain.RunPrepared{}, inv)
+		mustReject(t, first, preparedPayload(), inv)
 		mustReject(t, first, domain.PhaseReady{Revision: 1, PhaseID: phase1}, inv)
 		mustReject(t, first, withBinding(domain.AttemptScheduled{AttemptID: attemptID(1), Role: domain.RoleCoordinator}), inv)
 		second := apply(t, first, mf)
@@ -813,7 +814,7 @@ func TestApplyGlobalRules(t *testing.T) {
 		task := domain.RunCreated{Task: ref(t, domain.TaskPath)}
 		mustRejectEvent(t, empty, mkEvent(2, task), inv)
 		mustRejectEvent(t, empty, mkEvent(0, task), inv)
-		mustRejectEvent(t, empty, mkEvent(1, domain.RunPrepared{}), inv)
+		mustRejectEvent(t, empty, mkEvent(1, preparedPayload()), inv)
 		mustRejectEvent(t, empty, mkEvent(1, domain.ManifestFrozen{Manifest: ref(t, domain.ManifestPath), Policy: ref(t, domain.PolicyPath)}), inv)
 		bad := mkEvent(1, task)
 		bad.RunID = "not-a-run-id"
@@ -832,7 +833,7 @@ func TestApplyGlobalRules(t *testing.T) {
 // No event is accepted once the Run is Completed or Cancelled.
 func TestApplyNothingAfterTheRunEnded(t *testing.T) {
 	completed := reachRun(t, domain.RunStateExecuting)
-	completed.do(domain.FinalVerificationStarted{}).do(domain.RunCompleted{})
+	completed.acceptAll().do(completed.finalStarted()).do(completed.completed())
 	cancelled := reachRun(t, domain.RunStatePlanning)
 	cancelled.do(domain.RunCancelled{Reason: domain.CancelReasonUserRequest})
 	for name, r := range map[string]*run{"Completed": completed, "Cancelled": cancelled} {
@@ -861,19 +862,20 @@ func catalogueSamples(tb testing.TB) []domain.Payload {
 		domain.RunCreated{Task: ref(tb, domain.TaskPath)},
 		domain.ManifestFrozen{Manifest: ref(tb, domain.ManifestPath), Policy: ref(tb, domain.PolicyPath), Limits: domain.Limits{MaxPhaseRetries: 1, MaxReplans: 1}},
 		domain.PolicyAmended{Changes: []domain.LimitChange{{Limit: domain.LimitMaxReplans, Previous: "1", New: "2"}}},
-		withBinding(domain.AttemptScheduled{AttemptID: a2, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1}),
+		withBinding(domain.AttemptScheduled{AttemptID: a2, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: sessionOf(a2),
+			Input: ref(tb, domain.AttemptInputPath(a2))}),
 
-		domain.RunPrepared{},
+		preparedPayload(),
 		domain.StrategySelected{Decision: ref(tb, domain.AttemptOutputPath(a2, 1))},
 		domain.PlanGenerated{AttemptID: a1, Artifact: out},
 		domain.PlanValidationFailed{Summary: "invalid", Report: ref(tb, "plans/rev-0001/validation.json")},
 		domain.PlanApprovalRequested{Artifact: out},
 		domain.PlanAccepted{Revision: 1, Plan: ref(tb, domain.PlanPath(1)), Phases: planDefs()},
 		domain.PlanChangesRequested{Feedback: ref(tb, "plans/rev-0001/feedback.json")},
-		domain.FinalVerificationStarted{},
+		domain.FinalVerificationStarted{Commit: testBase},
 		domain.ReplanningStarted{Cause: domain.ReplanCauseReplanAuthorized},
 		domain.FinalEvaluationStarted{},
-		domain.RunCompleted{},
+		domain.RunCompleted{IntegrationCommit: testBase, Evidence: []domain.ArtifactRef{}},
 		domain.FinalEvaluationRetried{FailedAttemptID: a1},
 		domain.RunSuspended{To: domain.RunStateWaitingForUser, Reason: domain.SuspendReasonUserInput, ResumeState: domain.RunStatePlanning, RequestID: req},
 		domain.RunResumed{To: domain.RunStatePlanning, RequestID: req},
@@ -883,10 +885,10 @@ func catalogueSamples(tb testing.TB) []domain.Payload {
 		domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: a1},
 		domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseChecksFailed},
 		domain.PhaseEvaluationStarted{Revision: 1, PhaseID: phase1},
-		domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase1},
+		queuedPayload(tb, phase1, a1),
 		domain.PhaseEvaluationRetried{Revision: 1, PhaseID: phase1, FailedAttemptID: a2},
-		domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1},
-		domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: a1},
+		domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1, Candidate: candidateOf(a1), Expected: testBase, Target: targetOf(a1)},
+		domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: a1, IntegrationCommit: targetOf(a1)},
 		domain.PhaseRetryAuthorized{Revision: 1, PhaseID: phase1},
 		domain.PhaseFailed{Revision: 1, PhaseID: phase1},
 		domain.PhaseSuspended{Revision: 1, PhaseID: phase1, To: domain.PhaseStateWaitingForUser, ResumeState: domain.PhaseStateRunning, RequestID: req},
@@ -894,7 +896,7 @@ func catalogueSamples(tb testing.TB) []domain.Payload {
 		domain.PhaseReconciled{Revision: 1, PhaseID: phase1, To: domain.PhaseStateVerifying},
 		domain.PhaseSuperseded{Revision: 1, PhaseID: phase1},
 
-		domain.AttemptStarted{AttemptID: a1, SessionID: session1},
+		domain.AttemptStarted{AttemptID: a1, SessionID: sessionOf(a1)},
 		domain.AttemptAbandoned{AttemptID: a1, Reason: domain.AbandonReasonLaunchNotOccurred},
 		domain.AttemptFinished{AttemptID: a1, Output: out},
 		domain.AttemptFailed{AttemptID: a1, Outcome: domain.OutcomeFailed, ErrorClass: domain.ErrorClassTransientError, Detail: "failed"},
@@ -930,7 +932,7 @@ func TestApplyHandlesEveryEventType(t *testing.T) {
 
 func TestApplyErrorValue(t *testing.T) {
 	r := reachRun(t, domain.RunStateExecuting)
-	e := nextEvent(r.state, domain.RunCompleted{})
+	e := nextEvent(r.state, r.completed())
 	_, err := Apply(r.state, e)
 	var ae *ApplyError
 	if !errors.As(err, &ae) {
@@ -947,7 +949,8 @@ func TestApplyErrorValue(t *testing.T) {
 		t.Errorf("Error() = %q", err.Error())
 	}
 	// Success returns a literal nil error, not a typed nil.
-	if _, err := Apply(r.state, nextEvent(r.state, domain.FinalVerificationStarted{})); err != nil {
+	accepted := reachRun(t, domain.RunStateExecuting).acceptAll()
+	if _, err := Apply(accepted.state, nextEvent(accepted.state, accepted.finalStarted())); err != nil {
 		t.Errorf("Apply returned %v", err)
 	}
 }
@@ -1089,12 +1092,20 @@ func TestStateAccessorsReturnCopies(t *testing.T) {
 func richState(t *testing.T) State {
 	t.Helper()
 	r := reachRun(t, domain.RunStateExecuting)
+	// phase-01 is accepted, so that the Run has an integration, a candidate with
+	// its intent and a closed verification interval; the Attempt of phase-02,
+	// which comes last, has the full usage.
 	r.do(domain.PhaseReady{Revision: 1, PhaseID: phase1})
-	id := r.implement(phase1)
-	r.do(domain.AttemptStarted{AttemptID: id, SessionID: session1})
+	first := r.implement(phase1)
+	r.finish(first)
+	r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: first})
+	r.integrate(phase1)
+	r.do(domain.PhaseReady{Revision: 1, PhaseID: phase2})
+	id := r.schedule(domain.RoleImplementer, 1, phase2)
+	r.do(domain.AttemptStarted{AttemptID: id, SessionID: sessionOf(id)})
 	r.do(domain.AttemptFinished{AttemptID: id, Output: ref(t, domain.AttemptOutputPath(id, 1)),
 		Turn: ref(t, domain.TurnRecordPath(id, 1)), Usage: fullUsage()})
-	r.do(domain.PhaseSuspended{Revision: 1, PhaseID: phase1, To: domain.PhaseStateWaitingForUser,
+	r.do(domain.PhaseSuspended{Revision: 1, PhaseID: phase2, To: domain.PhaseStateWaitingForUser,
 		ResumeState: domain.PhaseStateRunning, RequestID: r.newRequest()})
 	r.suspend(domain.RunStateBlocked)
 	r.do(domain.PolicyAmended{Changes: []domain.LimitChange{
@@ -1204,8 +1215,8 @@ func TestCloneSharesNothing(t *testing.T) {
 			t.Errorf("the fixture leaves %s empty, so Clone is not tested for it", path)
 		}
 	}
-	if len(want) != 14 {
-		t.Errorf("State has %d slices and pointers %v, want 14; update Clone and this test together", len(want), want)
+	if len(want) != 16 {
+		t.Errorf("State has %d slices and pointers %v, want 16; update Clone and this test together", len(want), want)
 	}
 
 	// And a change of the clone does not reach the original.
@@ -1215,6 +1226,8 @@ func TestCloneSharesNothing(t *testing.T) {
 	c.Revisions[0].Phases[0].Attempts[0] = "attempt-ffffffffffffffff"
 	c.Revisions[0].Phases[1].DependsOn[0] = "changed"
 	c.Attempts[0].Detail = "changed"
+	c.Run.Integrations[0].Commit = commitFrom("changed")
+	c.Verifications[0].PhaseID = "changed"
 	c.Artifacts[0].Size++
 	// A change through a pointer of the usage must not reach the original: the
 	// clone has its own targets.
@@ -1402,6 +1415,624 @@ func TestApplyStoresTheBindingTheTurnAndTheUsage(t *testing.T) {
 		a.recordTurn(next, perTurn(2, 20))
 		if a.Turn != next || *a.Usage.CostUSD != 2 {
 			t.Errorf("Attempt %+v did not take the later Turn", a)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// M1b: the workspace pipeline
+// ---------------------------------------------------------------------------
+
+func TestApplyRunPreparedRecordsTheBaseCommit(t *testing.T) {
+	r := reachRun(t, domain.RunStateCreated)
+	if run := r.state.Run; run.BaseCommit != "" || run.IntegrationHead != "" || run.Integrations == nil || len(run.Integrations) != 0 {
+		t.Fatalf("a Created Run has the base commit %q, the head %q and the integrations %v", run.BaseCommit, run.IntegrationHead, run.Integrations)
+	}
+	evidence := []domain.ArtifactRef{
+		ref(t, domain.CheckEvidencePath(domain.SetupDir(domain.IntegrationWorktree, 1, "install"))),
+		ref(t, domain.CheckEvidencePath(domain.BaselineCheckDir(1, "unit-tests"))),
+	}
+	r.do(domain.RunPrepared{BaseCommit: testBase, Evidence: evidence})
+	if run := r.state.Run; run.BaseCommit != testBase || run.IntegrationHead != testBase || len(run.Integrations) != 0 {
+		t.Errorf("a prepared Run has the base commit %q, the head %q and the integrations %v", run.BaseCommit, run.IntegrationHead, run.Integrations)
+	}
+	for _, ev := range evidence {
+		if !slices.Contains(r.state.Artifacts, ev) {
+			t.Errorf("the evidence %s is not registered", ev.Path)
+		}
+	}
+	// A prepared Run cannot be prepared again, whatever the commit.
+	r.reject(domain.RunPrepared{BaseCommit: commitFrom("another base"), Evidence: []domain.ArtifactRef{}}, ill)
+}
+
+func TestApplyAttemptScheduledStoresTheBaseCommitAndTheInput(t *testing.T) {
+	r := reachRun(t, domain.RunStatePlanning)
+	id := r.newAttempt()
+	input := ref(t, domain.AttemptInputPath(id))
+	base := commitFrom("another base commit")
+	r.do(withBinding(domain.AttemptScheduled{AttemptID: id, Role: domain.RolePlanner, BaseCommit: base, Input: input}))
+	a := attemptOf(t, r.state, id)
+	if a.BaseCommit != base || a.Input != input {
+		t.Errorf("the Attempt has the base commit %q and the input %+v", a.BaseCommit, a.Input)
+	}
+	if !slices.Contains(r.state.Artifacts, input) || !slices.Contains(r.state.Artifacts, bindingRef(id)) {
+		t.Errorf("the input or the binding is not registered: %v", r.state.Artifacts)
+	}
+	// An Attempt without an input has none.
+	second := r.schedule(domain.RoleCoordinator, 0, "")
+	if a := attemptOf(t, r.state, second); !a.Input.IsZero() || a.BaseCommit != testBase {
+		t.Errorf("the second Attempt has the base commit %q and the input %+v", a.BaseCommit, a.Input)
+	}
+}
+
+// R-RUN-12: a session belongs to one role, and two Attempts never run in it at
+// once.
+func TestApplyAttemptScheduledSessionRules(t *testing.T) {
+	shared := func(p *domain.AttemptScheduled) { p.SessionID = session1 }
+	scheduled := func(t *testing.T, r *run, role domain.Role, session domain.SessionID) domain.AttemptScheduled {
+		t.Helper()
+		return withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: role, SessionID: session})
+	}
+	active := []struct {
+		name  string
+		reach func(t *testing.T) *run
+	}{
+		{"Scheduled", func(t *testing.T) *run {
+			r := reachRun(t, domain.RunStatePlanning)
+			r.scheduleWith(domain.RolePlanner, 0, "", shared)
+			return r
+		}},
+		{"Running", func(t *testing.T) *run {
+			r := reachRun(t, domain.RunStatePlanning)
+			r.do(domain.AttemptStarted{AttemptID: r.scheduleWith(domain.RolePlanner, 0, "", shared)})
+			return r
+		}},
+		{"WaitingForUser", func(t *testing.T) *run {
+			r := reachRun(t, domain.RunStatePlanning)
+			id := r.scheduleWith(domain.RolePlanner, 0, "", shared)
+			r.do(domain.AttemptStarted{AttemptID: id}).do(domain.AttemptAwaitingInput{AttemptID: id, RequestID: r.newRequest()})
+			return r
+		}},
+		{"Unknown", func(t *testing.T) *run {
+			r := reachRun(t, domain.RunStatePlanning)
+			id := r.scheduleWith(domain.RolePlanner, 0, "", shared)
+			r.do(domain.AttemptStarted{AttemptID: id}).do(domain.AttemptOutcomeUnknown{AttemptID: id})
+			return r
+		}},
+	}
+	for _, tt := range active {
+		t.Run("refused while the Attempt that holds the session is "+tt.name, func(t *testing.T) {
+			r := tt.reach(t)
+			err := r.reject(scheduled(t, r, domain.RolePlanner, session1), inv)
+			if !strings.Contains(err.Error(), "session") {
+				t.Errorf("the rejection does not name the session: %v", err)
+			}
+			// Another session is fine, and so is no session at all.
+			r.do(scheduled(t, r, domain.RolePlanner, "another-session"))
+			r.do(scheduled(t, r, domain.RolePlanner, ""))
+		})
+	}
+
+	ended := []struct {
+		name string
+		end  func(r *run, id domain.AttemptID)
+	}{
+		{"Finished", func(r *run, id domain.AttemptID) { r.finish(id) }},
+		{"Failed", func(r *run, id domain.AttemptID) { r.fail(id) }},
+		{"TimedOut", func(r *run, id domain.AttemptID) {
+			r.do(domain.AttemptStarted{AttemptID: id}).do(domain.AttemptTimedOut{AttemptID: id})
+		}},
+		{"Cancelled", func(r *run, id domain.AttemptID) {
+			r.do(domain.AttemptStarted{AttemptID: id}).do(domain.AttemptCancelled{AttemptID: id})
+		}},
+		{"Abandoned", func(r *run, id domain.AttemptID) {
+			r.do(domain.AttemptAbandoned{AttemptID: id, Reason: domain.AbandonReasonLaunchNotOccurred})
+		}},
+	}
+	for _, tt := range ended {
+		t.Run("allowed again for the same role once the Attempt is "+tt.name, func(t *testing.T) {
+			r := reachRun(t, domain.RunStatePlanning)
+			tt.end(r, r.scheduleWith(domain.RolePlanner, 0, "", shared))
+			// A later Turn of the session continues it with an Attempt of the same
+			// role; a second Attempt in it, while that one runs, is refused again.
+			again := r.scheduleWith(domain.RolePlanner, 0, "", shared)
+			r.reject(scheduled(t, r, domain.RolePlanner, session1), inv)
+			if got := attemptOf(t, r.state, again).SessionID; got != session1 {
+				t.Errorf("the second Attempt has the session %q", got)
+			}
+		})
+		t.Run("never for another role, even once the Attempt is "+tt.name, func(t *testing.T) {
+			// Each target is a state in which the only rule that can refuse the
+			// Attempt is the one of the session.
+			for _, target := range []struct {
+				name     string
+				reach    func(t *testing.T) *run
+				role     domain.Role
+				revision int
+				phase    domain.PhaseID
+			}{
+				{"a coordinator", func(t *testing.T) *run { return reachRun(t, domain.RunStatePlanning) }, domain.RoleCoordinator, 0, ""},
+				{"the final evaluator", func(t *testing.T) *run { return reachRun(t, domain.RunStateFinalEvaluation) }, domain.RoleEvaluator, 0, ""},
+				{"a phase reviewer", func(t *testing.T) *run { return reachPhase(t, domain.PhaseStateEvaluating) }, domain.RoleEvaluator, 1, phase1},
+				{"an implementer", func(t *testing.T) *run { return reachPhase(t, domain.PhaseStateReady) }, domain.RoleImplementer, 1, phase1},
+			} {
+				r := target.reach(t)
+				tt.end(r, r.scheduleWith(domain.RolePlanner, 0, "", shared))
+				p := withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: target.role, Revision: target.revision, PhaseID: target.phase, SessionID: session1})
+				err := r.reject(p, inv)
+				if !strings.Contains(err.Error(), "session "+string(session1)) || !strings.Contains(err.Error(), "planner") {
+					t.Errorf("%s: the rejection does not name the session and its role: %v", target.name, err)
+				}
+				// Without the session the same Attempt is scheduled.
+				p.SessionID = ""
+				r.do(p)
+			}
+		})
+	}
+
+	t.Run("an Evaluator never reuses the session of an Implementer", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateRunning)
+		impl := r.lastAttempt()
+		r.finish(impl)
+		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: impl})
+		r.do(domain.PhaseEvaluationStarted{Revision: 1, PhaseID: phase1})
+		session := attemptOf(t, r.state, impl).SessionID
+		reuse := withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleEvaluator, Revision: 1, PhaseID: phase1, SessionID: session})
+		err := r.reject(reuse, inv)
+		if !strings.Contains(err.Error(), "implementer") {
+			t.Errorf("the rejection does not name the role of the session: %v", err)
+		}
+		r.do(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleEvaluator, Revision: 1, PhaseID: phase1, SessionID: "evaluator-session"}))
+	})
+
+	t.Run("the table check comes first", func(t *testing.T) {
+		// An Implementer Attempt for a Phase that is not Ready is an illegal
+		// transition, whatever its session.
+		r := reachPhase(t, domain.PhaseStatePending)
+		r.reject(withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1}), ill)
+	})
+}
+
+// phasesInIntegration returns a run in which phase-01 and phase-02 are both
+// Verifying, each with a finished Implementer Attempt, and returns the two
+// Attempts. Neither Phase depends on the other for the reducer.
+func phasesVerifying(t *testing.T) (*run, domain.AttemptID, domain.AttemptID) {
+	t.Helper()
+	r := reachRun(t, domain.RunStateExecuting)
+	var ids [2]domain.AttemptID
+	for i, ph := range []domain.PhaseID{phase1, phase2} {
+		r.do(domain.PhaseReady{Revision: 1, PhaseID: ph})
+		ids[i] = r.implement(ph)
+		r.finish(ids[i])
+		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: ph, AttemptID: ids[i]})
+	}
+	return r, ids[0], ids[1]
+}
+
+func TestApplyPhaseIntegrationQueuedRecordsTheCandidate(t *testing.T) {
+	t.Run("the candidate of the latest Implementer Attempt", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		id := r.implementerOf(phase1)
+		p := r.queued(phase1)
+		r.do(p)
+		ph := phaseOf(t, r.state, phase1)
+		want := Candidate{AttemptID: id, Commit: candidateOf(id), Tree: treeOf(id), Base: testBase}
+		if ph.State != domain.PhaseStateIntegrationPending || ph.Candidate != want || ph.Integration != (IntegrationIntent{}) {
+			t.Errorf("the Phase is %s with the candidate %+v and the intent %+v, want %+v", ph.State, ph.Candidate, ph.Integration, want)
+		}
+		for _, ev := range p.Evidence {
+			if !slices.Contains(r.state.Artifacts, ev) {
+				t.Errorf("the evidence %s is not registered", ev.Path)
+			}
+		}
+	})
+	t.Run("the base commit is the one of the Attempt, not the head", func(t *testing.T) {
+		r, first, second := phasesVerifying(t)
+		r.do(r.queued(phase1))
+		r.do(r.intent(phase1))
+		r.do(r.accepted(phase1))
+		if r.head() == testBase {
+			t.Fatal("the head did not move")
+		}
+		// phase-02's Attempt started from the old base; its candidate keeps it.
+		r.do(r.queued(phase2))
+		if got := phaseOf(t, r.state, phase2).Candidate.Base; got != testBase {
+			t.Errorf("the candidate of phase-02 has the base %q, want the base %q of its Attempt", got, testBase)
+		}
+		_, _ = first, second
+	})
+	t.Run("an Attempt that is not finished", func(t *testing.T) {
+		// A Phase can be Verifying only with a Finished Attempt; reconciliation can
+		// also lead a Phase here, so the Attempt is checked again.
+		r := reachPhase(t, domain.PhaseStateRecoveryRequired) // the Implementer Attempt is Scheduled
+		r.do(domain.PhaseReconciled{Revision: 1, PhaseID: phase1, To: domain.PhaseStateVerifying})
+		r.reject(r.queued(phase1), inv)
+	})
+	t.Run("an Attempt of another role", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateEvaluating)
+		eval := r.schedule(domain.RoleEvaluator, 1, phase1)
+		r.finish(eval)
+		p := r.queued(phase1)
+		p.AttemptID, p.Candidate, p.Tree = eval, candidateOf(eval), treeOf(eval)
+		p.Evidence = queuedPayload(t, phase1, eval).Evidence
+		r.reject(p, inv)
+		// The Evaluator Attempt of the phase review does not count as the latest
+		// Implementer Attempt: the queue names the Implementer.
+		r.do(r.queued(phase1))
+	})
+	t.Run("an Attempt that is not the latest of the Phase", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		first := r.implementerOf(phase1)
+		r.do(domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseChecksFailed})
+		r.do(domain.PhaseRetryAuthorized{Revision: 1, PhaseID: phase1})
+		second := r.implement(phase1)
+		r.finish(second)
+		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: second})
+		stale := queuedPayload(t, phase1, first)
+		err := r.reject(stale, inv)
+		if !strings.Contains(err.Error(), "latest") {
+			t.Errorf("the rejection does not say that the Attempt is not the latest: %v", err)
+		}
+		r.do(r.queued(phase1))
+		if got := phaseOf(t, r.state, phase1).Candidate.AttemptID; got != second {
+			t.Errorf("the candidate is the one of %s, want %s", got, second)
+		}
+	})
+	t.Run("an Attempt of another Phase", func(t *testing.T) {
+		r, _, second := phasesVerifying(t)
+		wrong := queuedPayload(t, phase1, second)
+		r.reject(wrong, inv)
+	})
+	t.Run("an unknown Attempt", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		r.reject(queuedPayload(t, phase1, attemptID(70)), inv)
+	})
+	t.Run("a Phase that is not Verifying or Evaluating is an illegal transition", func(t *testing.T) {
+		for _, state := range []domain.PhaseState{domain.PhaseStateRunning, domain.PhaseStateIntegrationPending, domain.PhaseStateAccepted} {
+			r := reachPhase(t, state)
+			r.reject(r.queued(phase1), ill)
+		}
+	})
+	t.Run("a second candidate replaces the first and drops its intent", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateIntegrating)
+		first := r.implementerOf(phase1)
+		r.do(domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseIntegrationConflict})
+		r.do(domain.PhaseRetryAuthorized{Revision: 1, PhaseID: phase1})
+		second := r.implement(phase1)
+		r.finish(second)
+		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: second})
+		if got := phaseOf(t, r.state, phase1); got.Candidate.AttemptID != first || got.Integration == (IntegrationIntent{}) {
+			t.Fatalf("the Phase lost the record of the first candidate early: %+v", got)
+		}
+		r.do(r.queued(phase1))
+		if got := phaseOf(t, r.state, phase1); got.Candidate.AttemptID != second || got.Integration != (IntegrationIntent{}) {
+			t.Errorf("the candidate is %+v and the intent %+v after the second candidate", got.Candidate, got.Integration)
+		}
+	})
+}
+
+func TestApplyPhaseIntegrationStartedRecordsTheIntent(t *testing.T) {
+	t.Run("the intent names the head and the target", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateIntegrationPending)
+		p := r.intent(phase1)
+		r.do(p)
+		ph := phaseOf(t, r.state, phase1)
+		want := IntegrationIntent{Candidate: p.Candidate, Expected: testBase, Target: p.Target}
+		if ph.State != domain.PhaseStateIntegrating || ph.Integration != want {
+			t.Errorf("the Phase is %s with the intent %+v, want %+v", ph.State, ph.Integration, want)
+		}
+		if got := r.state.Run.IntegrationHead; got != testBase {
+			t.Errorf("recording the intent moved the head to %q", got)
+		}
+	})
+	t.Run("a candidate that is not the Phase's", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateIntegrationPending)
+		p := r.intent(phase1)
+		p.Candidate = commitFrom("some other commit")
+		err := r.reject(p, inv)
+		if !strings.Contains(err.Error(), "candidate") {
+			t.Errorf("the rejection does not name the candidate: %v", err)
+		}
+	})
+	t.Run("an expected commit that is not the head", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateIntegrationPending)
+		p := r.intent(phase1)
+		p.Expected = commitFrom("not the head")
+		err := r.reject(p, inv)
+		if !strings.Contains(err.Error(), "integration head") {
+			t.Errorf("the rejection does not name the head: %v", err)
+		}
+	})
+	t.Run("an expected commit that the head left behind", func(t *testing.T) {
+		r, _, _ := phasesVerifying(t)
+		r.do(r.queued(phase1))
+		r.do(r.queued(phase2))
+		stale := r.intent(phase2) // expects the base commit
+		r.do(r.intent(phase1))
+		r.do(r.accepted(phase1)) // the head moves
+		r.reject(stale, inv)
+		fresh := r.intent(phase2)
+		if fresh.Expected != r.state.Run.IntegrationHead || fresh.Expected == stale.Expected {
+			t.Fatalf("the fresh intent expects %q, the head is %q", fresh.Expected, r.state.Run.IntegrationHead)
+		}
+		r.do(fresh)
+	})
+	t.Run("a Phase without a candidate", func(t *testing.T) {
+		// Reconciliation can lead a Phase to IntegrationPending without one.
+		r := reachPhase(t, domain.PhaseStateRecoveryRequired)
+		r.do(domain.PhaseReconciled{Revision: 1, PhaseID: phase1, To: domain.PhaseStateIntegrationPending})
+		r.reject(r.intent(phase1), inv)
+	})
+	t.Run("a Phase that is not IntegrationPending is an illegal transition", func(t *testing.T) {
+		for _, state := range []domain.PhaseState{domain.PhaseStateVerifying, domain.PhaseStateIntegrating, domain.PhaseStateAccepted} {
+			r := reachPhase(t, state)
+			r.reject(r.intent(phase1), ill)
+		}
+	})
+}
+
+func TestApplyPhaseAcceptedMovesTheHeadForward(t *testing.T) {
+	t.Run("the head moves to the integration commit and the integration is recorded", func(t *testing.T) {
+		r, first, second := phasesVerifying(t)
+		heads := []domain.CommitID{r.head()}
+		for i, ph := range []domain.PhaseID{phase1, phase2} {
+			r.do(r.queued(ph))
+			r.do(r.intent(ph))
+			p := r.accepted(ph)
+			r.do(p)
+			heads = append(heads, p.IntegrationCommit)
+			run := r.state.Run
+			if run.IntegrationHead != p.IntegrationCommit || len(run.Integrations) != i+1 {
+				t.Fatalf("after %s the head is %q and the Run has %d integrations", ph, run.IntegrationHead, len(run.Integrations))
+			}
+			want := Integration{Seq: r.state.LastSeq, Revision: 1, PhaseID: ph, AttemptID: []domain.AttemptID{first, second}[i], Commit: p.IntegrationCommit, At: timeAt(r.state.LastSeq)}
+			if run.Integrations[i] != want {
+				t.Errorf("integration %d is %+v, want %+v", i, run.Integrations[i], want)
+			}
+			if got := phaseOf(t, r.state, ph); got.IntegrationCommit != p.IntegrationCommit || got.State != domain.PhaseStateAccepted {
+				t.Errorf("the Phase is %+v", got)
+			}
+		}
+		// The head moved forward through three distinct commits, in order.
+		if heads[0] == heads[1] || heads[1] == heads[2] || heads[0] == heads[2] {
+			t.Errorf("the heads are %v", heads)
+		}
+		if r.state.Run.BaseCommit != testBase {
+			t.Errorf("the base commit changed to %q", r.state.Run.BaseCommit)
+		}
+	})
+	t.Run("an integration commit that is not the target", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateIntegrating)
+		p := r.accepted(phase1)
+		p.IntegrationCommit = commitFrom("observed something else")
+		err := r.reject(p, inv)
+		if !strings.Contains(err.Error(), "target") {
+			t.Errorf("the rejection does not name the target: %v", err)
+		}
+		if got := r.state.Run.IntegrationHead; got != testBase {
+			t.Errorf("a rejected acceptance moved the head to %q", got)
+		}
+		r.do(r.accepted(phase1))
+	})
+	t.Run("the head is the commit before the integration commit", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateIntegrating)
+		p := r.accepted(phase1)
+		p.IntegrationCommit = testBase // the head: an update that moved nothing
+		r.reject(p, inv)
+	})
+	t.Run("an Attempt that is not the candidate's", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateIntegrating)
+		first := r.implementerOf(phase1)
+		// A second Finished Implementer Attempt of the Phase, which is not the candidate's.
+		r.do(domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseIntegrationConflict})
+		r.do(domain.PhaseRetryAuthorized{Revision: 1, PhaseID: phase1})
+		second := r.implement(phase1)
+		r.finish(second)
+		r.do(domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: second})
+		r.do(r.queued(phase1))
+		r.do(r.intent(phase1))
+		wrong := r.accepted(phase1)
+		wrong.AttemptID = first
+		err := r.reject(wrong, inv)
+		if !strings.Contains(err.Error(), "candidate") {
+			t.Errorf("the rejection does not name the candidate: %v", err)
+		}
+		r.do(r.accepted(phase1))
+	})
+	t.Run("a Phase without an intent", func(t *testing.T) {
+		// Reconciliation can lead a Phase to Integrating without one.
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		r.do(domain.PhaseSuspended{Revision: 1, PhaseID: phase1, To: domain.PhaseStateRecoveryRequired, ResumeState: domain.PhaseStateVerifying})
+		r.do(domain.PhaseReconciled{Revision: 1, PhaseID: phase1, To: domain.PhaseStateIntegrating})
+		err := r.reject(r.accepted(phase1), inv)
+		if !strings.Contains(err.Error(), "intent") {
+			t.Errorf("the rejection does not name the intent: %v", err)
+		}
+	})
+	t.Run("the head moved since the intent", func(t *testing.T) {
+		// Both Phases recorded an intent from the base commit; the first acceptance
+		// moves the head, and the second no longer matches the expected commit.
+		r, _, _ := phasesVerifying(t)
+		r.do(r.queued(phase1))
+		r.do(r.queued(phase2))
+		r.do(r.intent(phase1))
+		r.do(r.intent(phase2))
+		r.do(r.accepted(phase1))
+		err := r.reject(r.accepted(phase2), inv)
+		if !strings.Contains(err.Error(), "expected") {
+			t.Errorf("the rejection does not name the expected commit: %v", err)
+		}
+		if got := len(r.state.Run.Integrations); got != 1 {
+			t.Errorf("%d integrations, want 1", got)
+		}
+	})
+	t.Run("a Phase that is not Integrating is an illegal transition", func(t *testing.T) {
+		for _, state := range []domain.PhaseState{domain.PhaseStateIntegrationPending, domain.PhaseStateVerifying, domain.PhaseStateAccepted} {
+			r := reachPhase(t, state)
+			r.reject(r.accepted(phase1), ill)
+		}
+	})
+	t.Run("the head never moves back", func(t *testing.T) {
+		r, _, _ := phasesVerifying(t)
+		var seen []domain.CommitID
+		for _, ph := range []domain.PhaseID{phase1, phase2} {
+			r.integrate(ph)
+			if h := r.head(); slices.Contains(seen, h) {
+				t.Errorf("the head %q was the head before", h)
+			} else {
+				seen = append(seen, h)
+			}
+		}
+		// A recorded integration is never undone by a later event.
+		for _, p := range []domain.Payload{
+			domain.PhaseSuperseded{Revision: 1, PhaseID: phase1},
+		} {
+			before := r.state.Run.IntegrationHead
+			r.do(p)
+			if r.state.Run.IntegrationHead != before || len(r.state.Run.Integrations) != 2 {
+				t.Errorf("%s changed the integration record", p.EventType())
+			}
+		}
+	})
+}
+
+func TestApplyFinalVerificationAndCompletionNameTheHead(t *testing.T) {
+	t.Run("FinalVerificationStarted at the head", func(t *testing.T) {
+		r, _, _ := phasesVerifying(t)
+		r.integrate(phase1)
+		r.integrate(phase2)
+		head := r.head()
+		r.reject(domain.FinalVerificationStarted{Commit: testBase}, inv)                  // the base, which is behind
+		r.reject(domain.FinalVerificationStarted{Commit: candidateOf(attemptID(2))}, inv) // a candidate that was integrated
+		r.reject(domain.FinalVerificationStarted{Commit: commitFrom("unrelated")}, inv)
+		r.do(domain.FinalVerificationStarted{Commit: head})
+		if r.state.Run.State != domain.RunStateFinalVerification {
+			t.Errorf("the Run is %s", r.state.Run.State)
+		}
+		if got := r.state.Run.IntegrationHead; got != head {
+			t.Errorf("final verification moved the head to %q", got)
+		}
+	})
+	t.Run("RunCompleted at the head", func(t *testing.T) {
+		r, _, _ := phasesVerifying(t)
+		r.integrate(phase1)
+		r.integrate(phase2)
+		r.do(r.finalStarted())
+		r.reject(domain.RunCompleted{IntegrationCommit: testBase, Evidence: []domain.ArtifactRef{}}, inv)
+		r.reject(domain.RunCompleted{IntegrationCommit: commitFrom("unrelated"), Evidence: []domain.ArtifactRef{}}, inv)
+		evidence := []domain.ArtifactRef{ref(t, domain.CheckEvidencePath(domain.FinalCheckDir(1, "unit-tests")))}
+		r.do(domain.RunCompleted{IntegrationCommit: r.head(), Evidence: evidence})
+		if r.state.Run.State != domain.RunStateCompleted || !slices.Contains(r.state.Artifacts, evidence[0]) {
+			t.Errorf("the Run is %s and the evidence is registered: %v", r.state.Run.State, slices.Contains(r.state.Artifacts, evidence[0]))
+		}
+	})
+	t.Run("RunCompleted after the final evaluation names the head too", func(t *testing.T) {
+		r := reachRun(t, domain.RunStateFinalEvaluation)
+		r.reject(domain.RunCompleted{IntegrationCommit: commitFrom("unrelated"), Evidence: []domain.ArtifactRef{}}, inv)
+		r.do(r.completed())
+	})
+	t.Run("the commit is checked after the table", func(t *testing.T) {
+		// RunCompleted from Executing is an illegal transition even at the wrong commit.
+		r := reachRun(t, domain.RunStateExecuting)
+		r.reject(domain.RunCompleted{IntegrationCommit: commitFrom("unrelated"), Evidence: []domain.ArtifactRef{}}, ill)
+		r.reject(domain.RunCompleted{IntegrationCommit: r.head(), Evidence: []domain.ArtifactRef{}}, ill)
+	})
+	t.Run("a rejected commit leaves the state as it was", func(t *testing.T) {
+		r := reachRun(t, domain.RunStateExecuting)
+		before := canon(t, r.state)
+		r.reject(domain.FinalVerificationStarted{Commit: commitFrom("unrelated")}, inv)
+		if after := canon(t, r.state); !bytes.Equal(before, after) {
+			t.Error("a rejected FinalVerificationStarted changed the state")
+		}
+	})
+}
+
+// The evidence that RunSuspended, PhaseRecovering and the other payloads carry is
+// registered as artifacts, and two references to one path must agree.
+func TestApplyEvidenceReferencesAreRegistered(t *testing.T) {
+	t.Run("RunSuspended", func(t *testing.T) {
+		r := reachRun(t, domain.RunStateCreated)
+		ev := ref(t, domain.CheckEvidencePath(domain.BaselineCheckDir(1, "unit-tests")))
+		p := domain.RunSuspended{To: domain.RunStateBlocked, Reason: domain.SuspendReasonBaselineFailed, ResumeState: domain.RunStateCreated,
+			Evidence: []domain.ArtifactRef{ev}}
+		r.do(p)
+		if !slices.Contains(r.state.Artifacts, ev) {
+			t.Errorf("the evidence %s is not registered", ev.Path)
+		}
+		// The same path with other content is refused, the same reference accepted.
+		r.do(domain.RunResumed{To: domain.RunStateCreated})
+		other := domain.RunSuspended{To: domain.RunStateBlocked, Reason: domain.SuspendReasonBaselineFailed, ResumeState: domain.RunStateCreated,
+			Evidence: []domain.ArtifactRef{refWith(t, ev.Path, "another run of the check")}}
+		r.reject(other, inv)
+		r.do(p)
+		if got := countRef(r.state.Artifacts, ev); got != 1 {
+			t.Errorf("the evidence is listed %d times", got)
+		}
+	})
+	t.Run("PhaseRecovering", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		id := r.implementerOf(phase1)
+		evidence := []domain.ArtifactRef{
+			ref(t, domain.ScopeReportPath(id, 1)),
+			ref(t, domain.CheckEvidencePath(domain.CandidateCheckDir(id, 1, "unit-tests"))),
+		}
+		r.do(domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseScopeViolation, Detail: "internal/x.go is out of scope", Evidence: evidence})
+		for _, ev := range evidence {
+			if !slices.Contains(r.state.Artifacts, ev) {
+				t.Errorf("the evidence %s is not registered", ev.Path)
+			}
+		}
+	})
+	t.Run("PhaseRecovering with the setup of the verification worktree", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		id := r.implementerOf(phase1)
+		setup := ref(t, domain.CheckEvidencePath(domain.CandidateSetupDir(id, 1, "deps")))
+		r.do(domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseChecksFailed,
+			Detail: "the setup of the verification worktree failed", Evidence: []domain.ArtifactRef{setup}})
+		if !slices.Contains(r.state.Artifacts, setup) {
+			t.Errorf("the setup evidence %s is not registered", setup.Path)
+		}
+	})
+	t.Run("PhaseIntegrationQueued with the setup of the verification worktree", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		id := r.implementerOf(phase1)
+		p := r.queued(phase1)
+		setup := ref(t, domain.CheckEvidencePath(domain.CandidateSetupDir(id, 1, "deps")))
+		p.Evidence = append([]domain.ArtifactRef{setup}, p.Evidence...)
+		r.do(p)
+		for _, ev := range p.Evidence {
+			if !slices.Contains(r.state.Artifacts, ev) {
+				t.Errorf("the evidence %s is not registered", ev.Path)
+			}
+		}
+	})
+	t.Run("AttemptScheduled", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateReady)
+		id := r.newAttempt()
+		worktree := domain.PhaseWorktree(1, phase1)
+		deps := ref(t, domain.CheckEvidencePath(domain.SetupDir(worktree, 1, "deps")))
+		build := ref(t, domain.CheckEvidencePath(domain.SetupDir(worktree, 1, "build")))
+		input := ref(t, domain.AttemptInputPath(id))
+		p := withBinding(domain.AttemptScheduled{AttemptID: id, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1,
+			SessionID: sessionOf(id), Input: input, Evidence: []domain.ArtifactRef{deps, build}})
+		before := len(r.state.Artifacts)
+		r.do(p)
+		// The references are registered in the order of ArtifactRefs: the binding, the
+		// input and then the evidence.
+		want := []domain.ArtifactRef{p.Binding, input, deps, build}
+		if got := r.state.Artifacts[before:]; !slices.Equal(got, want) {
+			t.Errorf("registered %v, want %v", got, want)
+		}
+		// The evidence of an earlier Attempt of the same worktree is shared when the
+		// content agrees, and a path with other content is refused.
+		other := r.newAttempt()
+		again := withBinding(domain.AttemptScheduled{AttemptID: other, Role: domain.RoleCoordinator, SessionID: sessionOf(other),
+			Evidence: []domain.ArtifactRef{refWith(t, deps.Path, "another run of the setup command")}})
+		r.reject(again, inv)
+		again.Evidence = []domain.ArtifactRef{deps}
+		r.do(again)
+		if got := countRef(r.state.Artifacts, deps); got != 1 {
+			t.Errorf("the setup evidence is listed %d times", got)
 		}
 	})
 }

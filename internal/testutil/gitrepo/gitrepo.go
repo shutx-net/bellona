@@ -67,6 +67,18 @@ func Git(tb testing.TB, dir string, args ...string) string {
 	return strings.TrimRight(stdout.String(), "\r\n")
 }
 
+// Env returns the isolated environment that Git runs with here, as NAME=value
+// entries: PATH, a fresh HOME under tb.TempDir(), LC_ALL=C,
+// GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1 and the fixed identity and
+// dates. Tests of production packages that run Git themselves pass it as their
+// whole environment, so that they get the same isolation as Git does. The test
+// is skipped when git is not on PATH.
+func Env(tb testing.TB) []string {
+	tb.Helper()
+	requireGit(tb)
+	return gitEnv(tb.TempDir())
+}
+
 func requireGit(tb testing.TB) {
 	tb.Helper()
 	if _, err := exec.LookPath("git"); err != nil {

@@ -1,6 +1,7 @@
 package domain
 
 import (
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"math"
@@ -26,6 +27,12 @@ const (
 	sampleSession  SessionID = "0b0f1f0e-1d2c-4b3a-8f4e-5d6c7b8a9f01"
 	samplePhase    PhaseID   = "phase-01"
 	samplePhase2   PhaseID   = "phase-02"
+
+	// The commits and the tree of the M1b payloads: 40 lowercase hex digits.
+	sampleBase      CommitID = "0123456789abcdef0123456789abcdef01234567"
+	sampleCandidate CommitID = "1123456789abcdef0123456789abcdef01234567"
+	sampleHead      CommitID = "2123456789abcdef0123456789abcdef01234567"
+	sampleTree      TreeID   = "3123456789abcdef0123456789abcdef01234567"
 )
 
 var sampleTime = time.Date(2026, 11, 28, 0, 0, 0, 123456789, time.UTC)
@@ -69,6 +76,14 @@ func samplePayloads(t testing.TB) []payloadSample {
 	binding := ref(AttemptBindingPath(sampleAttempt))
 	turn1 := ref(TurnRecordPath(sampleAttempt, 1))
 	turn2 := ref(TurnRecordPath(sampleAttempt, 2))
+	input := ref(AttemptInputPath(sampleAttempt))
+	setupEvidence := ref(CheckEvidencePath(SetupDir(IntegrationWorktree, 1, "install")))
+	baselineEvidence := ref(CheckEvidencePath(BaselineCheckDir(1, "unit-tests")))
+	finalEvidence := ref(CheckEvidencePath(FinalCheckDir(1, "unit-tests")))
+	scopeReport := ref(ScopeReportPath(sampleAttempt, 1))
+	candidateEvidence := ref(CheckEvidencePath(CandidateCheckDir(sampleAttempt, 1, "unit-tests")))
+	phaseSetupEvidence := ref(CheckEvidencePath(SetupDir(PhaseWorktree(1, samplePhase), 1, "install")))
+	candidateSetupEvidence := ref(CheckEvidencePath(CandidateSetupDir(sampleAttempt, 1, "install")))
 
 	return []payloadSample{
 		{RunCreated{Task: task}, []ArtifactRef{task}},
@@ -81,9 +96,9 @@ func samplePayloads(t testing.TB) []payloadSample {
 			{Limit: LimitMaxReplans, Previous: "1", New: "3"},
 			{Limit: LimitTimeout, Previous: "unlimited", New: "2h0m0s"},
 		}}, nil},
-		{AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1, PhaseID: samplePhase, SessionID: sampleSession, Binding: binding}, []ArtifactRef{binding}},
+		{AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1, PhaseID: samplePhase, SessionID: sampleSession, BaseCommit: sampleBase, Binding: binding, Input: input, Evidence: []ArtifactRef{phaseSetupEvidence}}, []ArtifactRef{binding, input, phaseSetupEvidence}},
 
-		{RunPrepared{}, nil},
+		{RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{setupEvidence, baselineEvidence}}, []ArtifactRef{setupEvidence, baselineEvidence}},
 		{StrategySelected{Decision: decision}, []ArtifactRef{decision}},
 		{PlanGenerated{AttemptID: sampleAttempt, Artifact: candidate}, []ArtifactRef{candidate}},
 		{PlanValidationFailed{Summary: "phase-02 depends on an unknown phase", Report: report}, []ArtifactRef{report}},
@@ -93,23 +108,24 @@ func samplePayloads(t testing.TB) []payloadSample {
 			{ID: samplePhase2, DependsOn: []PhaseID{samplePhase}},
 		}}, []ArtifactRef{plan}},
 		{PlanChangesRequested{Feedback: feedback}, []ArtifactRef{feedback}},
-		{FinalVerificationStarted{}, nil},
+		{FinalVerificationStarted{Commit: sampleHead}, nil},
 		{ReplanningStarted{Cause: ReplanCauseFinalVerificationFailed}, nil},
 		{FinalEvaluationStarted{}, nil},
-		{RunCompleted{}, nil},
+		{RunCompleted{IntegrationCommit: sampleHead, Evidence: []ArtifactRef{finalEvidence}}, []ArtifactRef{finalEvidence}},
 		{FinalEvaluationRetried{FailedAttemptID: sampleAttempt}, nil},
-		{RunSuspended{To: RunStateWaitingForUser, Reason: SuspendReasonUserInput, ResumeState: RunStatePlanning, Detail: "one question", RequestID: sampleRequest}, nil},
+		{RunSuspended{To: RunStateWaitingForUser, Reason: SuspendReasonUserInput, ResumeState: RunStatePlanning, Detail: "one question", RequestID: sampleRequest, Evidence: []ArtifactRef{baselineEvidence},
+			VerificationStopped: []VerificationStop{{Revision: 1, PhaseID: samplePhase, At: time.Date(2026, 11, 28, 1, 2, 3, 123456789, time.UTC)}}}, []ArtifactRef{baselineEvidence}},
 		{RunResumed{To: RunStatePlanning, RequestID: sampleRequest}, nil},
 		{RunCancelled{Reason: CancelReasonUserRequest}, nil},
 
 		{PhaseReady{Revision: 1, PhaseID: samplePhase}, nil},
 		{PhaseVerificationStarted{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt}, nil},
-		{PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed}, nil},
+		{PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Detail: "unit-tests failed", Evidence: []ArtifactRef{scopeReport, candidateSetupEvidence, candidateEvidence}}, []ArtifactRef{scopeReport, candidateSetupEvidence, candidateEvidence}},
 		{PhaseEvaluationStarted{Revision: 1, PhaseID: samplePhase}, nil},
-		{PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase}, nil},
+		{PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: sampleCandidate, Tree: sampleTree, Evidence: []ArtifactRef{scopeReport, candidateSetupEvidence, candidateEvidence}}, []ArtifactRef{scopeReport, candidateSetupEvidence, candidateEvidence}},
 		{PhaseEvaluationRetried{Revision: 1, PhaseID: samplePhase, FailedAttemptID: sampleAttempt2}, nil},
-		{PhaseIntegrationStarted{Revision: 1, PhaseID: samplePhase}, nil},
-		{PhaseAccepted{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt}, nil},
+		{PhaseIntegrationStarted{Revision: 1, PhaseID: samplePhase, Candidate: sampleCandidate, Expected: sampleBase, Target: sampleHead}, nil},
+		{PhaseAccepted{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, IntegrationCommit: sampleHead}, nil},
 		{PhaseRetryAuthorized{Revision: 1, PhaseID: samplePhase}, nil},
 		{PhaseFailed{Revision: 1, PhaseID: samplePhase}, nil},
 		{PhaseSuspended{Revision: 1, PhaseID: samplePhase, To: PhaseStateWaitingForUser, ResumeState: PhaseStateRunning, RequestID: sampleRequest}, nil},
@@ -357,7 +373,7 @@ func TestEventTimeKeepsNanosecondsAndIsUTC(t *testing.T) {
 		time.Date(2026, 11, 28, 23, 59, 59, 999999999, time.UTC),
 		time.Date(2026, 11, 28, 9, 0, 0, 5, time.FixedZone("JST", 9*3600)).UTC(),
 	} {
-		e := sampleEvent(RunPrepared{})
+		e := sampleEvent(RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{}})
 		e.Time = tm
 		got, err := DecodeEvent([]byte(mustEncode(t, e)))
 		if err != nil {
@@ -656,6 +672,42 @@ func TestPayloadRules(t *testing.T) {
 		}
 		return out
 	}
+	// The references of the M1b members. The short check names keep a list of
+	// 257 references far below MaxEventSize, so that the count is what fails.
+	baseline := func(name string) ArtifactRef { return ref(CheckEvidencePath(BaselineCheckDir(1, name))) }
+	finalEv := func(name string) ArtifactRef { return ref(CheckEvidencePath(FinalCheckDir(1, name))) }
+	candidateEv := func(name string) ArtifactRef {
+		return ref(CheckEvidencePath(CandidateCheckDir(sampleAttempt, 1, name)))
+	}
+	scope := func(run int) ArtifactRef { return ref(ScopeReportPath(sampleAttempt, run)) }
+	// The evidence of the workspace setup of the integration worktree and a
+	// payload of an Attempt that refers to some.
+	setupEv := func(name string) ArtifactRef { return ref(CheckEvidencePath(SetupDir(IntegrationWorktree, 1, name))) }
+	scheduledWith := func(evidence ...ArtifactRef) AttemptScheduled {
+		return AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sampleBase, Binding: sampleBinding(t), Evidence: evidence}
+	}
+	manyRefs := func(n int, one func(name string) ArtifactRef) []ArtifactRef {
+		out := make([]ArtifactRef, n)
+		for i := range out {
+			out[i] = one("c" + strconv.Itoa(i))
+		}
+		return out
+	}
+	queued := func(evidence ...ArtifactRef) PhaseIntegrationQueued {
+		return PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: sampleCandidate, Tree: sampleTree, Evidence: evidence}
+	}
+	// A suspension that ends the verification of the Phases in stops earlier.
+	stopTime := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	stopped := func(stops ...VerificationStop) RunSuspended {
+		return RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting, VerificationStopped: stops}
+	}
+	manyStops := func(n int) []VerificationStop {
+		out := make([]VerificationStop, n)
+		for i := range out {
+			out[i] = VerificationStop{Revision: 1, PhaseID: PhaseID("q" + strconv.Itoa(i)), At: stopTime}
+		}
+		return out
+	}
 
 	tests := []struct {
 		name    string
@@ -685,20 +737,20 @@ func TestPayloadRules(t *testing.T) {
 		{"PolicyAmended with a negative value", PolicyAmended{Changes: []LimitChange{{LimitMaxReplans, "1", "-1"}}}, "/changes/0/new"},
 		{"PolicyAmended with zero for an optional limit", PolicyAmended{Changes: []LimitChange{{LimitMaxAgentSteps, "5", "0"}}}, "/changes/0/new"},
 
-		{"AttemptScheduled implementer without a phase", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1}, ""},
-		{"AttemptScheduled implementer without a revision", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleImplementer, PhaseID: samplePhase}, ""},
-		{"AttemptScheduled planner with a phase", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, PhaseID: samplePhase}, "/phaseId"},
-		{"AttemptScheduled coordinator with a phase", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleCoordinator, Revision: 1, PhaseID: samplePhase}, "/phaseId"},
-		{"AttemptScheduled evaluator with a phase only", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, PhaseID: samplePhase}, ""},
-		{"AttemptScheduled evaluator with a revision only", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, Revision: 1}, ""},
-		{"AttemptScheduled with an unknown role", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: "judge"}, "/role"},
-		{"AttemptScheduled with a negative revision", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, Revision: -1}, "/revision"},
-		{"AttemptScheduled with an invalid session", AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, SessionID: "bad session"}, "/sessionId"},
-		{"AttemptScheduled without an attempt", AttemptScheduled{Binding: sampleBinding(t), Role: RolePlanner}, "/attemptId"},
-		{"AttemptScheduled without a binding", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner}, "/binding"},
-		{"AttemptScheduled with an invalid binding", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: ArtifactRef{Path: AttemptBindingPath(sampleAttempt), Size: -1}}, "/binding"},
-		{"AttemptScheduled with the binding of another Attempt", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: ref(AttemptBindingPath(sampleAttempt2))}, "/binding/path"},
-		{"AttemptScheduled with a Turn record as its binding", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: ref(TurnRecordPath(sampleAttempt, 1))}, "/binding/path"},
+		{"AttemptScheduled implementer without a phase", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1}, ""},
+		{"AttemptScheduled implementer without a revision", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleImplementer, PhaseID: samplePhase}, ""},
+		{"AttemptScheduled planner with a phase", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, PhaseID: samplePhase}, "/phaseId"},
+		{"AttemptScheduled coordinator with a phase", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleCoordinator, Revision: 1, PhaseID: samplePhase}, "/phaseId"},
+		{"AttemptScheduled evaluator with a phase only", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, PhaseID: samplePhase}, ""},
+		{"AttemptScheduled evaluator with a revision only", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, Revision: 1}, ""},
+		{"AttemptScheduled with an unknown role", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: "judge"}, "/role"},
+		{"AttemptScheduled with a negative revision", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, Revision: -1}, "/revision"},
+		{"AttemptScheduled with an invalid session", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner, SessionID: "bad session"}, "/sessionId"},
+		{"AttemptScheduled without an attempt", AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), Role: RolePlanner}, "/attemptId"},
+		{"AttemptScheduled without a binding", AttemptScheduled{BaseCommit: sampleBase, AttemptID: sampleAttempt, Role: RolePlanner}, "/binding"},
+		{"AttemptScheduled with an invalid binding", AttemptScheduled{BaseCommit: sampleBase, AttemptID: sampleAttempt, Role: RolePlanner, Binding: ArtifactRef{Path: AttemptBindingPath(sampleAttempt), Size: -1}}, "/binding"},
+		{"AttemptScheduled with the binding of another Attempt", AttemptScheduled{BaseCommit: sampleBase, AttemptID: sampleAttempt, Role: RolePlanner, Binding: ref(AttemptBindingPath(sampleAttempt2))}, "/binding/path"},
+		{"AttemptScheduled with a Turn record as its binding", AttemptScheduled{BaseCommit: sampleBase, AttemptID: sampleAttempt, Role: RolePlanner, Binding: ref(TurnRecordPath(sampleAttempt, 1))}, "/binding/path"},
 
 		{"PlanGenerated without an artifact", PlanGenerated{AttemptID: sampleAttempt}, "/artifact"},
 		{"PlanValidationFailed with an empty summary", PlanValidationFailed{}, "/summary"},
@@ -760,6 +812,90 @@ func TestPayloadRules(t *testing.T) {
 		{"PhaseResumed to an unknown state", PhaseResumed{Revision: 1, PhaseID: samplePhase, To: "Nowhere"}, "/to"},
 		{"PhaseReconciled to an unknown state", PhaseReconciled{Revision: 1, PhaseID: samplePhase, To: ""}, "/to"},
 
+		{"RunPrepared without a base commit", RunPrepared{Evidence: []ArtifactRef{}}, "/baseCommit"},
+		{"RunPrepared with a base commit that is not hex", RunPrepared{BaseCommit: "main", Evidence: []ArtifactRef{}}, "/baseCommit"},
+		{"RunPrepared with an upper case base commit", RunPrepared{BaseCommit: CommitID(strings.ToUpper(string(sampleBase))), Evidence: []ArtifactRef{}}, "/baseCommit"},
+		{"RunPrepared with an abbreviated base commit", RunPrepared{BaseCommit: sampleBase[:12], Evidence: []ArtifactRef{}}, "/baseCommit"},
+		{"RunPrepared with a tree path as evidence", RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{ref("verification/baseline/0001/unit-tests/stdout.log")}}, "/evidence/0/path"},
+		{"RunPrepared with evidence outside verification", RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{candidateEv("unit-tests")}}, "/evidence/0/path"},
+		{"RunPrepared with an invalid reference", RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{{Path: CheckEvidencePath(BaselineCheckDir(1, "a")), Size: -1}}}, "/evidence/0"},
+		{"RunPrepared with a reference listed twice", RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{baseline("a"), baseline("b"), baseline("a")}}, "/evidence/2/path"},
+		{"RunPrepared with 257 references", RunPrepared{BaseCommit: sampleBase, Evidence: manyRefs(257, baseline)}, "/evidence"},
+
+		{"RunSuspended with a log as evidence", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonBaselineFailed, ResumeState: RunStateCreated, Evidence: []ArtifactRef{ref("verification/baseline/0001/unit-tests/stderr.log")}}, "/evidence/0/path"},
+		{"RunSuspended with a reference listed twice", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonBaselineFailed, ResumeState: RunStateCreated, Evidence: []ArtifactRef{baseline("a"), baseline("a")}}, "/evidence/1/path"},
+		{"RunSuspended with 257 references", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonBaselineFailed, ResumeState: RunStateCreated, Evidence: manyRefs(257, baseline)}, "/evidence"},
+		{"RunSuspended with a stop without a time", stopped(VerificationStop{Revision: 1, PhaseID: samplePhase}), "/verificationStopped/0/at"},
+		{"RunSuspended with a stop that is not in UTC", stopped(VerificationStop{Revision: 1, PhaseID: samplePhase, At: time.Date(2026, 11, 28, 1, 0, 0, 0, time.FixedZone("JST", 9*3600))}), "/verificationStopped/0/at"},
+		{"RunSuspended with a stop of revision 0", stopped(VerificationStop{Revision: 0, PhaseID: samplePhase, At: stopTime}), "/verificationStopped/0/revision"},
+		{"RunSuspended with a stop of a negative revision", stopped(VerificationStop{Revision: -1, PhaseID: samplePhase, At: stopTime}), "/verificationStopped/0/revision"},
+		{"RunSuspended with a stop without a Phase", stopped(VerificationStop{Revision: 1, At: stopTime}), "/verificationStopped/0/phaseId"},
+		{"RunSuspended with a stop of an invalid Phase ID", stopped(VerificationStop{Revision: 1, PhaseID: "phase 1", At: stopTime}), "/verificationStopped/0/phaseId"},
+		{"RunSuspended with a Phase stopped twice", stopped(
+			VerificationStop{Revision: 1, PhaseID: samplePhase, At: stopTime}, VerificationStop{Revision: 1, PhaseID: samplePhase2, At: stopTime},
+			VerificationStop{Revision: 1, PhaseID: samplePhase, At: stopTime.Add(time.Second)}), "/verificationStopped/2/phaseId"},
+		{"RunSuspended with 257 stops", stopped(manyStops(257)...), "/verificationStopped"},
+
+		{"AttemptScheduled without a base commit", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: sampleBinding(t)}, "/baseCommit"},
+		{"AttemptScheduled with an invalid base commit", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: "0123", Binding: sampleBinding(t)}, "/baseCommit"},
+		{"AttemptScheduled with the input of another Attempt", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sampleBase, Binding: sampleBinding(t), Input: ref(AttemptInputPath(sampleAttempt2))}, "/input/path"},
+		{"AttemptScheduled with the binding as its input", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sampleBase, Binding: sampleBinding(t), Input: sampleBinding(t)}, "/input/path"},
+		{"AttemptScheduled with an invalid input", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sampleBase, Binding: sampleBinding(t), Input: ArtifactRef{Path: AttemptInputPath(sampleAttempt), Size: -1}}, "/input"},
+		{"AttemptScheduled with baseline evidence", scheduledWith(baseline("a")), "/evidence/0/path"},
+		{"AttemptScheduled with final evidence", scheduledWith(finalEv("a")), "/evidence/0/path"},
+		{"AttemptScheduled with candidate evidence", scheduledWith(candidateEv("a")), "/evidence/0/path"},
+		{"AttemptScheduled with the setup evidence of a verification worktree", scheduledWith(ref(CheckEvidencePath(CandidateSetupDir(sampleAttempt, 1, "a")))), "/evidence/0/path"},
+		{"AttemptScheduled with a setup log", scheduledWith(ref(CheckLogPath(SetupDir(IntegrationWorktree, 1, "a"), LogStdout))), "/evidence/0/path"},
+		{"AttemptScheduled with the setup directory as evidence", scheduledWith(ref(SetupDir(IntegrationWorktree, 1, "a"))), "/evidence/0/path"},
+		{"AttemptScheduled with a scope report as evidence", scheduledWith(scope(1)), "/evidence/0/path"},
+		{"AttemptScheduled with the binding as evidence", scheduledWith(sampleBinding(t)), "/evidence/0/path"},
+		{"AttemptScheduled with an invalid evidence reference", scheduledWith(ArtifactRef{Path: CheckEvidencePath(SetupDir(IntegrationWorktree, 1, "a")), Size: -1}), "/evidence/0"},
+		{"AttemptScheduled with evidence listed twice", scheduledWith(setupEv("a"), setupEv("b"), setupEv("a")), "/evidence/2/path"},
+		{"AttemptScheduled with 257 references", scheduledWith(manyRefs(257, setupEv)...), "/evidence"},
+
+		{"PhaseRecovering with a long detail", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Detail: long}, "/detail"},
+		{"PhaseRecovering with invalid UTF-8 in the detail", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Detail: "a\xffb"}, "/detail"},
+		{"PhaseRecovering with a plan as evidence", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Evidence: []ArtifactRef{ref(PlanPath(1))}}, "/evidence/0/path"},
+		{"PhaseRecovering with a scope report of run 0", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseScopeViolation, Evidence: []ArtifactRef{ref("attempts/" + string(sampleAttempt) + "/evidence/0000/scope.json")}}, "/evidence/0/path"},
+		{"PhaseRecovering with a scope report of an invalid Attempt", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseScopeViolation, Evidence: []ArtifactRef{ref("attempts/a1/evidence/0001/scope.json")}}, "/evidence/0/path"},
+		{"PhaseRecovering with a reference listed twice", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseScopeViolation, Evidence: []ArtifactRef{scope(1), scope(1)}}, "/evidence/1/path"},
+		{"PhaseRecovering with 257 references", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Evidence: manyRefs(257, candidateEv)}, "/evidence"},
+
+		{"PhaseIntegrationQueued without an attempt", PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, Candidate: sampleCandidate, Tree: sampleTree, Evidence: []ArtifactRef{scope(1)}}, "/attemptId"},
+		{"PhaseIntegrationQueued without a candidate", PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Tree: sampleTree, Evidence: []ArtifactRef{scope(1)}}, "/candidate"},
+		{"PhaseIntegrationQueued with an invalid candidate", PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: "HEAD", Tree: sampleTree, Evidence: []ArtifactRef{scope(1)}}, "/candidate"},
+		{"PhaseIntegrationQueued without a tree", PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: sampleCandidate, Evidence: []ArtifactRef{scope(1)}}, "/tree"},
+		{"PhaseIntegrationQueued with an invalid tree", PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: sampleCandidate, Tree: "zz", Evidence: []ArtifactRef{scope(1)}}, "/tree"},
+		{"PhaseIntegrationQueued without evidence", queued(), "/evidence"},
+		{"PhaseIntegrationQueued without a scope report", queued(candidateEv("unit-tests")), "/evidence"},
+		{"PhaseIntegrationQueued with two scope reports", queued(scope(1), candidateEv("unit-tests"), scope(2)), "/evidence"},
+		{"PhaseIntegrationQueued with the scope report of another Attempt", queued(ref(ScopeReportPath(sampleAttempt2, 1))), "/evidence/0/path"},
+		{"PhaseIntegrationQueued with evidence outside the Attempt", queued(scope(1), baseline("unit-tests")), "/evidence/1/path"},
+		{"PhaseIntegrationQueued with a log as evidence", queued(scope(1), ref(CheckLogPath(CandidateCheckDir(sampleAttempt, 1, "unit-tests"), LogStdout))), "/evidence/1/path"},
+		{"PhaseIntegrationQueued with evidence beside the scope report", queued(scope(1), ref("attempts/"+string(sampleAttempt)+"/evidence/0001/evidence.json")), "/evidence/1/path"},
+		{"PhaseIntegrationQueued with a scope report of run 0", queued(ref("attempts/" + string(sampleAttempt) + "/evidence/0000/scope.json")), "/evidence/0/path"},
+		{"PhaseIntegrationQueued with a reference listed twice", queued(scope(1), candidateEv("a"), candidateEv("a")), "/evidence/2/path"},
+		{"PhaseIntegrationQueued with an invalid reference", queued(scope(1), ArtifactRef{Path: CheckEvidencePath(CandidateCheckDir(sampleAttempt, 1, "a")), SHA256: "x"}), "/evidence/1"},
+		{"PhaseIntegrationQueued with 257 references", queued(append([]ArtifactRef{scope(1)}, manyRefs(256, candidateEv)...)...), "/evidence"},
+
+		{"PhaseIntegrationStarted without a candidate", PhaseIntegrationStarted{Revision: 1, PhaseID: samplePhase, Expected: sampleBase, Target: sampleHead}, "/candidate"},
+		{"PhaseIntegrationStarted with an invalid candidate", PhaseIntegrationStarted{Revision: 1, PhaseID: samplePhase, Candidate: "x", Expected: sampleBase, Target: sampleHead}, "/candidate"},
+		{"PhaseIntegrationStarted without an expected commit", PhaseIntegrationStarted{Revision: 1, PhaseID: samplePhase, Candidate: sampleCandidate, Target: sampleHead}, "/expected"},
+		{"PhaseIntegrationStarted without a target", PhaseIntegrationStarted{Revision: 1, PhaseID: samplePhase, Candidate: sampleCandidate, Expected: sampleBase}, "/target"},
+		{"PhaseIntegrationStarted with an invalid target", PhaseIntegrationStarted{Revision: 1, PhaseID: samplePhase, Candidate: sampleCandidate, Expected: sampleBase, Target: sampleHead + "0"}, "/target"},
+
+		{"PhaseAccepted without an integration commit", PhaseAccepted{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt}, "/integrationCommit"},
+		{"PhaseAccepted with an invalid integration commit", PhaseAccepted{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, IntegrationCommit: "refs/heads/main"}, "/integrationCommit"},
+
+		{"FinalVerificationStarted without a commit", FinalVerificationStarted{}, "/commit"},
+		{"FinalVerificationStarted with an invalid commit", FinalVerificationStarted{Commit: "abc"}, "/commit"},
+
+		{"RunCompleted without an integration commit", RunCompleted{Evidence: []ArtifactRef{}}, "/integrationCommit"},
+		{"RunCompleted with an invalid integration commit", RunCompleted{IntegrationCommit: "g" + sampleHead[1:], Evidence: []ArtifactRef{}}, "/integrationCommit"},
+		{"RunCompleted with candidate evidence", RunCompleted{IntegrationCommit: sampleHead, Evidence: []ArtifactRef{candidateEv("unit-tests")}}, "/evidence/0/path"},
+		{"RunCompleted with a reference listed twice", RunCompleted{IntegrationCommit: sampleHead, Evidence: []ArtifactRef{finalEv("a"), finalEv("a")}}, "/evidence/1/path"},
+		{"RunCompleted with 257 references", RunCompleted{IntegrationCommit: sampleHead, Evidence: manyRefs(257, finalEv)}, "/evidence"},
+
 		{"AttemptStarted with an invalid session", AttemptStarted{AttemptID: sampleAttempt, SessionID: "-x"}, "/sessionId"},
 		{"AttemptStarted with an invalid attempt", AttemptStarted{AttemptID: "attempt-1"}, "/attemptId"},
 		{"AttemptAbandoned with an unknown reason", AttemptAbandoned{AttemptID: sampleAttempt, Reason: "gone"}, "/reason"},
@@ -793,6 +929,54 @@ func TestPayloadRules(t *testing.T) {
 	}
 }
 
+// The verificationStopped member of RunSuspended is encoded in the order of its struct, with the time
+// in UTC and its nanoseconds, round-trips, and a time with an offset or a repeated Phase is refused on
+// decode with the pointer of the entry.
+func TestRunSuspendedVerificationStoppedEncoding(t *testing.T) {
+	at := time.Date(2026, 11, 28, 1, 2, 3, 123456789, time.UTC)
+	payload := RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting,
+		VerificationStopped: []VerificationStop{{Revision: 2, PhaseID: samplePhase, At: at}, {Revision: 2, PhaseID: samplePhase2, At: at.Add(time.Second)}}}
+	rec := mustEncode(t, sampleEvent(payload))
+	const want = `"verificationStopped":[{"revision":2,"phaseId":"phase-01","at":"2026-11-28T01:02:03.123456789Z"},{"revision":2,"phaseId":"phase-02","at":"2026-11-28T01:02:04.123456789Z"}]`
+	if !strings.Contains(rec, want) {
+		t.Errorf("the record does not hold %s:\n%s", want, rec)
+	}
+	got, err := DecodeEvent([]byte(rec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Payload, payload) {
+		t.Errorf("payload %#v, want %#v", got.Payload, payload)
+	}
+	for _, c := range []struct{ name, from, to, ptr string }{
+		{"a time with an offset", "2026-11-28T01:02:03.123456789Z", "2026-11-28T10:02:03.123456789+09:00", "/payload/verificationStopped/0/at"},
+		{"a Phase listed twice", `"phaseId":"phase-02"`, `"phaseId":"phase-01"`, "/payload/verificationStopped/1/phaseId"},
+		{"a revision of 0", `"revision":2,"phaseId":"phase-01"`, `"revision":0,"phaseId":"phase-01"`, "/payload/verificationStopped/0/revision"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bad := strings.Replace(rec, c.from, c.to, 1)
+			if bad == rec {
+				t.Fatalf("the record has no %q", c.from)
+			}
+			_, err := DecodeEvent([]byte(bad))
+			wantIs(t, err, ErrInvalidEvent)
+			if p, ok := pointerOf(err); !ok || p != c.ptr {
+				t.Errorf("JSON Pointer %q (found %v), want %s; error: %v", p, ok, c.ptr, err)
+			}
+		})
+	}
+	t.Run("a null member", func(t *testing.T) {
+		plain := mustEncode(t, sampleEvent(RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting}))
+		bad := strings.Replace(plain, "}}", `,"verificationStopped":null}}`, 1)
+		if bad == plain {
+			t.Fatal("the record does not end with the payload")
+		}
+		if _, err := DecodeEvent([]byte(bad)); err == nil {
+			t.Error("a null verificationStopped was accepted")
+		}
+	})
+}
+
 func TestPayloadRulesAcceptEdgeCases(t *testing.T) {
 	ref := sampleRef(t, PlanPath(1))
 	diamond := []PhaseDefinition{
@@ -810,7 +994,70 @@ func TestPayloadRulesAcceptEdgeCases(t *testing.T) {
 	for i := range many {
 		many[i] = PhaseDefinition{ID: PhaseID("q" + strconv.Itoa(i)), DependsOn: []PhaseID{}}
 	}
+	evidence := func(n int, one func(name string) ArtifactRef) []ArtifactRef {
+		out := make([]ArtifactRef, n)
+		for i := range out {
+			out[i] = one("c" + strconv.Itoa(i))
+		}
+		return out
+	}
+	baseline := func(name string) ArtifactRef { return sampleRef(t, CheckEvidencePath(BaselineCheckDir(1, name))) }
+	final := func(name string) ArtifactRef { return sampleRef(t, CheckEvidencePath(FinalCheckDir(1, name))) }
+	candidate := func(name string) ArtifactRef {
+		return sampleRef(t, CheckEvidencePath(CandidateCheckDir(sampleAttempt, 1, name)))
+	}
+	candidateSetup := func(name string) ArtifactRef {
+		return sampleRef(t, CheckEvidencePath(CandidateSetupDir(sampleAttempt, 1, name)))
+	}
+	setup := func(worktree, name string) ArtifactRef {
+		return sampleRef(t, CheckEvidencePath(SetupDir(worktree, 1, name)))
+	}
+	sha256Commit := CommitID(strings.Repeat("ab", 32))
+	stopTime := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	manyStops := func(n int) []VerificationStop {
+		out := make([]VerificationStop, n)
+		for i := range out {
+			out[i] = VerificationStop{Revision: 1, PhaseID: PhaseID("q" + strconv.Itoa(i)), At: stopTime}
+		}
+		return out
+	}
 	valid := []Payload{
+		// The M1b members at their limits and in their other legal forms.
+		RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{}},
+		RunPrepared{BaseCommit: sha256Commit, Evidence: evidence(256, baseline)},
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonBaselineFailed, ResumeState: RunStateCreated, Evidence: []ArtifactRef{}},
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonNeedsUser, ResumeState: RunStateFinalVerification, Evidence: evidence(256, final)},
+		AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sha256Commit, Binding: sampleBinding(t), Input: sampleRef(t, AttemptInputPath(sampleAttempt))},
+		PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseScopeViolation, Evidence: []ArtifactRef{sampleRef(t, ScopeReportPath(sampleAttempt, 9999))}},
+		PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Detail: strings.Repeat("é", MaxTextBytes/2), Evidence: evidence(256, candidate)},
+		PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Evidence: []ArtifactRef{baseline("a")}},
+		PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: sha256Commit, Tree: TreeID(sha256Commit),
+			Evidence: append([]ArtifactRef{sampleRef(t, ScopeReportPath(sampleAttempt, 1))}, evidence(255, candidate)...)},
+		PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: sampleCandidate, Tree: sampleTree,
+			Evidence: []ArtifactRef{sampleRef(t, ScopeReportPath(sampleAttempt, 2))}},
+		// The setup of the verification worktree of the candidate is evidence beside its checks.
+		PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: sampleCandidate, Tree: sampleTree,
+			Evidence: []ArtifactRef{sampleRef(t, ScopeReportPath(sampleAttempt, 1)), candidateSetup("deps"), candidate("unit-tests")}},
+		PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Evidence: []ArtifactRef{candidateSetup("deps")}},
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting, Evidence: []ArtifactRef{candidateSetup("deps")}},
+		// A suspension that ends the verification of Phases earlier: one entry for each Phase,
+		// the same Phase in two revisions, up to 256 entries, and an empty list is the same as none.
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting,
+			VerificationStopped: []VerificationStop{{Revision: 1, PhaseID: samplePhase, At: stopTime}}},
+		RunSuspended{To: RunStateRecoveryRequired, Reason: SuspendReasonUnknownOutcome, ResumeState: RunStateExecuting, Evidence: []ArtifactRef{candidateSetup("deps")},
+			VerificationStopped: []VerificationStop{{Revision: 1, PhaseID: samplePhase, At: stopTime}, {Revision: 2, PhaseID: samplePhase, At: stopTime}, {Revision: 1, PhaseID: samplePhase2, At: stopTime}}},
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonNoProgress, ResumeState: RunStateExecuting, VerificationStopped: manyStops(256)},
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonNoProgress, ResumeState: RunStateExecuting, VerificationStopped: []VerificationStop{}},
+		// An Attempt refers to the setup evidence of its worktree: up to 256 records, in
+		// any worktree, and an empty list is the same as none.
+		AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1, PhaseID: samplePhase, BaseCommit: sampleBase, Binding: sampleBinding(t),
+			Evidence: []ArtifactRef{setup(PhaseWorktree(1, samplePhase), "deps"), setup(PhaseWorktree(1, samplePhase), "build")}},
+		AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sampleBase, Binding: sampleBinding(t), Evidence: evidence(256, func(name string) ArtifactRef { return setup(IntegrationWorktree, name) })},
+		AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sampleBase, Binding: sampleBinding(t), Evidence: []ArtifactRef{}},
+		PhaseIntegrationStarted{Revision: 1, PhaseID: samplePhase, Candidate: sampleCandidate, Expected: sampleCandidate, Target: sampleCandidate},
+		RunCompleted{IntegrationCommit: sampleHead, Evidence: evidence(256, final)},
+		FinalVerificationStarted{Commit: sha256Commit},
+
 		PlanAccepted{Revision: 1, Plan: ref, Phases: diamond},
 		PlanAccepted{Revision: 1, Plan: ref, Phases: reversed},
 		PlanAccepted{Revision: 1, Plan: ref, Phases: many},
@@ -821,10 +1068,10 @@ func TestPayloadRulesAcceptEdgeCases(t *testing.T) {
 		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonNoProgress, ResumeState: RunStateWaitingForUser},
 		RunResumed{To: RunStateRecoveryRequired},
 		PhaseSuspended{Revision: 1, PhaseID: samplePhase, To: PhaseStateRecoveryRequired, ResumeState: PhaseStateIntegrating},
-		AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator},
-		AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, Revision: 2, PhaseID: samplePhase},
-		AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner},
-		AttemptScheduled{Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleCoordinator, Revision: 3},
+		AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator},
+		AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleEvaluator, Revision: 2, PhaseID: samplePhase},
+		AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RolePlanner},
+		AttemptScheduled{BaseCommit: sampleBase, Binding: sampleBinding(t), AttemptID: sampleAttempt, Role: RoleCoordinator, Revision: 3},
 		AttemptFailed{AttemptID: sampleAttempt, Outcome: OutcomeInterrupted},
 		AttemptReconciled{AttemptID: sampleAttempt, To: AttemptStateAbandoned},
 		PhaseReconciled{Revision: 1, PhaseID: samplePhase, To: PhaseStateAccepted},
@@ -833,6 +1080,142 @@ func TestPayloadRulesAcceptEdgeCases(t *testing.T) {
 		if err := p.Validate(); err != nil {
 			t.Errorf("case %d (%T): %v", i, p, err)
 		}
+	}
+}
+
+// dropPayloadMember returns the record with the member of its payload removed.
+func dropPayloadMember(t testing.TB, rec, name string) string {
+	t.Helper()
+	var envelope map[string]any
+	if err := json.Unmarshal([]byte(rec), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	payload, ok := envelope["payload"].(map[string]any)
+	if !ok {
+		t.Fatalf("no payload object in %s", rec)
+	}
+	if _, ok := payload[name]; !ok {
+		t.Fatalf("the payload has no member %q: %s", name, rec)
+	}
+	delete(payload, name)
+	out, err := json.Marshal(envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// TestM1bPayloadMembers covers what EventSchemaVersion 3 added: every required
+// member that is absent is refused with its pointer, every optional member is
+// absent when it is unset, and lists that are required are encoded as a list.
+func TestM1bPayloadMembers(t *testing.T) {
+	byType := make(map[EventType]Payload)
+	for _, s := range samplePayloads(t) {
+		byType[s.payload.EventType()] = s.payload
+	}
+	required := []struct {
+		typ     EventType
+		members []string
+	}{
+		{EventRunPrepared, []string{"baseCommit", "evidence"}},
+		{EventAttemptScheduled, []string{"baseCommit"}},
+		{EventPhaseIntegrationQueued, []string{"attemptId", "candidate", "tree", "evidence"}},
+		{EventPhaseIntegrationStarted, []string{"candidate", "expected", "target"}},
+		{EventPhaseAccepted, []string{"integrationCommit"}},
+		{EventFinalVerificationStarted, []string{"commit"}},
+		{EventRunCompleted, []string{"integrationCommit", "evidence"}},
+	}
+	for _, tc := range required {
+		rec := mustEncode(t, sampleEvent(byType[tc.typ]))
+		for _, member := range tc.members {
+			t.Run(string(tc.typ)+" without "+member, func(t *testing.T) {
+				_, err := DecodeEvent([]byte(dropPayloadMember(t, rec, member)))
+				wantIs(t, err, ErrInvalidEvent, strictjson.ErrMissingMember)
+				if p, ok := pointerOf(err); !ok || p != "/payload/"+member {
+					t.Errorf("JSON Pointer %q (found %v), want /payload/%s; error: %v", p, ok, member, err)
+				}
+			})
+		}
+	}
+
+	// An optional member is absent when unset, and present when it is set.
+	for _, tc := range []struct {
+		name    string
+		payload Payload
+		absent  []string
+	}{
+		{"RunSuspended", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonLimitReached, ResumeState: RunStateExecuting}, []string{"evidence", "detail", "requestId", "verificationStopped"}},
+		{"PhaseRecovering", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseAttemptFailed}, []string{"evidence", "detail"}},
+		{"AttemptScheduled", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sampleBase, Binding: sampleBinding(t)}, []string{"input", "sessionId", "evidence"}},
+	} {
+		t.Run(tc.name+" with unset optional members", func(t *testing.T) {
+			rec := mustEncode(t, sampleEvent(tc.payload))
+			for _, member := range tc.absent {
+				if strings.Contains(rec, `"`+member+`"`) {
+					t.Errorf("the unset member %q is encoded: %s", member, rec)
+				}
+			}
+			got, err := DecodeEvent([]byte(rec))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Payload, tc.payload) {
+				t.Errorf("payload %#v, want %#v", got.Payload, tc.payload)
+			}
+		})
+	}
+	// A required list is a list, empty or not.
+	for _, p := range []Payload{
+		RunPrepared{BaseCommit: sampleBase},
+		RunCompleted{IntegrationCommit: sampleHead},
+	} {
+		if rec := mustEncode(t, sampleEvent(p)); !strings.Contains(rec, `"evidence":[]`) {
+			t.Errorf("%T with a nil list is not encoded with an empty one: %s", p, rec)
+		}
+	}
+	// A null list is refused.
+	rec := mustEncode(t, sampleEvent(RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{}}))
+	_, err := DecodeEvent([]byte(edit(t, rec, `"evidence":[]`, `"evidence":null`)))
+	wantIs(t, err, ErrInvalidEvent, strictjson.ErrNull)
+}
+
+// TestM1bEvidenceListsFitAnEvent: a list of 256 references with the paths of
+// the engine's own layout fits in one event record, so that the limit of 256
+// is the one that applies.
+func TestM1bEvidenceListsFitAnEvent(t *testing.T) {
+	list := func(dir func(i int) string) []ArtifactRef {
+		out := make([]ArtifactRef, 256)
+		for i := range out {
+			out[i] = sampleRef(t, CheckEvidencePath(dir(i)))
+		}
+		return out
+	}
+	name := func(i int) string { return fmt.Sprintf("%s%03d", strings.Repeat("c", 61), i) } // 64 bytes, the longest command name
+	tests := []struct {
+		name    string
+		payload Payload
+	}{
+		{"RunPrepared", RunPrepared{BaseCommit: sampleBase, Evidence: list(func(i int) string { return BaselineCheckDir(1, name(i)) })}},
+		{"RunCompleted", RunCompleted{IntegrationCommit: sampleHead, Evidence: list(func(i int) string { return FinalCheckDir(1, name(i)) })}},
+		{"PhaseRecovering", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed,
+			Evidence: list(func(i int) string { return CandidateCheckDir(sampleAttempt, 1, name(i)) })}},
+		{"PhaseRecovering with the setup of a verification worktree", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed,
+			Evidence: list(func(i int) string { return CandidateSetupDir(sampleAttempt, 1, name(i)) })}},
+		{"AttemptScheduled", AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1, PhaseID: samplePhase, SessionID: sampleSession,
+			BaseCommit: sampleBase, Binding: sampleBinding(t), Input: sampleRef(t, AttemptInputPath(sampleAttempt)),
+			Evidence: list(func(i int) string { return SetupDir(PhaseWorktree(1, samplePhase), 1, name(i)) })}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, err := EncodeEvent(sampleEvent(tc.payload))
+			if err != nil {
+				t.Fatalf("a list of 256 references with 64-byte check names: %v", err)
+			}
+			if _, err := DecodeEvent(rec); err != nil {
+				t.Errorf("DecodeEvent: %v", err)
+			}
+			t.Logf("%s: %d bytes of %d", tc.name, len(rec), MaxEventSize)
+		})
 	}
 }
 
@@ -1376,7 +1759,7 @@ func TestCompletionUsageKeepsAReportedZero(t *testing.T) {
 	_, err := DecodeEvent([]byte(edit(t, withTurn, `"turn":{`, `"turn":null,"x":{`)))
 	wantIs(t, err, ErrInvalidEvent, strictjson.ErrNull)
 	// The binding is required and cannot be null.
-	scheduled := mustEncode(t, sampleEvent(AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: sampleBinding(t)}))
+	scheduled := mustEncode(t, sampleEvent(AttemptScheduled{BaseCommit: sampleBase, AttemptID: sampleAttempt, Role: RolePlanner, Binding: sampleBinding(t)}))
 	_, err = DecodeEvent([]byte(edit(t, scheduled, `"binding":{`, `"binding":null,"x":{`)))
 	wantIs(t, err, ErrInvalidEvent, strictjson.ErrNull)
 	start := strings.Index(scheduled, `,"binding":`)
@@ -1416,7 +1799,7 @@ func TestCompletionArtifactRefsInFieldOrder(t *testing.T) {
 		}
 	}
 	binding := sampleBinding(t)
-	if got := (AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: binding}).ArtifactRefs(); !slices.Equal(got, []ArtifactRef{binding}) {
+	if got := (AttemptScheduled{BaseCommit: sampleBase, AttemptID: sampleAttempt, Role: RolePlanner, Binding: binding}).ArtifactRefs(); !slices.Equal(got, []ArtifactRef{binding}) {
 		t.Errorf("AttemptScheduled.ArtifactRefs() = %v, want the binding", got)
 	}
 }

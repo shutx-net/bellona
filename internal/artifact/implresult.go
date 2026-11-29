@@ -105,10 +105,10 @@ func (s *ResultStatus) UnmarshalText(b []byte) error {
 // "Implementation result"). It is the one typed artifact that the fake runtime
 // returns in M0.
 //
-// The contract is provisional: M1b (R-ART-07) finalizes the field types that
-// the SPEC example leaves open. "implemented" is an agent report, distinct
-// from acceptance by Bellona; the engine compares ReportedChangedFiles with
-// the actual diff.
+// The contract is final for M1b (R-ART-07): "implemented" is an agent report,
+// distinct from acceptance by Bellona. The engine compares ReportedChangedFiles
+// with the actual change set in the scope report (ScopeReport) and decides on
+// the actual diff alone.
 //
 // Every field is required. The two lists may be empty.
 type ImplementationResult struct {

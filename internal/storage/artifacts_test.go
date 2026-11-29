@@ -460,3 +460,51 @@ func TestWriteNewNeverReplacesButReplaceDoes(t *testing.T) {
 	}
 	assertNoTempFiles(t, s.Dir())
 }
+
+// Exists says whether anything is at the path, without following a link, and writes
+// nothing.
+func TestExists(t *testing.T) {
+	s := newStore(t, Options{})
+	if _, err := s.WriteArtifact("a/b/file.json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("file.json", filepath.Join(s.Dir(), "a", "b", "link.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("b", filepath.Join(s.Dir(), "a", "dirlink")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name string
+		rel  string
+		want bool
+	}{
+		{"a file", "a/b/file.json", true},
+		{"a directory", "a/b", true},
+		{"a missing entry in a directory that exists", "a/b/other.json", false},
+		{"a missing directory", "a/c", false},
+		{"below a missing directory", "x/y/z.json", false},
+		{"a link", "a/b/link.json", true},
+		{"below a link to a directory", "a/dirlink/file.json", true},
+		{"below a file", "a/b/file.json/below", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := s.Exists(c.rel)
+			if err != nil || got != c.want {
+				t.Errorf("Exists(%q) = %v, %v, want %v", c.rel, got, err, c.want)
+			}
+		})
+	}
+	if _, err := s.Exists("../outside"); !errors.Is(err, domain.ErrInvalidPath) {
+		t.Errorf("Exists of an invalid path: %v, want ErrInvalidPath", err)
+	}
+	if _, err := os.Lstat(filepath.Join(s.Dir(), "x")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("Exists created a directory: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exists("a"); !errors.Is(err, ErrStoreClosed) {
+		t.Errorf("Exists on a closed Store: %v, want ErrStoreClosed", err)
+	}
+}

@@ -17,6 +17,14 @@
 // (R-MAN-04, R-CFG-03). The engine fills them from the description that the
 // runtime gives; this package only validates and records them.
 //
+// Since M1b a Run with a repository also records the repository (its top
+// level, the frozen base commit and ref, the integration ref and the workspace
+// root) and, when the plan was written by hand, freezes the plan file as
+// definitions/plan.json next to the role definitions and refers to it. The
+// package neither reads the repository nor checks the plan: it validates the
+// shape of the record and the path of the reference, and the engine verifies
+// the frozen plan file when it opens the Run.
+//
 // On resume, CheckCompatible refuses a Run that was recorded under different
 // engine or event contracts. No migration procedure exists yet, so every
 // incompatible Run is refused. When a migration is first needed it will be a
@@ -34,6 +42,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -50,8 +59,9 @@ import (
 )
 
 // SchemaVersion is the schema version of manifest.json. Version 2 added the
-// runtimes and agents members (M1a).
-const SchemaVersion = 2
+// runtimes and agents members (M1a). Version 3 added the repository record and
+// the reference to the frozen hand-written plan (M1b).
+const SchemaVersion = 3
 
 // ErrInvalidManifest is wrapped by every error about the content of a
 // manifest that is not an incompatibility: a decode error, a validation error
@@ -82,6 +92,10 @@ const (
 	// of the Turn record, which lists the names that one launch used.
 	maxEnvironmentNames     = 1024
 	maxEnvironmentNameBytes = 256
+	// maxRepositoryPathBytes bounds the repository root and the workspace root,
+	// and maxBaseRefBytes the name of the ref that HEAD pointed to.
+	maxRepositoryPathBytes = 4096
+	maxBaseRefBytes        = 1024
 )
 
 // Versions are the contract versions that decide whether a Run can be
@@ -155,9 +169,35 @@ type AgentRecord struct {
 	CostCap bool `json:"costCap"`
 }
 
+// RepositoryRecord is what a Run records about the repository that it works on
+// (M1b). Every path is absolute and in clean form, and the workspace root lies
+// outside the working tree of the repository.
+type RepositoryRecord struct {
+	// Root is the top level of the user's working tree.
+	Root string `json:"root"`
+	// BaseCommit is the commit that the Run froze as its base (SPEC §10.2 step
+	// 1).
+	BaseCommit domain.CommitID `json:"baseCommit"`
+	// BaseRef is the ref that HEAD pointed to when the base was frozen, for
+	// example refs/heads/main. It is absent for a detached HEAD.
+	BaseRef string `json:"baseRef,omitzero"`
+	// Dirty is true when the working tree had uncommitted changes at that time,
+	// which is possible only when the configuration did not require a clean
+	// repository. It is absent otherwise.
+	Dirty bool `json:"dirty,omitzero"`
+	// IntegrationRef is the Bellona ref of the Run's line of accepted work:
+	// domain.IntegrationRef(RunID).
+	IntegrationRef string `json:"integrationRef"`
+	// WorkspaceRoot is the directory that holds the worktrees of the Run.
+	WorkspaceRoot string `json:"workspaceRoot"`
+}
+
 // Manifest is the content of manifest.json. Runtimes and Agents are lists, not
 // maps: a list is required and has one deterministic order. Both are empty for
-// a Run created by an engine without a runtime.
+// a Run created by an engine without a runtime. Repository is absent for a Run
+// that has no repository, and Plan is absent for a Run whose plan is not given
+// by hand; Plan, when present, refers to the frozen plan file at
+// domain.PlanInputPath.
 type Manifest struct {
 	SchemaVersion         int                 `json:"schemaVersion"`
 	RunID                 domain.RunID        `json:"runId"`
@@ -172,6 +212,8 @@ type Manifest struct {
 	RoleDefinitionsDigest string              `json:"roleDefinitionsDigest"`
 	Runtimes              []RuntimeRecord     `json:"runtimes"`
 	Agents                []AgentRecord       `json:"agents"`
+	Repository            RepositoryRecord    `json:"repository,omitzero"`
+	Plan                  domain.ArtifactRef  `json:"plan,omitzero"`
 }
 
 // Versions returns the contract versions that the manifest records.
@@ -205,8 +247,13 @@ func invalid(pointer, format string, args ...any) error {
 // definitions digest that agrees with the references, runtimes sorted by name
 // without duplicates with valid names, versions and environment names, and
 // agents that are either empty or one entry per role in the order of
-// domain.Roles, each naming a listed runtime. It never compares a
-// version with the version that this engine supports: that is
+// domain.Roles, each naming a listed runtime. When the repository record is set,
+// its root and workspace root are absolute and in clean form, the workspace root
+// is neither the root nor inside it, the base commit is valid, the base ref is
+// absent or starts with refs/ (valid UTF-8 of at most 1024 bytes without control
+// characters), and the integration ref is domain.IntegrationRef of the Run. When
+// the plan reference is set, it is valid and at domain.PlanInputPath. It never
+// compares a version with the version that this engine supports: that is
 // CheckCompatible. The first violation is returned as a *strictjson.Error
 // that names the member by its JSON Pointer.
 func (m Manifest) Validate() error {
@@ -263,7 +310,68 @@ func (m Manifest) Validate() error {
 	if err := validateRuntimes(m.Runtimes); err != nil {
 		return err
 	}
-	return validateAgents(m.Agents, m.Runtimes)
+	if err := validateAgents(m.Agents, m.Runtimes); err != nil {
+		return err
+	}
+	if m.Repository != (RepositoryRecord{}) {
+		if err := validateRepository(m.RunID, m.Repository); err != nil {
+			return err
+		}
+	}
+	if !m.Plan.IsZero() {
+		if err := m.Plan.Validate(); err != nil {
+			return invalid("/plan", "%v", err)
+		}
+		if m.Plan.Path != domain.PlanInputPath {
+			return invalid("/plan/path", "the plan is at %q, want %q", m.Plan.Path, domain.PlanInputPath)
+		}
+	}
+	return nil
+}
+
+// validateRepository checks the repository record of the Run id.
+func validateRepository(id domain.RunID, r RepositoryRecord) error {
+	if err := checkAbsolutePath("/repository/root", r.Root); err != nil {
+		return err
+	}
+	if err := r.BaseCommit.Validate(); err != nil {
+		return invalid("/repository/baseCommit", "%v", err)
+	}
+	switch {
+	case r.BaseRef == "":
+	case len(r.BaseRef) > maxBaseRefBytes || !utf8.ValidString(r.BaseRef) ||
+		strings.ContainsFunc(r.BaseRef, func(c rune) bool { return c < ' ' || c == 0x7f }):
+		return invalid("/repository/baseRef", "the base ref is too long (more than %d bytes), is not valid UTF-8 or contains control characters", maxBaseRefBytes)
+	case !strings.HasPrefix(r.BaseRef, "refs/"):
+		return invalid("/repository/baseRef", "%q does not start with refs/", r.BaseRef)
+	}
+	if want := domain.IntegrationRef(id); r.IntegrationRef != want {
+		return invalid("/repository/integrationRef", "the integration ref is %q, want %q", r.IntegrationRef, want)
+	}
+	if err := checkAbsolutePath("/repository/workspaceRoot", r.WorkspaceRoot); err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(r.Root, r.WorkspaceRoot); err == nil &&
+		(rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))) {
+		return invalid("/repository/workspaceRoot", "the workspace root %q is the repository root or lies inside it", r.WorkspaceRoot)
+	}
+	return nil
+}
+
+// checkAbsolutePath checks a path that the manifest records: valid UTF-8 of at
+// most 4096 bytes without a NUL byte, absolute and in clean form.
+func checkAbsolutePath(pointer, p string) error {
+	switch {
+	case p == "":
+		return invalid(pointer, "the path is empty")
+	case len(p) > maxRepositoryPathBytes || !utf8.ValidString(p) || strings.IndexByte(p, 0) >= 0:
+		return invalid(pointer, "the path is too long (more than %d bytes), is not valid UTF-8 or contains a NUL byte", maxRepositoryPathBytes)
+	case !filepath.IsAbs(p):
+		return invalid(pointer, "%q is not an absolute path", p)
+	case filepath.Clean(p) != p:
+		return invalid(pointer, "%q is not in clean form", p)
+	}
+	return nil
 }
 
 // validateRuntimes checks the list of runtime records: valid names in strictly
@@ -357,6 +465,14 @@ type BuildInput struct {
 	// Agents are the agent records: none, or one per role in the order of
 	// domain.Roles. Nil means none.
 	Agents []AgentRecord
+	// Repository is the repository record of a Run that works on a repository.
+	// Nil means none. It is validated as Manifest.Validate does.
+	Repository *RepositoryRecord
+	// Plan holds the bytes of the hand-written plan to freeze as
+	// definitions/plan.json. Nil means there is none; a non-nil plan must not be
+	// empty. The package does not interpret the bytes: the engine validates
+	// the plan before it passes it.
+	Plan []byte
 }
 
 // File is a file that the engine writes into the Run directory.
@@ -369,9 +485,10 @@ type File struct {
 // Frozen is the result of Build.
 type Frozen struct {
 	Manifest Manifest
-	// Files holds policy.json, the role definitions and, last, manifest.json,
-	// in the order in which the engine writes them: every file that the
-	// manifest refers to exists before the manifest does.
+	// Files holds policy.json, the role definitions, definitions/plan.json when
+	// there is a plan and, last, manifest.json, in the order in which the engine
+	// writes them: every file that the manifest refers to exists before the
+	// manifest does.
 	Files []File
 }
 
@@ -381,9 +498,10 @@ type Frozen struct {
 // manifest that refers to them: policy.json holds the effective configuration
 // in the indented form of strictjson.EncodeIndent; definitions/roles/<role>.md
 // holds a copy of each definition, byte for byte, in the order of
-// domain.Roles; manifest.json comes last. The result is deterministic, and
-// shares no memory with the input: the runtime and agent records are copied,
-// and an absent list becomes an empty one.
+// domain.Roles; definitions/plan.json holds the bytes of the plan as given, when
+// there is one, and the manifest refers to it; manifest.json comes last. The
+// result is deterministic, and shares no memory with the input: the runtime and
+// agent records are copied, and an absent list becomes an empty one.
 func Build(in BuildInput) (Frozen, error) {
 	if err := in.RunID.Validate(); err != nil {
 		return Frozen{}, fmt.Errorf("%w: %w", ErrInvalidManifest, err)
@@ -423,6 +541,24 @@ func Build(in BuildInput) (Frozen, error) {
 		refs = append(refs, RoleDefinitionRef{Role: d.Role, Definition: ref})
 		files = append(files, File{Path: path, Data: data})
 	}
+	var planRef domain.ArtifactRef
+	if in.Plan != nil {
+		if len(in.Plan) == 0 {
+			return Frozen{}, fmt.Errorf("%w: the plan is empty", ErrInvalidManifest)
+		}
+		plan := bytes.Clone(in.Plan)
+		if planRef, err = domain.NewArtifactRef(domain.PlanInputPath, plan); err != nil {
+			return Frozen{}, fmt.Errorf("%w: %w", ErrInvalidManifest, err)
+		}
+		files = append(files, File{Path: domain.PlanInputPath, Data: plan})
+	}
+	var repository RepositoryRecord
+	if in.Repository != nil {
+		if *in.Repository == (RepositoryRecord{}) {
+			return Frozen{}, fmt.Errorf("%w: the repository record is empty", ErrInvalidManifest)
+		}
+		repository = *in.Repository
+	}
 	m := Manifest{
 		SchemaVersion:         versions.ManifestSchema,
 		RunID:                 in.RunID,
@@ -437,6 +573,8 @@ func Build(in BuildInput) (Frozen, error) {
 		RoleDefinitionsDigest: roleDefinitionsDigest(refs),
 		Runtimes:              copyRuntimes(in.Runtimes),
 		Agents:                append([]AgentRecord{}, in.Agents...),
+		Repository:            repository,
+		Plan:                  planRef,
 	}
 	if err := m.Validate(); err != nil {
 		return Frozen{}, err

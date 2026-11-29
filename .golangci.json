@@ -145,16 +145,32 @@
             "files": [
               "${base-path}/internal/agent/**",
               "${base-path}/internal/runtime/fake/**",
+              "${base-path}/internal/runtime/planfile/**",
               "!$test"
             ],
             "deny": [
               {
                 "pkg": "os/exec$",
-                "desc": "internal/agent and internal/runtime/fake start no process"
+                "desc": "internal/agent, internal/runtime/fake and internal/runtime/planfile start no process"
               },
               {
                 "pkg": "syscall$",
-                "desc": "internal/agent and internal/runtime/fake start no process"
+                "desc": "internal/agent, internal/runtime/fake and internal/runtime/planfile start no process"
+              }
+            ]
+          },
+          "exec-only-in-process": {
+            "files": [
+              "$all",
+              "!$test",
+              "!${base-path}/internal/runtime/process/**",
+              "!${base-path}/internal/testutil/**",
+              "!${base-path}/cmd/**"
+            ],
+            "deny": [
+              {
+                "pkg": "os/exec$",
+                "desc": "only internal/runtime/process starts external commands; Git runs through internal/workspace and named commands through internal/verification"
               }
             ]
           },
@@ -298,6 +314,18 @@
               "github.com/shutx-net/bellona/internal/domain$"
             ]
           },
+          "internal/runtime/planfile": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/runtime/planfile/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/agent$",
+              "github.com/shutx-net/bellona/internal/domain$"
+            ]
+          },
           "internal/runtime/process": {
             "list-mode": "strict",
             "files": [
@@ -318,6 +346,28 @@
               "$gostd",
               "github.com/shutx-net/bellona/internal/agent$",
               "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/runtime/process$"
+            ]
+          },
+          "internal/workspace": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/workspace/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/runtime/process$"
+            ]
+          },
+          "internal/verification": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/verification/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
               "github.com/shutx-net/bellona/internal/runtime/process$"
             ]
           },
@@ -379,7 +429,9 @@
               "github.com/shutx-net/bellona/internal/projection$",
               "github.com/shutx-net/bellona/internal/storage$",
               "github.com/shutx-net/bellona/internal/strictjson$",
+              "github.com/shutx-net/bellona/internal/verification$",
               "github.com/shutx-net/bellona/internal/version$",
+              "github.com/shutx-net/bellona/internal/workspace$",
               "github.com/shutx-net/bellona/roles$"
             ]
           },
@@ -391,8 +443,14 @@
             ],
             "allow": [
               "$gostd",
+              "github.com/shutx-net/bellona/internal/agent$",
+              "github.com/shutx-net/bellona/internal/config$",
               "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/engine$",
               "github.com/shutx-net/bellona/internal/fsm$",
+              "github.com/shutx-net/bellona/internal/projection$",
+              "github.com/shutx-net/bellona/internal/runtime/claudecode$",
+              "github.com/shutx-net/bellona/internal/runtime/planfile$",
               "github.com/shutx-net/bellona/internal/version$"
             ]
           },
