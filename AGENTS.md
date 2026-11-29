@@ -35,6 +35,7 @@ nix develop --command golangci-lint config verify                    # the confi
 nix develop --command golangci-lint run ./...                        # lint; the tree must report 0 issues
 nix develop --command govulncheck ./...                              # known vulnerabilities in the code that is called; needs network access to vuln.go.dev
 nix develop --command go build ./cmd/bellona                         # writes ./bellona, which Git ignores
+nix develop --command bash -c 'd=$(mktemp -d) && go build -o "$d/bellona" ./cmd/bellona && echo "$d"'   # a binary in a fresh directory outside this checkout, to try run by hand (below)
 nix develop --command env BELLONA_REAL_CLAUDE=1 go test -run TestRealClaudeCode -v ./internal/engine/   # the real CLI: not run in CI, only the maintainer runs it
 ```
 
@@ -52,6 +53,23 @@ The last command starts the real Claude Code CLI once, through the adapter and t
 quota and writes session data under `~/.claude/projects`, so only the maintainer runs it, once, with explicit consent;
 without `BELLONA_REAL_CLAUDE=1` the test is skipped, so the other commands never start the CLI. `BELLONA_REAL_CLAUDE_PATH`
 names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` the model (haiku by default).
+
+To try `run` by hand, build the binary into a directory outside this checkout (the build command above prints it) and
+run it in a throwaway repository, never in this checkout, with a plan of your own and the opt-outs that M1b needs (it
+has no plan approval and no independent review):
+
+```sh
+d=...                                                                # the directory that the build command printed
+git init -q -b main "$d/repo"                                        # commit a bellona.json with your commands; the plan is "$d/plan.json"
+XDG_STATE_HOME="$d/state" "$d/bellona" run --plan "$d/plan.json" --repo "$d/repo" --trust-project \
+  --plan-approval=false --review none "the request"
+```
+
+`run` starts the real Claude Code CLI for the Implementer: it spends subscription quota and writes session data under
+`~/.claude/projects`, so only the maintainer does this, with explicit consent, and only in a repository that is no
+checkout of this project. The tests never do: the tests of `cmd/bellona` run the commands against the stub host
+(`internal/testutil/claudestub`) with an injected `lookPath` that returns the stub for `claude`, an environment whose
+`HOME`, `XDG_STATE_HOME` and `XDG_CONFIG_HOME` are under `t.TempDir()`, and signals that a test sends on a channel.
 
 ## Layout and dependency direction
 
@@ -80,7 +98,7 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
 | `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
 | `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, the shape of every `depguard` rule and the presence of the rules outside the matrix, the `forbidigo` settings, that the lint configuration keeps the architecture linters in force and makes `golangci-lint` report what it finds, no line directive and no build-constrained file, purity, host option literals, adapter file writes, no `os/exec` in the adapter, deletion, English comments, no `//nolint` for `depguard` or `forbidigo`); host option literals are allowed in the adapter of the first host, the test utilities and `internal/workspace` (`hostOptionExempt`: Git's long options are not an agent host's, which R-RUN-01 keeps out of the core) |
-| `cmd/bellona` | The command line; `version` only until M1b adds `run` |
+| `cmd/bellona` | The command line of M1b: `run`, `status`, `inspect`, `logs`, `resume`, `cancel` and `version`, with text output and the exit statuses 0 (Completed), 1 (error), 2 (usage), 3 (suspended) and 4 (Cancelled). It is the only package that does terminal I/O; `main` alone supplies the real streams, environment, working directory, `PATH` search (`exec.LookPath`) and signals, and they reach a command through its `deps` value, which the tests replace. It never imports `storage`, `workspace` or `verification` |
 
 Packages import only what is listed here (each also imports the standard library):
 
@@ -98,7 +116,9 @@ Packages import only what is listed here (each also imports the standard library
 - `engine` imports `agent`, `artifact`, `config`, `domain`, `fsm`, `manifest`, `projection`, `storage`,
   `strictjson`, `roles`, `verification`, `version` and `workspace`; it reaches `runtime/planfile` only through
   `Options.PlannerRuntime` (its tests may import it)
-- `cmd/bellona` imports `domain`, `fsm` and `version`
+- `cmd/bellona` imports `agent` (only to name `agent.Runtime` in the `PlannerRuntime` function that wraps
+  `planfile.New`), `config`, `domain`, `engine`, `fsm`, `manifest`, `projection`, `runtime/claudecode`,
+  `runtime/planfile` and `version`
 
 Besides the matrix, seven `depguard` rules of `.golangci.json` belong to no single package. Two are the standard-library
 rules of the whole module, `stdlib-or-module` and `no-json-v1` (Rules, below). Five more: only `internal/engine`
