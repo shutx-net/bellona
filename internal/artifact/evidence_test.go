@@ -58,7 +58,7 @@ func validEvidence(kind CheckKind) CheckEvidence {
 
 func TestEvidenceTypesFollowTheContractConvention(t *testing.T) {
 	for _, typ := range []reflect.Type{
-		reflect.TypeFor[CheckEvidence](), reflect.TypeFor[ScopeReport](),
+		reflect.TypeFor[CheckEvidence](), reflect.TypeFor[ScopeReport](), reflect.TypeFor[CommitScope](),
 		reflect.TypeFor[PlannerInput](), reflect.TypeFor[ImplementerInput](),
 	} {
 		if err := strictjson.CheckContractType(typ); err != nil {
@@ -72,6 +72,32 @@ func TestEvidenceValidForEveryKind(t *testing.T) {
 		if err := validEvidence(kind).Validate(); err != nil {
 			t.Errorf("%s: %v", kind, err)
 		}
+	}
+}
+
+// TestSetupEvidenceOfTheVerificationWorktreeValidates: a workspace setup command of
+// the verification worktree of a candidate is kind setup, with the revision and the
+// Phase of the candidate and no Attempt, and its logs lie in CandidateSetupDir.
+func TestSetupEvidenceOfTheVerificationWorktreeValidates(t *testing.T) {
+	e := validEvidence(CheckKindSetup)
+	e.Command = "deps"
+	e.Workspace = "/state/run-01/worktrees/verify/rev-0001/phase-01/0001"
+	e.Target = CheckTarget{Commit: testCommit, Revision: 1, PhaseID: "phase-01"}
+	dir := domain.CandidateSetupDir(testAttempt, 1, e.Command)
+	e.Logs = CheckLogs{
+		Stdout: LogRecord{Path: domain.CheckLogPath(dir, domain.LogStdout), Bytes: 10},
+		Stderr: LogRecord{Path: domain.CheckLogPath(dir, domain.LogStderr)},
+	}
+	if err := e.Validate(); err != nil {
+		t.Errorf("setup evidence with logs in %s: %v", dir, err)
+	}
+	// The path of its evidence record is the setup evidence that the events accept.
+	if p := domain.CheckEvidencePath(dir); !domain.IsCheckEvidencePath(p) || domain.IsReservedPath(p) {
+		t.Errorf("%q is not an artifact path of a check run", p)
+	}
+	e.Target.AttemptID = testAttempt
+	if err := e.Validate(); err == nil {
+		t.Error("a setup command with an Attempt in its target validated")
 	}
 }
 
@@ -627,6 +653,12 @@ func TestScopeReportViolation(t *testing.T) {
 		{"a path out of scope", func(r *ScopeReport) { r.OutOfScope = []string{"run.sh"} }, true},
 		{"a protected file changed without a step", func(r *ScopeReport) { r.Protected = []string{"old.go"} }, true},
 		{"a truncated change set", func(r *ScopeReport) { r.Truncated = true }, true},
+		{"a gitlink among the changes", func(r *ScopeReport) { r.Gitlinks = []string{"run.sh"} }, true},
+		{"a commit with a violation of its own", func(r *ScopeReport) {
+			r.Commits = []CommitScope{{Commit: testCommitA, OutOfScope: []string{"secret.env"}}}
+		}, true},
+		{"an empty list of gitlinks", func(r *ScopeReport) { r.Gitlinks = []string{} }, false},
+		{"an empty list of commits", func(r *ScopeReport) { r.Commits = []CommitScope{} }, false},
 		{"unreported files", func(r *ScopeReport) { r.Unreported = []string{"old.go"} }, false},
 		{"reported files that did not change", func(r *ScopeReport) { r.ReportedUnchanged = []string{"x.go"} }, false},
 		{"no changes", func(r *ScopeReport) { r.Changes = nil }, false},
@@ -645,6 +677,204 @@ func TestScopeReportViolation(t *testing.T) {
 	if !(ScopeReport{}).Violation() {
 		t.Error("the zero report has no head on the lineage: it is a violation")
 	}
+}
+
+// Two commits of base..head, apart from the base and the head of the report.
+const (
+	testCommitA domain.CommitID = "1111111111111111111111111111111111111111"
+	testCommitB domain.CommitID = "2222222222222222222222222222222222222222"
+)
+
+// A report whose members are all set: the net change set holds a gitlink, and two
+// commits have a violation of their own, one of them a violation that a later
+// commit reverted (secret.env is not among the net changes).
+func scopeReportWithCommits() ScopeReport {
+	r := validScopeReport()
+	r.Gitlinks = []string{"run.sh"}
+	r.Commits = []CommitScope{
+		{Commit: testCommitA, OutOfScope: []string{"secret.env", "zzz/notes.txt"}, Gitlinks: []string{"vendor/lib"}},
+		{Commit: testCommitB, Protected: []string{"tests/x_test.go"}},
+	}
+	return r
+}
+
+func TestScopeReportCommitsAndGitlinksRoundTrip(t *testing.T) {
+	// Both members are absent unless set.
+	data, err := strictjson.Encode(validScopeReport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "gitlinks") || strings.Contains(string(data), "commits") {
+		t.Errorf("the report without them is encoded as %s", data)
+	}
+	got, err := DecodeScopeReport(data)
+	if err != nil || got.Gitlinks != nil || got.Commits != nil {
+		t.Errorf("decoded without them: %v, gitlinks %v, commits %v", err, got.Gitlinks, got.Commits)
+	}
+
+	r := scopeReportWithCommits()
+	if err := r.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	data, err = strictjson.EncodeIndent(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = DecodeScopeReport(data)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, data)
+	}
+	if !reflect.DeepEqual(got, r) {
+		t.Errorf("round trip = %+v, want %+v", got, r)
+	}
+	// The members of a commit are present only when set.
+	compact, err := strictjson.Encode(CommitScope{Commit: testCommitA, Protected: []string{"a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"commit":"` + string(testCommitA) + `","protected":["a"]}`; string(compact) != want {
+		t.Errorf("a commit scope is encoded as %s, want %s", compact, want)
+	}
+	// The commits keep their order: it is the history order, not a sort order.
+	if got.Commits[0].Commit != testCommitA || got.Commits[1].Commit != testCommitB {
+		t.Errorf("the commits changed their order: %+v", got.Commits)
+	}
+}
+
+func TestScopeReportDecodeRejectsTheCommitMembers(t *testing.T) {
+	good, err := strictjson.Encode(scopeReportWithCommits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := string(good)
+	without, err := strictjson.Encode(validScopeReport())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := string(without)
+	with := func(old, repl string) string {
+		if !strings.Contains(valid, old) {
+			t.Fatalf("the valid report has no %q: %s", old, valid)
+		}
+		return strings.Replace(valid, old, repl, 1)
+	}
+	tests := []decodeCase{
+		{"valid", valid, nil, ""},
+		{"null gitlinks", with(`"gitlinks":["run.sh"]`, `"gitlinks":null`), strictjson.ErrNull, "/gitlinks"},
+		{"null commits", strings.TrimSuffix(plain, "}") + `,"commits":null}`, strictjson.ErrNull, "/commits"},
+		{"a commit without its commit", with(`{"commit":"`+string(testCommitA)+`",`, `{`), strictjson.ErrMissingMember, "/commits/0/commit"},
+		{"an unknown member of a commit", with(`{"commit":"`+string(testCommitA)+`",`, `{"mode":1,"commit":"`+string(testCommitA)+`",`), strictjson.ErrUnknownMember, "/commits/0/mode"},
+		{"a null list of a commit", with(`"protected":["tests/x_test.go"]`, `"protected":null`), strictjson.ErrNull, "/commits/1/protected"},
+		{"a commit without a violation", with(`"protected":["tests/x_test.go"]`, `"protected":[]`), strictjson.ErrInvalidValue, "/commits/1"},
+		{"an invalid commit", with(`"commit":"`+string(testCommitB)+`"`, `"commit":"main"`), strictjson.ErrInvalidValue, "/commits/1/commit"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := DecodeScopeReport([]byte(tt.input))
+			if tt.want == nil {
+				if err != nil {
+					t.Fatalf("DecodeScopeReport error = %v", err)
+				}
+				return
+			}
+			checkError(t, err, tt.want, tt.pointer)
+			if !reflect.DeepEqual(got, ScopeReport{}) {
+				t.Errorf("DecodeScopeReport returned a non-zero value on error: %+v", got)
+			}
+		})
+	}
+}
+
+func TestScopeReportValidateGitlinksAndCommits(t *testing.T) {
+	other := domain.CommitID(strings.Repeat("c", 40))
+	tests := []struct {
+		name    string
+		mutate  func(*ScopeReport)
+		pointer string // empty means the report stays valid
+	}{
+		{"the report with both members", func(r *ScopeReport) {}, ""},
+		{"a gitlink that did not change", func(r *ScopeReport) { r.Gitlinks = []string{"nothing"} }, "/gitlinks/0"},
+		{"gitlinks out of order", func(r *ScopeReport) { r.Gitlinks = []string{"run.sh", "old.go"} }, "/gitlinks/1"},
+		{"a repeated gitlink", func(r *ScopeReport) { r.Gitlinks = []string{"old.go", "old.go"} }, "/gitlinks/1"},
+		{"an invalid gitlink path", func(r *ScopeReport) { r.Gitlinks = []string{"/old.go"} }, "/gitlinks/0"},
+		{"several gitlinks", func(r *ScopeReport) { r.Gitlinks = []string{"internal/auth/session.go", "old.go", "run.sh"} }, ""},
+
+		{"an invalid commit", func(r *ScopeReport) { r.Commits[0].Commit = "HEAD" }, "/commits/0/commit"},
+		{"an empty commit", func(r *ScopeReport) { r.Commits[1].Commit = "" }, "/commits/1/commit"},
+		{"a commit listed twice", func(r *ScopeReport) { r.Commits[1].Commit = r.Commits[0].Commit }, "/commits/1/commit"},
+		{"a commit without any list", func(r *ScopeReport) { r.Commits[1] = CommitScope{Commit: other} }, "/commits/1"},
+		{"a commit with empty lists", func(r *ScopeReport) {
+			r.Commits[1] = CommitScope{Commit: other, OutOfScope: []string{}, Protected: []string{}, Gitlinks: []string{}}
+		}, "/commits/1"},
+		{"out-of-scope paths out of order", func(r *ScopeReport) { r.Commits[0].OutOfScope = []string{"zzz", "secret.env"} }, "/commits/0/outOfScope/1"},
+		{"a repeated out-of-scope path", func(r *ScopeReport) { r.Commits[0].OutOfScope = []string{"a", "a"} }, "/commits/0/outOfScope/1"},
+		{"an invalid out-of-scope path", func(r *ScopeReport) { r.Commits[0].OutOfScope = []string{"a/../b"} }, "/commits/0/outOfScope/0"},
+		{"an absolute protected path", func(r *ScopeReport) { r.Commits[1].Protected = []string{"/etc/passwd"} }, "/commits/1/protected/0"},
+		{"protected paths out of order", func(r *ScopeReport) { r.Commits[1].Protected = []string{"b", "a"} }, "/commits/1/protected/1"},
+		{"a path with a backslash", func(r *ScopeReport) { r.Commits[0].Gitlinks = []string{"a\\b"} }, "/commits/0/gitlinks/0"},
+		{"gitlinks out of order", func(r *ScopeReport) { r.Commits[0].Gitlinks = []string{"b", "a"} }, "/commits/0/gitlinks/1"},
+
+		// A commit names what its own change touched: those paths need not be changed
+		// paths of the net change set (a later commit may have reverted them), and may
+		// even be paths that the net change set holds.
+		{"paths of a commit outside the net change set", func(r *ScopeReport) { r.Commits[0].OutOfScope = []string{"never/changed.txt"} }, ""},
+		{"paths of a commit inside the net change set", func(r *ScopeReport) { r.Commits[1].Protected = []string{"old.go"} }, ""},
+		{"commits without a violation in the net change set", func(r *ScopeReport) {
+			r.Changes, r.OutOfScope, r.Protected, r.Unreported, r.Gitlinks = nil, nil, nil, nil, nil
+		}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := scopeReportWithCommits()
+			tt.mutate(&r)
+			err := r.Validate()
+			if tt.pointer == "" {
+				if err != nil {
+					t.Fatalf("Validate = %v, want nil", err)
+				}
+				return
+			}
+			checkError(t, err, strictjson.ErrInvalidValue, tt.pointer)
+		})
+	}
+}
+
+func TestScopeReportCommitBounds(t *testing.T) {
+	commits := func(n int) []CommitScope {
+		out := make([]CommitScope, n)
+		for i := range out {
+			out[i] = CommitScope{Commit: domain.CommitID(fmt.Sprintf("%040x", i+1)), OutOfScope: []string{"x"}}
+		}
+		return out
+	}
+	if MaxScopeReportCommits != 1024 {
+		t.Errorf("MaxScopeReportCommits = %d, want 1024", MaxScopeReportCommits)
+	}
+	r := validScopeReport()
+	r.Commits = commits(MaxScopeReportCommits)
+	if err := r.Validate(); err != nil {
+		t.Fatalf("a report with %d commits: %v", MaxScopeReportCommits, err)
+	}
+	r.Commits = commits(MaxScopeReportCommits + 1)
+	checkError(t, r.Validate(), strictjson.ErrInvalidValue, "/commits")
+
+	// The paths of all the commits together are bounded like the net change set.
+	paths := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("f/%06d.go", i)
+		}
+		return out
+	}
+	r = validScopeReport()
+	r.Commits = []CommitScope{
+		{Commit: domain.CommitID(fmt.Sprintf("%040x", 1)), OutOfScope: paths(MaxScopeReportChanges / 2), Protected: paths(MaxScopeReportChanges / 2)},
+	}
+	if err := r.Validate(); err != nil {
+		t.Fatalf("a report with %d paths in its commits: %v", MaxScopeReportChanges, err)
+	}
+	r.Commits = append(r.Commits, CommitScope{Commit: domain.CommitID(fmt.Sprintf("%040x", 2)), Gitlinks: []string{"one-too-many"}})
+	checkError(t, r.Validate(), strictjson.ErrInvalidValue, "/commits/1")
 }
 
 func TestScopeReportChangeStatusText(t *testing.T) {

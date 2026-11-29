@@ -18,22 +18,73 @@
 //     event of hookEvents, then the subcommand. Repository hooks and signing
 //     would make Bellona's internal commits depend on the hooks and the keys of
 //     the user's repository (R-INT-04); core.fsmonitor and the automatic
-//     maintenance would start processes that outlive the supervision. A Git that
-//     has configuration-based hooks (hook.<name>.event and hook.<name>.command)
-//     ignores core.hooksPath for them, so they are switched off per event;
-//     an older Git does not know the keys and ignores them. commit-tree also gets
-//     --no-gpg-sign, because it does not read commit.gpgSign (checked on Git 2.43
-//     and 2.56).
+//     maintenance would start processes that outlive the supervision. commit-tree
+//     also gets --no-gpg-sign, because it does not read commit.gpgSign (checked on
+//     Git 2.43 and 2.56).
+//   - Configuration-based hooks (hook.<name>.event and hook.<name>.command, Git
+//     2.54 and later) ignore core.hooksPath. Git 2.55 added the event switch
+//     hook.<event>.enabled, which switches off every hook of an event, but Git 2.54
+//     honours only hook.<name>.enabled, which switches off one hook. So before
+//     every Git command the package reads the hook names that the effective
+//     configuration of the command's directory defines (git config --null
+//     --name-only --get-regexp over the keys hook.<name>.<variable>, run with the
+//     six standing settings above: no definition is not an error, and a Git that
+//     has no configuration-based hooks lists none) and the command runs with
+//     hook.<name>.enabled=false for each of them. Those settings travel in
+//     GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>, not in -c
+//     arguments, because a -c argument splits at the first '=' and a hook name may
+//     hold any byte that Git allows in a subsection name, '=' included. The event
+//     switches stay for the Gits that honour them. This was verified on Git
+//     2.54.0, 2.55.0 and 2.56.0 with a hook for every event of githooks(5)
+//     (TestNoHookRunsAndNoSigningIsNeeded, which also runs once for each directory
+//     that BELLONA_TEST_GIT_DIRS lists); on Git 2.43 configuration-based hooks do
+//     not exist. A hook that is defined between the read and the command is not
+//     seen: the window is the time between two processes of one call.
 //   - The environment is Options.Env without every GIT_* variable except
 //     GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM and
 //     GIT_EXEC_PATH, so that a variable such as GIT_DIR, GIT_INDEX_FILE,
 //     GIT_AUTHOR_NAME or GIT_CONFIG_COUNT of the caller's process cannot
 //     redirect Git, and without LC_ALL. It then holds GIT_TERMINAL_PROMPT=0,
 //     LC_ALL=C and the identity Bellona <bellona@localhost> as author and
-//     committer, and the variables that one operation sets itself (the private
-//     index file, the commit dates, GIT_OPTIONAL_LOCKS=0 for read-only status).
-//     The user's global configuration still applies otherwise, for example the
-//     ignore rules.
+//     committer, the hook switches above, and the variables that one operation
+//     sets itself (the private index file, the commit dates, GIT_OPTIONAL_LOCKS=0
+//     for read-only status). The user's global configuration still applies
+//     otherwise, for example the ignore rules.
+//
+// # Filters
+//
+// Bellona does not disable filter drivers. The clean, smudge and process filters
+// that the user's or the repository's configuration defines run during worktree
+// add (smudge), add -A (clean) and hash-object (clean), and a worktree's own
+// .gitattributes can select them for a path. A repository that uses Git LFS or a
+// similar filter needs them for a correct checkout and a correct snapshot, so
+// switching them off would make the candidate differ from what the user's own Git
+// would record. They are the user's or the repository's configuration, as the
+// ignore rules are, and unlike hooks they are not events that Bellona's own
+// commits and ref updates could depend on. A filter driver is a program that the
+// configuration names, so this package cannot make a repository whose own
+// configuration is hostile safe; the hook switches and the signing settings are
+// what R-INT-04 asks for.
+//
+// # Checkouts and submodules
+//
+// A worktree is always a full checkout, whatever the user's checkout looks like:
+// worktree add and the commands of ChangeSet that read or fill the private index
+// run with core.sparseCheckout=false and core.sparseCheckoutCone=false, because
+// Git copies the sparse-checkout settings of the user's checkout into a new
+// worktree, and a path outside the cone would then be invisible to the change set
+// while the checks see it (R-VER-01, R-VER-07). Status and Inspect run without
+// these settings: they describe the worktree as it is, and Inspect describes the
+// user's own checkout.
+//
+// Every diff and status passes --ignore-submodules=none, so that diff.ignoreSubmodules
+// and the ignore setting of .gitmodules cannot hide a moved gitlink. Git 2.54 and
+// later also make git add -A skip a submodule whose .gitmodules entry says
+// ignore = all, so ChangeSet stages such a gitlink explicitly afterwards and fails
+// when one is still left out. A change that has the mode 160000 on either side (a
+// submodule, or a repository that the Implementer created inside the worktree,
+// which git add -A records as a gitlink without its content) has Change.Gitlink
+// set, so that the caller can refuse it (R-ART-06).
 //
 // # Worktrees
 //
@@ -56,6 +107,17 @@
 // never deleted or moved back by this package. UpdateRef is a compare-and-swap
 // and a ref name is never followed through a symbolic ref.
 //
+// # Reading what the Implementer left
+//
+// CommitChanges lists the changes of every commit of a range against its first
+// parent, so that a commit that a later one undoes is seen, and CheckWorktree
+// verifies that a directory is a worktree of the repository (and not one that a
+// rewritten .git file turned into another repository's or the user's own) before
+// anything is read from it. Preservation tells, without writing anything, whether
+// the commits of a worktree are reachable from a Bellona ref and which of its
+// changed paths hold content that a given candidate commit does not hold, so that
+// work that nothing keeps can be told from work that is kept.
+//
 // # Commits
 //
 // Commit arguments are 40 or 64 lowercase hexadecimal digits (the object names
@@ -70,6 +132,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -189,8 +252,12 @@ var (
 	// repository where a commit is required.
 	ErrInvalidObject = errors.New("workspace: invalid object name")
 	// ErrNotDescendant is matched by Snapshot for a change set whose HEAD does not
-	// descend from its base commit.
+	// descend from its base commit, and by CommitChanges for a head that does not
+	// descend from its base.
 	ErrNotDescendant = errors.New("workspace: HEAD does not descend from the base commit")
+	// ErrTooManyCommits is matched by CommitChanges when base..head holds more
+	// commits than the limit that the caller gave.
+	ErrTooManyCommits = errors.New("workspace: too many commits")
 )
 
 // Git runs Git for one Bellona process. It is safe for concurrent use; two
@@ -278,15 +345,31 @@ func (g *Git) environ(extra []string) []string {
 	return out
 }
 
-// arguments returns the argument list of one invocation without argv[0].
-func arguments(dir string, sub []string) []string {
-	args := make([]string, 0, 2+2*(len(neutralisation)+len(hookEvents))+len(sub))
+// fullCheckout are the settings that make a command see every path of the
+// commit, whatever sparse checkout the user has set up (see the package comment).
+var fullCheckout = []string{"core.sparseCheckout=false", "core.sparseCheckoutCone=false"}
+
+// standingArguments returns the start of every command line: -C <dir> and the
+// settings of neutralisation.
+func standingArguments(dir string, room int) []string {
+	args := make([]string, 0, 2+2*len(neutralisation)+room)
 	args = append(args, "-C", dir)
 	for _, c := range neutralisation {
 		args = append(args, "-c", c)
 	}
+	return args
+}
+
+// arguments returns the argument list of one invocation without argv[0]: the
+// standing arguments, the event switches of hookEvents, then config (more
+// -c settings) and the subcommand.
+func arguments(dir string, config, sub []string) []string {
+	args := standingArguments(dir, 2*(len(hookEvents)+len(config))+len(sub))
 	for _, ev := range hookEvents {
 		args = append(args, "-c", "hook."+ev+".enabled=false")
+	}
+	for _, c := range config {
+		args = append(args, "-c", c)
 	}
 	return append(args, sub...)
 }
@@ -329,15 +412,100 @@ func exitCode(err error) (int, bool) {
 	return 0, false
 }
 
+// invocation describes one command that the package runs.
+type invocation struct {
+	dir string
+	// config are -c settings after the standing ones.
+	config []string
+	// env is added to the environment (see Git.environ).
+	env []string
+	// stdin is written to the command's standard input.
+	stdin []byte
+}
+
 // run starts Git in dir with the subcommand and its arguments, waits for it and
 // returns its standard output. extra is added to the environment. A cancelled
 // context stops the process in stages and ends the call with the context's
 // error, unless the process had already ended successfully.
 func (g *Git) run(ctx context.Context, dir string, extra []string, sub ...string) ([]byte, error) {
+	return g.do(ctx, invocation{dir: dir, env: extra}, sub...)
+}
+
+// do runs one invocation. Before the command it reads the hook names that the
+// configuration of the directory defines, and the command runs with each of
+// them disabled (the package comment says why and how).
+func (g *Git) do(ctx context.Context, inv invocation, sub ...string) ([]byte, error) {
 	name := subcommandName(sub)
-	if !filepath.IsAbs(dir) {
-		return nil, fmt.Errorf("workspace: git %s: the directory %q is not absolute", name, dir)
+	if !filepath.IsAbs(inv.dir) {
+		return nil, fmt.Errorf("workspace: git %s: the directory %q is not absolute", name, inv.dir)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("workspace: git %s: %w", name, err)
+	}
+	hooks, err := g.configuredHooks(ctx, inv.dir, name)
+	if err != nil {
+		return nil, err
+	}
+	env := slices.Concat(inv.env, hookSwitches(hooks))
+	return g.start(ctx, name, arguments(inv.dir, inv.config, sub), g.environ(env), inv.stdin)
+}
+
+// configuredHooks returns the names of the hooks that the effective configuration
+// of dir defines, sorted and without duplicates: the <name> of every key
+// hook.<name>.<variable>. A key with no <name> (hook.<variable>) is no hook. The
+// read runs with the standing settings of every command and without the event
+// switches, which would show up in its own output. Git exits with status 1 when
+// nothing matches, which is not an error; every other failure is, and it matches
+// ErrGit like the command's own. command names the subcommand that the read is for.
+func (g *Git) configuredHooks(ctx context.Context, dir, command string) ([]string, error) {
+	args := append(standingArguments(dir, 5), "config", "--null", "--name-only", "--get-regexp", `^hook\.`)
+	out, err := g.start(ctx, "config", args, g.environ(nil), nil)
+	if err != nil {
+		if code, ok := exitCode(err); ok && code == 1 {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("workspace: git %s: list the configured hooks: %w", command, err)
+	}
+	seen := map[string]bool{}
+	var names []string
+	for key := range strings.SplitSeq(string(out), "\x00") {
+		rest, ok := strings.CutPrefix(key, "hook.")
+		if !ok {
+			continue
+		}
+		// The variable is what follows the last dot; a subsection name, which is the
+		// hook's name, may hold dots itself.
+		i := strings.LastIndexByte(rest, '.')
+		if i <= 0 {
+			continue
+		}
+		if name := rest[:i]; !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+// hookSwitches returns the environment entries that disable the named hooks:
+// GIT_CONFIG_COUNT and a GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n> pair for each.
+func hookSwitches(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	env := make([]string, 0, 1+2*len(names))
+	env = append(env, "GIT_CONFIG_COUNT="+strconv.Itoa(len(names)))
+	for i, name := range names {
+		n := strconv.Itoa(i)
+		env = append(env, "GIT_CONFIG_KEY_"+n+"=hook."+name+".enabled", "GIT_CONFIG_VALUE_"+n+"=false")
+	}
+	return env
+}
+
+// start runs one Git process with the arguments and the environment as they
+// are and returns its standard output. name is the subcommand, for messages.
+func (g *Git) start(ctx context.Context, name string, args, env []string, stdin []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("workspace: git %s: %w", name, err)
 	}
@@ -345,8 +513,9 @@ func (g *Git) run(ctx context.Context, dir string, extra []string, sub ...string
 	stderr := &tailBuffer{max: stderrKeep}
 	p, err := process.Start(process.Spec{
 		Path:   g.path,
-		Args:   arguments(dir, sub),
-		Env:    g.environ(extra),
+		Args:   args,
+		Env:    env,
+		Stdin:  stdin,
 		Stdout: stdout,
 		Stderr: stderr,
 		Grace:  g.grace,

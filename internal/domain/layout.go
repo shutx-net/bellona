@@ -17,8 +17,11 @@ import (
 // artifacts are immutable: a rerun after a resume, or after a job that Close
 // cancelled, never collides with the files of an earlier run. The engine picks
 // the smallest free number. Below the run number of an Attempt lie the scope
-// report (scope.json) and the directory checks/, which holds one directory per
-// check, so that no command name can collide with the scope report.
+// report (scope.json), the directory checks/, which holds one directory per
+// check, and the directory setup/, which holds one directory per workspace setup
+// command of the verification worktree in which the checks ran, so that no
+// command name can collide with the scope report or with the other kind of
+// command.
 const (
 	TaskPath       = "task.json"
 	ManifestPath   = "manifest.json"
@@ -67,6 +70,19 @@ const (
 // for each dispatch of the Phase (RoundWorktree).
 func PhaseWorktree(revision int, id PhaseID) string {
 	return fmt.Sprintf("rev-%04d/%s", revision, id)
+}
+
+// VerifyWorktree returns the name of the directories that hold the verification
+// rounds of the candidate of one Phase of a plan revision:
+// verify/rev-<revision, four digits>/<phase-id>. The checks of a candidate run in
+// a fresh worktree at the candidate commit, never in the worktree of the
+// Implementer, which the agent, an earlier round or a check may have changed
+// after the snapshot. Like the other names it is the directory that holds the
+// rounds (RoundWorktree), one for each verification round of the Phase, so that a
+// round never runs over the files that an earlier round left. Its setup evidence
+// lies in the evidence directory of the Attempt (CandidateSetupDir).
+func VerifyWorktree(revision int, id PhaseID) string {
+	return fmt.Sprintf("verify/rev-%04d/%s", revision, id)
 }
 
 // RoundWorktree returns the path, relative to the workspace root, of one round of
@@ -197,8 +213,12 @@ const maxRunNumber = 9999
 // candidateChecksDir is the directory, below the run number of an Attempt's
 // evidence, that holds one directory per check. It keeps the checks apart from
 // scope.json, so that a command with any valid name (scope.json is one) has a
-// path of its own.
-const candidateChecksDir = "checks"
+// path of its own. candidateSetupDir does the same for the workspace setup
+// commands of the verification worktree, and keeps them apart from the checks.
+const (
+	candidateChecksDir = "checks"
+	candidateSetupDir  = "setup"
+)
 
 // ScopeReportPath returns the path of the scope report of the run-th scope
 // inspection of an Attempt:
@@ -230,6 +250,17 @@ func IsScopeReportPath(id AttemptID, p string) bool {
 // report of the same run (ScopeReportPath), whatever the name is.
 func CandidateCheckDir(id AttemptID, run int, check string) string {
 	return fmt.Sprintf("%s/evidence/%04d/%s/%s", AttemptDir(id), run, candidateChecksDir, check)
+}
+
+// CandidateSetupDir returns the directory of the run-th run of a workspace setup
+// command in the verification worktree of the candidate of an Attempt:
+// attempts/<attempt-id>/evidence/<run, four digits>/setup/<command>. It lies
+// beside the checks (CandidateCheckDir) of the same run, in the evidence
+// directory of the Attempt, because the verification worktree (VerifyWorktree)
+// belongs to the candidate and not to the Run. The run number is the one of the
+// scope inspection and the checks of the same verification round.
+func CandidateSetupDir(id AttemptID, run int, command string) string {
+	return fmt.Sprintf("%s/evidence/%04d/%s/%s", AttemptDir(id), run, candidateSetupDir, command)
 }
 
 // BaselineCheckDir returns the directory of the run-th run of a baseline check:
@@ -274,7 +305,8 @@ func CheckLogPath(dir string, name LogName) string {
 // checkFile returns the last segment of p when p names a file in the directory
 // of one run of a command: a path with at least one directory segment below
 // verification/, or at least one directory segment below
-// attempts/<segment>/evidence/<segment>/checks/, and no empty segment. Only the
+// attempts/<segment>/evidence/<segment>/checks/ or
+// attempts/<segment>/evidence/<segment>/setup/, and no empty segment. Only the
 // shape is checked, like IsTurnLogPath, so that a path that merely resembles one
 // is reserved as well. Neither the evidence directory of an Attempt itself
 // (attempts/<segment>/evidence/<file>) nor the scope report
@@ -288,7 +320,7 @@ func checkFile(p string) (name string, ok bool) {
 	}
 	switch {
 	case parts[0] == VerificationDir && len(parts) >= 3:
-	case parts[0] == "attempts" && len(parts) >= 7 && parts[2] == "evidence" && parts[4] == candidateChecksDir:
+	case parts[0] == "attempts" && len(parts) >= 7 && parts[2] == "evidence" && (parts[4] == candidateChecksDir || parts[4] == candidateSetupDir):
 	default:
 		return "", false
 	}
@@ -297,8 +329,8 @@ func checkFile(p string) (name string, ok bool) {
 
 // IsCheckEvidencePath reports whether p names the evidence record of one run of
 // a command: its last segment is evidence.json, and it lies under verification/
-// or under attempts/<segment>/evidence/<segment>/checks/. Only the shape is
-// checked.
+// or under attempts/<segment>/evidence/<segment>/checks/ or .../setup/. Only the
+// shape is checked.
 func IsCheckEvidencePath(p string) bool {
 	name, ok := checkFile(p)
 	return ok && name == CheckEvidenceName
@@ -306,9 +338,10 @@ func IsCheckEvidencePath(p string) bool {
 
 // IsCheckLogPath reports whether p names a log of one run of a command: its last
 // segment is stdout.log or stderr.log, and it lies under verification/ or under
-// attempts/<segment>/evidence/<segment>/checks/. Only the shape is checked. These
-// logs are reserved like the Turn logs: the engine fills them while the command
-// runs, so no event refers to them and storage never finalizes an artifact there.
+// attempts/<segment>/evidence/<segment>/checks/ or .../setup/. Only the shape is
+// checked. These logs are reserved like the Turn logs: the engine fills them
+// while the command runs, so no event refers to them and storage never finalizes
+// an artifact there.
 func IsCheckLogPath(p string) bool {
 	name, ok := checkFile(p)
 	return ok && (LogName(name) == LogStdout || LogName(name) == LogStderr)

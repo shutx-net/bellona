@@ -104,7 +104,7 @@ func (w *world) deps(stdout, stderr io.Writer) deps {
 		environ:  func() []string { return slices.Clone(w.env) },
 		getwd:    func() (string, error) { return w.cwd, nil },
 		lookPath: w.lookPath,
-		notify:   func() (<-chan os.Signal, func()) { return w.signals, func() {} },
+		notify:   func(...os.Signal) (<-chan os.Signal, func()) { return w.signals, func() {} },
 	}
 }
 

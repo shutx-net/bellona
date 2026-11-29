@@ -12,11 +12,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/shutx-net/bellona/internal/agent"
 	"github.com/shutx-net/bellona/internal/config"
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/engine"
+	"github.com/shutx-net/bellona/internal/projection"
 	"github.com/shutx-net/bellona/internal/runtime/claudecode"
 	"github.com/shutx-net/bellona/internal/runtime/planfile"
 )
@@ -122,8 +124,8 @@ func cmdRun(args []string, d deps) int {
 	})
 	if err != nil {
 		fail(d, err)
-		if errors.Is(err, engine.ErrNotAvailable) {
-			note(d, "hint: this milestone has no plan approval and no independent review; opt out for this Run with --plan-approval=false and --review none, or set execution.requirePlanApproval and verification.independentReview in a configuration file")
+		if hint := notAvailableHint(err, cfg); hint != "" {
+			note(d, "hint: %s", hint)
 		}
 		return exitError
 	}
@@ -183,8 +185,9 @@ func cmdResume(args []string, d deps) int {
 	if err != nil {
 		return failf(d, "open run %s: %w", id, err)
 	}
-	if rep.RecoveredTail != nil {
-		note(d, "the journal ended with an incomplete record, which was cut off and kept under logs/")
+	if t := rep.RecoveredTail; t != nil {
+		note(d, "the journal of run %s ended with an incomplete record (%d bytes at offset %d), which was cut off; its bytes are kept under logs/ in the Run directory, as %s, and bellona logs does not list them (it lists the Turn and command logs only)",
+			id, t.Length, t.Offset, t.PreservedAs)
 	}
 	if rep.SnapshotRebuilt {
 		note(d, "state.json was %s and was written again from the journal", rep.SnapshotIssue)
@@ -196,54 +199,120 @@ func cmdResume(args []string, d deps) int {
 	return report(d, eng, id, runErr, closeErr)
 }
 
+// runner is the part of engine.Run that drive uses. A test puts a Run behind it
+// that ends Execute with an error while an Attempt still runs, which the real Run
+// does not do on request.
+type runner interface {
+	Resume(ctx context.Context) error
+	Execute(ctx context.Context) (projection.State, error)
+	Cancel(ctx context.Context) error
+	Close(ctx context.Context) error
+}
+
+// errWaitAbandoned is part of the error that drive returns for Close when a signal
+// ended the wait for the Attempts that were still running (see drive).
+var errWaitAbandoned = errors.New("stopped waiting for the running Attempts to end")
+
 // drive executes the Run until it is settled and then closes it. With resume it
 // first commits RunResumed (a Blocked Run continues from the state that its
-// suspension recorded). A SIGINT or SIGTERM cancels the Run through Run.Cancel:
-// the running Attempts are stopped in stages, and Execute returns once the Run is
-// Cancelled. It returns the error that ended the execution, nil when the Run
-// settled, and the error of Close, which releases the Run lock.
-func drive(d deps, run *engine.Run, resume bool) (runErr, closeErr error) {
+// suspension recorded). A signal that cancels a Run (cancelSignals) cancels it
+// through Run.Cancel: the running Attempts are stopped in stages, and Execute
+// returns once the Run is Cancelled. It returns the error that ended the
+// execution, nil when the Run settled, and the error of Close, which releases the
+// Run lock.
+//
+// The signals are watched until Close has returned, because Close can take long:
+// Execute can end with an error of the driver while Attempts still run, and Close
+// waits for them, up to their time limit. A Run that is closing cannot be
+// cancelled any more (Run.Cancel returns engine.ErrClosed), so a signal that
+// arrives then is answered in two steps. The first says so and that the Attempts
+// are waited for; the second gives up the wait: it ends the context of Close, the
+// engine stops its workers at once and the lock is released, and the Attempts that
+// had not ended stay Scheduled or Running in the journal, which a later Open
+// reports as uncertain (closeErr then wraps errWaitAbandoned). Giving up is the
+// second step, not the first, because the Attempts that are waited for commit
+// their outcomes and leave a Run that resume can continue, while an Attempt whose
+// outcome is unknown makes the Run need the reconciliation of M3.
+func drive(d deps, run runner, resume bool) (runErr, closeErr error) {
 	ctx := context.Background()
-	signals, stop := d.notify()
-	defer stop()
-	quit := make(chan struct{})
+	signals, stop := d.notify(cancelSignals(d.hupIgnored)...)
+	// closeCtx bounds the wait of Close; abandon ends it.
+	closeCtx, abandon := context.WithCancel(ctx)
+	defer abandon()
+	closed := make(chan struct{}) // closed when Close has returned
+	quit := make(chan struct{})   // closed when the watcher is not needed any more
+	refused := make(chan struct{}, 1)
+	var gaveUp atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		cancelling := false
+		const (
+			idle       = iota // no signal yet
+			cancelling        // Run.Cancel was called
+			closing           // Run.Cancel was refused: the Run is closing, and Close waits for Attempts
+			abandoned         // the wait of Close was given up
+		)
+		state := idle
 		for {
 			select {
 			case s := <-signals:
-				if cancelling {
+				switch state {
+				case idle:
+					state = cancelling
+					note(d, "received %v: cancelling the Run; the agents are stopped in stages", s)
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						err := run.Cancel(ctx)
+						switch {
+						case err == nil:
+						case errors.Is(err, engine.ErrClosed):
+							// Close has been asked for, or has returned already, in which
+							// case there is nothing left to say.
+							select {
+							case <-closed:
+							default:
+								refused <- struct{}{}
+							}
+						default:
+							note(d, "the Run was not cancelled: %v", err)
+						}
+					}()
+				case cancelling:
 					note(d, "received %v again; the Run is already being cancelled, and the agents are stopped in stages", s)
-					continue
+				case closing:
+					state = abandoned
+					gaveUp.Store(true)
+					note(d, "received %v again: not waiting any longer for the running Attempts; their outcome stays unknown", s)
+					abandon()
+				default:
+					note(d, "received %v again; the wait for the running Attempts was given up already", s)
 				}
-				cancelling = true
-				note(d, "received %v: cancelling the Run; the agents are stopped in stages", s)
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					if err := run.Cancel(ctx); err != nil {
-						note(d, "the Run was not cancelled: %v", err)
-					}
-				}()
+			case <-refused:
+				state = closing
+				note(d, "the Run is closing, and a Run that is closing cannot be cancelled: the Attempts that still run are waited for, up to their time limit. Send the signal again to stop waiting for them; their outcome is then unknown, and the Run needs the reconciliation that M3 brings")
 			case <-quit:
 				return
 			}
 		}
 	}()
 	runErr = executeRun(ctx, run, resume)
+	closeErr = run.Close(closeCtx)
+	if gaveUp.Load() && errors.Is(closeErr, context.Canceled) {
+		closeErr = fmt.Errorf("%w: %w", errWaitAbandoned, closeErr)
+	}
+	close(closed)
+	stop()
 	close(quit)
-	// A Cancel that is still waiting returns when the loop ends, which Close
-	// waits for, so the group is joined after Close.
-	closeErr = run.Close(ctx)
+	// A Cancel that is still waiting returns when the loop ends, which Close waited
+	// for, so the group is joined here.
 	wg.Wait()
 	return runErr, closeErr
 }
 
 // executeRun is the part of drive that talks to the Run.
-func executeRun(ctx context.Context, run *engine.Run, resume bool) error {
+func executeRun(ctx context.Context, run runner, resume bool) error {
 	if resume {
 		if err := run.Resume(ctx); err != nil {
 			return err
@@ -268,7 +337,11 @@ func report(d deps, eng *engine.Engine, id domain.RunID, runErr, closeErr error)
 	}
 	if closeErr != nil {
 		status = exitError
-		note(d, "releasing run %s failed: %v", id, closeErr)
+		if errors.Is(closeErr, errWaitAbandoned) {
+			note(d, "run %s was closed without waiting for its running Attempts to end; their outcome is unknown, and the Run needs the reconciliation that M3 brings (resume suspends it as RecoveryRequired)", id)
+		} else {
+			note(d, "releasing run %s failed: %v", id, closeErr)
+		}
 	}
 	view, err := eng.Read(context.Background(), id)
 	if err != nil {
@@ -304,6 +377,56 @@ func exitForState(s domain.RunState) int {
 		return exitCancelled
 	}
 	return exitError
+}
+
+// notAvailableHint says how to opt out of what M1b cannot honour, for an error that
+// the engine refused with engine.ErrNotAvailable, and names only the settings that
+// the effective configuration cfg has. Its conditions are those of the engine's
+// gates (checkAvailable in internal/engine): the plan approval is required (true,
+// or unset, which is the default), the independent review is not "none", the
+// strategy is not "phased", and the effort of the Implementer is decided by the
+// Planner. The gate for the effort of the Planner is not a condition here: the
+// engine exempts a Planner that a hand-written plan serves, and run always has
+// one. It returns "" for any other error, and for a refusal that none of these
+// explains, so that no hint is better than a wrong one.
+func notAvailableHint(err error, cfg config.Config) string {
+	if !errors.Is(err, engine.ErrNotAvailable) {
+		return ""
+	}
+	var flags, settings []string
+	if a := cfg.Execution.RequirePlanApproval; a == nil || *a {
+		flags = append(flags, "--plan-approval=false")
+		settings = append(settings, "execution.requirePlanApproval to false")
+	}
+	if cfg.Verification.IndependentReview != "none" {
+		flags = append(flags, "--review none")
+		settings = append(settings, `verification.independentReview to "none"`)
+	}
+	if cfg.Execution.Strategy != "phased" {
+		flags = append(flags, "--strategy phased")
+		settings = append(settings, `execution.strategy to "phased"`)
+	}
+	var parts []string
+	if len(flags) > 0 {
+		parts = append(parts, fmt.Sprintf("opt out for this Run with %s, or set %s in a configuration file",
+			joinAnd(flags), joinAnd(settings)))
+	}
+	if a := cfg.Agents.Implementer; a != nil && a.Effort != nil && a.Effort.DecidedBy == string(domain.RolePlanner) {
+		parts = append(parts, "give agents.implementer.effort a fixed effort in a configuration file (no flag sets it)")
+	}
+	return strings.Join(parts, "; ")
+}
+
+// joinAnd joins items as "a", "a and b" or "a, b and c".
+func joinAnd(items []string) string {
+	switch n := len(items); n {
+	case 0:
+		return ""
+	case 1:
+		return items[0]
+	default:
+		return strings.Join(items[:n-1], ", ") + " and " + items[n-1]
+	}
 }
 
 // checkTopLevel compares the repository top level that the command used to find

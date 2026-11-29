@@ -79,11 +79,23 @@ func invalid(format string, args ...any) error {
 //     that is the target of the intent, while the integration head is still the
 //     expected commit; it then moves the head and records the integration, so
 //     the head only moves forward through a recorded intent (R-INT-10);
-//   - FinalVerificationStarted and RunCompleted name the integration head.
+//   - FinalVerificationStarted and RunCompleted name the integration head;
+//   - FinalVerificationStarted also enforces the condition of row run-11 and
+//     invariant 7 (R-FSM-05): every Phase of the current revision is Accepted or
+//     Superseded, no Attempt is Scheduled, Running, WaitingForUser or Unknown, and
+//     no Phase is Integrating. The driver of the engine keeps the same rule, but
+//     the reducer does not trust it: a journal that breaks the rule is refused on
+//     replay, and a Run never reaches Completed without its Phases accepted.
 //
 // The verification intervals of the projection follow the machines: a Phase
 // that enters Verifying opens one and a Phase that leaves it closes it, and the
-// Run does the same for FinalVerification.
+// Run does the same for FinalVerification. A Phase is not charged while the Run
+// is suspended (SPEC §11.2): RunSuspended closes the open interval of every
+// Phase, a Phase that enters Verifying while the Run is suspended opens none, and
+// RunResumed opens a new one for every Phase that is still Verifying when the Run
+// is no longer suspended. RunCancelled closes them too. So a Phase has an open
+// interval if and only if it is Verifying and the Run is neither suspended nor
+// cancelled.
 //
 // Apply reads no clock: every timestamp of the new state is e.Time.
 func Apply(s State, e domain.Event) (State, error) {
@@ -151,8 +163,8 @@ func (s *State) apply(e domain.Event) error {
 			s.Run.ChangeRequestCount++
 		}
 	case domain.FinalVerificationStarted:
-		if err = s.moveRun(e, domain.RunStateFinalVerification); err == nil && p.Commit != s.Run.IntegrationHead {
-			err = invalid("final verification starts at %s, but the integration head is %s", p.Commit, s.Run.IntegrationHead)
+		if err = s.moveRun(e, domain.RunStateFinalVerification); err == nil {
+			err = s.checkFinalVerification(p)
 		}
 	case domain.ReplanningStarted:
 		err = s.replanningStarted(e, p)
@@ -525,6 +537,36 @@ func (s *State) finalEvaluationRetried(e domain.Event, p domain.FinalEvaluationR
 	return nil
 }
 
+// checkFinalVerification checks FinalVerificationStarted against the state: the
+// commit is the integration head, and the condition of row run-11 holds (R-FSM-05,
+// invariant 7). Every Phase of the current revision is Accepted or Superseded, so
+// that none is Integrating or waits for an integration, and no Attempt is
+// Scheduled, Running, WaitingForUser or Unknown. The Run is in Executing here, so
+// the revision exists.
+func (s *State) checkFinalVerification(p domain.FinalVerificationStarted) error {
+	if p.Commit != s.Run.IntegrationHead {
+		return invalid("final verification starts at %s, but the integration head is %s", p.Commit, s.Run.IntegrationHead)
+	}
+	if rev := s.revision(s.Run.PlanRevision); rev != nil {
+		for _, ph := range rev.Phases {
+			switch ph.State {
+			case domain.PhaseStateAccepted, domain.PhaseStateSuperseded:
+			case domain.PhaseStateIntegrating:
+				return invalid("phase %s is Integrating, so final verification cannot start while an integration is pending", ph.ID)
+			default:
+				return invalid("phase %s is %s, but final verification needs every Phase of revision %d Accepted or Superseded",
+					ph.ID, ph.State, rev.Number)
+			}
+		}
+	}
+	for _, a := range s.Attempts {
+		if activeAttemptState(a.State) {
+			return invalid("attempt %s is %s, so final verification cannot start while an Attempt is active", a.ID, a.State)
+		}
+	}
+	return nil
+}
+
 func (s *State) runSuspended(e domain.Event, p domain.RunSuspended) error {
 	from := s.Run.State
 	if err := s.moveRun(e, p.To); err != nil {
@@ -533,6 +575,7 @@ func (s *State) runSuspended(e domain.Event, p domain.RunSuspended) error {
 	if p.ResumeState != from {
 		return invalid("the resume state %s is not the state %s that the Run leaves", p.ResumeState, from)
 	}
+	s.closePhaseVerifications(e.Time)
 	s.Run.Suspensions = append(s.Run.Suspensions, Suspension{
 		State:       p.To,
 		ResumeState: p.ResumeState,
@@ -557,6 +600,9 @@ func (s *State) runResumed(e domain.Event, p domain.RunResumed) error {
 		return invalid("the Run waited for request %q, not for %q", top.RequestID, p.RequestID)
 	}
 	s.Run.Suspensions = s.Run.Suspensions[:n-1]
+	if !p.To.Suspended() {
+		s.reopenPhaseVerifications(e.Time)
+	}
 	return nil
 }
 
@@ -570,6 +616,7 @@ func (s *State) runCancelled(e domain.Event, p domain.RunCancelled) error {
 	}
 	s.Run.Suspensions = []Suspension{}
 	s.Run.CancelReason = p.Reason
+	s.closePhaseVerifications(e.Time)
 	return nil
 }
 
@@ -618,7 +665,9 @@ func (s *State) lookupPhase(revision int, id domain.PhaseID, current bool) (*Pha
 // movePhase moves ph, the Phase of the given revision, to the given state when
 // the Phase table allows it for the event, with the recorded resume state of the
 // Phase as the resume argument. A Phase that enters Verifying opens a
-// verification interval, and one that leaves it closes the interval.
+// verification interval, and one that leaves it closes the interval. While the
+// Run is suspended no interval opens: RunResumed opens it for every Phase that is
+// still Verifying (reopenPhaseVerifications).
 func (s *State) movePhase(e domain.Event, revision int, ph *Phase, to domain.PhaseState) error {
 	from := ph.State
 	if _, err := fsm.CheckPhase(from, to, e.Type, ph.ResumeState); err != nil {
@@ -631,7 +680,9 @@ func (s *State) movePhase(e domain.Event, revision int, ph *Phase, to domain.Pha
 	ph.UpdatedAt = e.Time
 	switch {
 	case from != domain.PhaseStateVerifying && to == domain.PhaseStateVerifying:
-		s.openVerification(revision, ph.ID, e.Time)
+		if !s.Run.State.Suspended() {
+			s.openVerification(revision, ph.ID, e.Time)
+		}
 	case from == domain.PhaseStateVerifying && to != domain.PhaseStateVerifying:
 		s.closeVerification(revision, ph.ID, e.Time)
 	}
@@ -642,6 +693,31 @@ func (s *State) movePhase(e domain.Event, revision int, ph *Phase, to domain.Pha
 // when the Phase is empty.
 func (s *State) openVerification(revision int, id domain.PhaseID, at time.Time) {
 	s.Verifications = append(s.Verifications, VerificationInterval{Revision: revision, PhaseID: id, Start: at})
+}
+
+// closePhaseVerifications ends the open verification interval of every Phase, at
+// the time of the event that suspends or cancels the Run: a Phase that is still
+// Verifying is not charged while no process runs for it (SPEC §11.2). The
+// interval of the final verification belongs to the Run and is closed by moveRun.
+func (s *State) closePhaseVerifications(at time.Time) {
+	for i := range s.Verifications {
+		if v := &s.Verifications[i]; v.PhaseID != "" && v.End.IsZero() {
+			v.End = at
+		}
+	}
+}
+
+// reopenPhaseVerifications opens a verification interval for every Phase that is
+// Verifying, at the time of the event that resumes the Run, so that the Phase is
+// charged again from there. The interval that the suspension closed stays closed.
+func (s *State) reopenPhaseVerifications(at time.Time) {
+	for _, rev := range s.Revisions {
+		for _, ph := range rev.Phases {
+			if ph.State == domain.PhaseStateVerifying {
+				s.openVerification(rev.Number, ph.ID, at)
+			}
+		}
+	}
 }
 
 // closeVerification ends the open verification interval of the Phase, or of the

@@ -91,9 +91,24 @@ func newWorktree(t *testing.T, g *Git, repo, base string) string {
 	return wt
 }
 
-// stubGit returns a Git whose executable is a shell script with the given body.
-// The environment holds PATH and extra.
+// noHooks makes a stub answer the read of the configured hooks that precedes
+// every command, as a repository without a hook does (git config exits with
+// status 1 when nothing matches), so that the script that follows only sees the
+// command that the test is about.
+const noHooks = `for a in "$@"; do if [ "$a" = "--get-regexp" ]; then exit 1; fi; done
+`
+
+// stubGit returns a Git whose executable is a shell script with the given body,
+// which only runs for a command other than the read of the configured hooks. The
+// environment holds PATH and extra.
 func stubGit(t *testing.T, extra []string, body string, o Options) *Git {
+	t.Helper()
+	return rawStubGit(t, extra, noHooks+body, o)
+}
+
+// rawStubGit is stubGit with the script as it is: it answers every invocation,
+// the read of the configured hooks included.
+func rawStubGit(t *testing.T, extra []string, body string, o Options) *Git {
 	t.Helper()
 	script := filepath.Join(t.TempDir(), "git")
 	writeExecutable(t, script, "#!/bin/sh\n"+body)
@@ -212,7 +227,7 @@ func TestEnvironmentFilter(t *testing.T) {
 }
 
 func TestArgumentsCarryTheNeutralisation(t *testing.T) {
-	got := arguments("/some/dir", []string{"status", "--porcelain=v2"})
+	got := arguments("/some/dir", nil, []string{"status", "--porcelain=v2"})
 	prefix := []string{
 		"-C", "/some/dir",
 		"-c", "core.hooksPath=/dev/null",
@@ -378,6 +393,7 @@ func TestEveryInvocationIsNeutralisedAndIsolated(t *testing.T) {
 		"add":        {"GIT_INDEX_FILE": filepath.Join(gitDir, "bellona-index")},
 		"diff":       nil, // the two diffs differ: the cached one has the private index
 		"write-tree": {"GIT_INDEX_FILE": filepath.Join(gitDir, "bellona-index")},
+		"diff-files": {"GIT_INDEX_FILE": filepath.Join(gitDir, "bellona-index")},
 		"commit-tree": {
 			"GIT_AUTHOR_DATE": "@1700000000 +0000", "GIT_COMMITTER_DATE": "@1700000000 +0000",
 		},
@@ -395,7 +411,9 @@ func TestEveryInvocationIsNeutralisedAndIsolated(t *testing.T) {
 			t.Fatalf("invocation %q does not start with -C <dir> and the neutralisation", r.argv)
 		}
 		rest := r.argv[2+len(fixed):]
-		for len(rest) >= 2 && rest[0] == "-c" && strings.HasPrefix(rest[1], "hook.") && strings.HasSuffix(rest[1], ".enabled=false") {
+		var settings []string
+		for len(rest) >= 2 && rest[0] == "-c" {
+			settings = append(settings, rest[1])
 			rest = rest[2:]
 		}
 		if len(rest) == 0 || strings.HasPrefix(rest[0], "-") {
@@ -403,6 +421,25 @@ func TestEveryInvocationIsNeutralisedAndIsolated(t *testing.T) {
 		}
 		sub := rest[0]
 		seen[sub] = true
+		// The read of the configured hooks has no event switches, which its own
+		// output would list; every other command has them all.
+		for _, ev := range hookEvents {
+			if has := slices.Contains(settings, "hook."+ev+".enabled=false"); has != (sub != "config") {
+				t.Errorf("git %s: the switch for %s is present: %v", sub, ev, has)
+			}
+		}
+		// The commands that read or fill a worktree's index or create a worktree
+		// see every path, whatever the user's sparse checkout.
+		wantFull := sub == "read-tree" || sub == "add" || sub == "write-tree" || sub == "diff-files" || (sub == "worktree" && rest[1] == "add") ||
+			(sub == "diff" && slices.Contains(rest, "--cached"))
+		for _, setting := range fullCheckout {
+			if has := slices.Contains(settings, setting); has != wantFull {
+				t.Errorf("git %s %q: %s is present: %v, want %v", sub, rest[1:], setting, has, wantFull)
+			}
+		}
+		if wantFull != (len(settings) > len(hookEvents)) {
+			t.Errorf("git %s %q: unexpected settings %q", sub, rest[1:], settings)
+		}
 		for name, want := range fixedVars {
 			if r.env[name] != want {
 				t.Errorf("git %s: %s = %q, want %q", sub, name, r.env[name], want)
@@ -437,7 +474,7 @@ func TestEveryInvocationIsNeutralisedAndIsolated(t *testing.T) {
 	}
 	for _, sub := range []string{
 		"rev-parse", "symbolic-ref", "status", "update-ref", "worktree", "read-tree", "add", "diff", "write-tree",
-		"commit-tree", "merge-base",
+		"commit-tree", "merge-base", "config", "diff-files",
 	} {
 		if !seen[sub] {
 			t.Errorf("the sequence never ran git %s", sub)
@@ -802,15 +839,15 @@ func TestStatus(t *testing.T) {
 		t.Errorf("Head = %s, want %s", st.Head, base)
 	}
 	wantChanges(t, st.Changes,
-		Change{"added.txt", Added},
-		Change{"both.txt", Deleted},
-		Change{"del.txt", Deleted},
-		Change{"intent.txt", Added},
-		Change{"mod.txt", Modified},
-		Change{"space dir/file name.txt", Modified},
-		Change{"staged-del.txt", Deleted},
-		Change{"type.txt", TypeChanged},
-		Change{"untracked dir/new file.txt", Added},
+		Change{Path: "added.txt", Status: Added},
+		Change{Path: "both.txt", Status: Deleted},
+		Change{Path: "del.txt", Status: Deleted},
+		Change{Path: "intent.txt", Status: Added},
+		Change{Path: "mod.txt", Status: Modified},
+		Change{Path: "space dir/file name.txt", Status: Modified},
+		Change{Path: "staged-del.txt", Status: Deleted},
+		Change{Path: "type.txt", Status: TypeChanged},
+		Change{Path: "untracked dir/new file.txt", Status: Added},
 	)
 	// The worktree itself was only read.
 	if got := gitrepo.Git(t, wt, "diff", "--cached", "--name-only"); !strings.Contains(got, "added.txt") {
@@ -838,14 +875,14 @@ func TestParseStatus(t *testing.T) {
 			t.Errorf("%s: %v", tt.xy, err)
 			continue
 		}
-		wantChanges(t, st.Changes, Change{"a b/c d", tt.want})
+		wantChanges(t, st.Changes, Change{Path: "a b/c d", Status: tt.want})
 	}
 
 	st, err := parseStatus([]byte(header + "? z.txt\x00" + entry(".M", "m.txt") + "\x00? a.txt\x00"))
 	if err != nil || st.Head != oid {
 		t.Fatalf("parseStatus = %+v, %v", st, err)
 	}
-	wantChanges(t, st.Changes, Change{"a.txt", Added}, Change{"m.txt", Modified}, Change{"z.txt", Added})
+	wantChanges(t, st.Changes, Change{Path: "a.txt", Status: Added}, Change{Path: "m.txt", Status: Modified}, Change{Path: "z.txt", Status: Added})
 
 	empty, err := parseStatus([]byte(header))
 	if err != nil || empty.Changes == nil || len(empty.Changes) != 0 {
@@ -873,19 +910,44 @@ func TestParseStatus(t *testing.T) {
 	wantIs(t, err, ErrNoCommit)
 }
 
-func TestParseNameStatus(t *testing.T) {
-	got, err := parseNameStatus([]byte("M\x00z.txt\x00A\x00a b.txt\x00D\x00m\\x\x00T\x00t\x00"))
+func TestParseRaw(t *testing.T) {
+	const oid = "0123456789abcdef0123456789abcdef01234567"
+	const zero = "0000000000000000000000000000000000000000"
+	rec := func(src, dst, letter, path string) string {
+		return ":" + src + " " + dst + " " + zero + " " + oid + " " + letter + "\x00" + path + "\x00"
+	}
+	got, err := parseRaw([]byte(
+		rec("100644", "100644", "M", "z.txt") + rec("000000", "100644", "A", "a b.txt") +
+			rec("100644", "000000", "D", "m\\x") + rec("100644", "120000", "T", "t") +
+			rec("000000", "160000", "A", "vendor/new") + rec("160000", "160000", "M", "vendor/lib") +
+			rec("160000", "100644", "T", "was-a-gitlink") + rec("100755", "160000", "T", "becomes-a-gitlink")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantChanges(t, got, Change{"a b.txt", Added}, Change{"m\\x", Deleted}, Change{"t", TypeChanged}, Change{"z.txt", Modified})
-	empty, err := parseNameStatus(nil)
-	if err != nil || len(empty) != 0 {
+	wantChanges(t, got,
+		Change{Path: "a b.txt", Status: Added}, Change{Path: "becomes-a-gitlink", Status: TypeChanged, Gitlink: true},
+		Change{Path: "m\\x", Status: Deleted}, Change{Path: "t", Status: TypeChanged},
+		Change{Path: "vendor/lib", Status: Modified, Gitlink: true}, Change{Path: "vendor/new", Status: Added, Gitlink: true},
+		Change{Path: "was-a-gitlink", Status: TypeChanged, Gitlink: true}, Change{Path: "z.txt", Status: Modified})
+	empty, err := parseRaw(nil)
+	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("empty = %v, %v", empty, err)
 	}
-	for _, bad := range []string{"M\x00", "M\x00a\x00A\x00", "R100\x00a\x00b\x00", "U\x00a\x00", "X\x00a\x00", "M\x00\x00", "MM\x00a\x00"} {
-		if _, err := parseNameStatus([]byte(bad)); err == nil {
-			t.Errorf("parseNameStatus accepted %q", bad)
+	for _, bad := range []string{
+		":100644 100644 a M\x00x\x00",                    // too few fields
+		rec("100644", "100644", "R100", "x"),             // a rename
+		rec("100644", "100644", "U", "x"),                // unmerged
+		rec("100644", "100644", "X", "x"),                // unknown letter
+		rec("100644", "100644", "MM", "x"),               // two letters
+		rec("100644", "100644", "M", ""),                 // empty path
+		rec("10064", "100644", "M", "x"),                 // a short mode
+		rec("100648", "100644", "M", "x"),                // not octal
+		"M\x00a\x00",                                     // the old --name-status form
+		rec("100644", "100644", "M", "x") + "stray\x00",  // an odd number of fields
+		oid + "\x00" + rec("100644", "100644", "M", "x"), // a commit header
+	} {
+		if _, err := parseRaw([]byte(bad)); err == nil {
+			t.Errorf("parseRaw accepted %q", bad)
 		}
 	}
 }
@@ -1099,12 +1161,12 @@ func TestGraphQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantChanges(t, changes, Change{"README.md", Modified}, Change{"added.txt", Added})
+	wantChanges(t, changes, Change{Path: "README.md", Status: Modified}, Change{Path: "added.txt", Status: Added})
 	reverse, err := g.Diff(ctx, repo, second, base)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantChanges(t, reverse, Change{"README.md", Modified}, Change{"added.txt", Deleted})
+	wantChanges(t, reverse, Change{Path: "README.md", Status: Modified}, Change{Path: "added.txt", Status: Deleted})
 	none, err := g.Diff(ctx, repo, base, base)
 	if err != nil || len(none) != 0 {
 		t.Errorf("Diff(base, base) = %v, %v", none, err)
@@ -1326,12 +1388,12 @@ func TestChangeSet(t *testing.T) {
 	// A rename is a deletion and an addition; ignored files are absent; the
 	// paths are sorted.
 	wantChanges(t, cs.Changes,
-		Change{"a.txt", Modified},
-		Change{"del.txt", Deleted},
-		Change{"dir/new.txt", Added},
-		Change{"ren.txt", Deleted},
-		Change{"ren2.txt", Added},
-		Change{"type.txt", TypeChanged},
+		Change{Path: "a.txt", Status: Modified},
+		Change{Path: "del.txt", Status: Deleted},
+		Change{Path: "dir/new.txt", Status: Added},
+		Change{Path: "ren.txt", Status: Deleted},
+		Change{Path: "ren2.txt", Status: Added},
+		Change{Path: "type.txt", Status: TypeChanged},
 	)
 
 	// The tree is that of the full working tree.
@@ -1384,7 +1446,7 @@ func TestChangeSet(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantChanges(t, again.Changes, Change{"only.txt", Added})
+		wantChanges(t, again.Changes, Change{Path: "only.txt", Status: Added})
 	})
 
 	t.Run("nothing changed", func(t *testing.T) {
@@ -1426,10 +1488,10 @@ func TestChangeSetIncludesTheImplementersCommits(t *testing.T) {
 		t.Errorf("ChangeSet = head %s descends %v base %s, want head %s", cs.Head, cs.Descends, cs.Base, own)
 	}
 	wantChanges(t, cs.Changes,
-		Change{"a.txt", Modified},
-		Change{"committed.txt", Added},
-		Change{"del.txt", Deleted},
-		Change{"untracked.txt", Added},
+		Change{Path: "a.txt", Status: Modified},
+		Change{Path: "committed.txt", Status: Added},
+		Change{Path: "del.txt", Status: Deleted},
+		Change{Path: "untracked.txt", Status: Added},
 	)
 	if got := gitrepo.Git(t, repo, "cat-file", "-p", cs.Tree+":a.txt"); got != "a changed again" {
 		t.Errorf("a.txt in the tree = %q", got)
@@ -1468,7 +1530,7 @@ func TestChangeSetOfAHeadOutsideTheBaseLineage(t *testing.T) {
 	if cs.Descends || cs.Head != unrelated {
 		t.Errorf("ChangeSet = head %s descends %v, want head %s that does not descend", cs.Head, cs.Descends, unrelated)
 	}
-	wantChanges(t, cs.Changes, Change{"a.txt", Modified})
+	wantChanges(t, cs.Changes, Change{Path: "a.txt", Status: Modified})
 
 	const ref = "refs/bellona/runs/r/candidates/unrelated"
 	_, err = g.Snapshot(ctx, wt, cs, ref, "candidate", fixedTime())
@@ -1629,7 +1691,7 @@ func TestSHA256Repository(t *testing.T) {
 	if err != nil || len(cs.Tree) != 64 || !cs.Descends {
 		t.Fatalf("ChangeSet = %+v, %v", cs, err)
 	}
-	wantChanges(t, cs.Changes, Change{"a.txt", Modified}, Change{"b.txt", Added})
+	wantChanges(t, cs.Changes, Change{Path: "a.txt", Status: Modified}, Change{Path: "b.txt", Status: Added})
 	const ref = "refs/bellona/runs/r/candidates/a"
 	cand, err := g.Snapshot(ctx, wt, cs, ref, "candidate", fixedTime())
 	if err != nil || len(cand.Commit) != 64 {
@@ -1652,6 +1714,103 @@ func TestSHA256Repository(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// The Git under test
+// ---------------------------------------------------------------------------
+
+// gitUnderTest is a Git that the tests whose outcome depends on the Git version
+// run with: the one on PATH, and one more for every directory that the
+// environment variable BELLONA_TEST_GIT_DIRS lists (colon-separated).
+type gitUnderTest struct {
+	name  string
+	path  string // Options.Git: "git" for the one on PATH, else an absolute path
+	major int
+	minor int
+}
+
+// hasConfigHooks reports whether this Git has configuration-based hooks
+// (hook.<name>.event and hook.<name>.command, Git 2.54 and later).
+func (u gitUnderTest) hasConfigHooks() bool {
+	return u.major > 2 || (u.major == 2 && u.minor >= 54)
+}
+
+// env is the isolated environment of gitrepo, with the Git under test first on
+// PATH, and extra entries after it.
+func (u gitUnderTest) env(t *testing.T, extra ...string) []string {
+	t.Helper()
+	env := gitrepo.Env(t)
+	if filepath.IsAbs(u.path) {
+		env = append(env, "PATH="+filepath.Dir(u.path)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
+	return append(env, extra...)
+}
+
+// git returns a Git of the package that runs this Git.
+func (u gitUnderTest) git(t *testing.T, extra ...string) *Git {
+	t.Helper()
+	g, err := New(Options{Git: u.path, Env: u.env(t, extra...)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+// run runs this Git directly, with none of the package's neutralisation, in dir
+// with the environment env, and returns its standard output.
+func (u gitUnderTest) run(t *testing.T, env []string, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(u.path, args...)
+	cmd.Dir = dir
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+	return strings.TrimRight(string(out), "\r\n")
+}
+
+// gitsUnderTest returns the Gits to run a version-dependent test with. A
+// directory of BELLONA_TEST_GIT_DIRS that holds no git executable fails the
+// test; an unset variable means the Git on PATH only.
+func gitsUnderTest(t *testing.T) []gitUnderTest {
+	t.Helper()
+	paths := []string{"git"}
+	for dir := range strings.SplitSeq(os.Getenv("BELLONA_TEST_GIT_DIRS"), string(os.PathListSeparator)) {
+		if dir == "" {
+			continue
+		}
+		path := filepath.Join(dir, "git")
+		if info, err := os.Stat(path); err != nil || info.IsDir() {
+			t.Fatalf("BELLONA_TEST_GIT_DIRS names %q, which holds no git executable: %v", dir, err)
+		}
+		paths = append(paths, path)
+	}
+	gits := make([]gitUnderTest, 0, len(paths))
+	for _, path := range paths {
+		u := gitUnderTest{path: path}
+		out := u.run(t, u.env(t), t.TempDir(), "--version")
+		if _, err := fmt.Sscanf(out, "git version %d.%d", &u.major, &u.minor); err != nil {
+			t.Fatalf("cannot read the version of %s from %q: %v", path, out, err)
+		}
+		u.name = fmt.Sprintf("git %d.%d", u.major, u.minor)
+		if path == "git" {
+			u.name = "PATH " + u.name
+		}
+		gits = append(gits, u)
+	}
+	return gits
+}
+
+// forEachGit runs f as a subtest for every Git under test.
+func forEachGit(t *testing.T, f func(t *testing.T, u gitUnderTest, g *Git)) {
+	t.Helper()
+	for _, u := range gitsUnderTest(t) {
+		t.Run(u.name, func(t *testing.T) {
+			f(t, u, u.git(t))
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Hooks and signing (R-INT-04)
 // ---------------------------------------------------------------------------
 
@@ -1667,11 +1826,56 @@ var allHookEvents = []string{
 	"post-index-change",
 }
 
+// awkwardHook is the name of a configuration-based hook that holds every byte
+// that a subsection name can hold and that a -c argument cannot carry: '=', '"',
+// '\\', '.', and a space.
+const awkwardHook = `we"ird=n.ame \ x`
+
+// subsection escapes a subsection name for a configuration file.
+var subsection = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
+// hookConfig returns the text of a configuration file that defines a
+// configuration-based hook for every event of githooks(5) with the name
+// prefix+event, which runs mark with the argument label+event, and, when awkward
+// is set, one hook with the name awkwardHook for every event. With enabled the
+// hooks of the first kind also say enabled = true.
+func hookConfig(mark, prefix, label string, awkward, enabled bool) string {
+	var b strings.Builder
+	for _, ev := range allHookEvents {
+		fmt.Fprintf(&b, "[hook \"%s\"]\n\tevent = %s\n\tcommand = '%s' %s%s\n", subsection.Replace(prefix+ev), ev, mark, label, ev)
+		if enabled {
+			fmt.Fprintf(&b, "[hook \"%s\"]\n\tenabled = true\n", subsection.Replace(prefix+ev))
+		}
+	}
+	if awkward {
+		fmt.Fprintf(&b, "[hook \"%s\"]\n\tcommand = '%s' %s\n", subsection.Replace(awkwardHook), mark, label+"awkward")
+		for _, ev := range allHookEvents {
+			fmt.Fprintf(&b, "[hook \"%s\"]\n\tevent = %s\n", subsection.Replace(awkwardHook), ev)
+		}
+	}
+	return b.String()
+}
+
+func appendFile(t *testing.T, path, text string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(text); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // hostileRepository makes the repository's own configuration as unfriendly as
 // it can be: a script for every hook event (below core.hooksPath, or in the
-// default hooks directory), the same events as configuration-based hooks, a
-// fsmonitor hook, forced signing with a program that does not exist, and
-// automatic maintenance. Every script appends a line to marks.
+// default hooks directory), the same events as configuration-based hooks, one of
+// them with a name that no -c argument can carry and every other with
+// enabled = true, a fsmonitor hook, forced signing with a program that does not
+// exist, and automatic maintenance. Every script appends a line to marks.
 func hostileRepository(t *testing.T, repo, marks string, useHooksPath bool) {
 	t.Helper()
 	tools := t.TempDir()
@@ -1684,9 +1888,8 @@ func hostileRepository(t *testing.T, repo, marks string, useHooksPath bool) {
 	}
 	for _, ev := range allHookEvents {
 		writeExecutable(t, filepath.Join(hooksDir, ev), "#!/bin/sh\necho 'hook:"+ev+"' >> '"+marks+"'\n")
-		gitrepo.Git(t, repo, "config", "hook.m-"+ev+".event", ev)
-		gitrepo.Git(t, repo, "config", "hook.m-"+ev+".command", "'"+mark+"' config:"+ev)
 	}
+	appendFile(t, filepath.Join(repo, ".git", "config"), hookConfig(mark, "m-", "config:", true, true))
 	fsmonitor := filepath.Join(tools, "fsmonitor.sh")
 	writeExecutable(t, fsmonitor, "#!/bin/sh\necho fsmonitor >> '"+marks+"'\n")
 	gitrepo.Git(t, repo, "config", "core.fsmonitor", fsmonitor)
@@ -1697,90 +1900,313 @@ func hostileRepository(t *testing.T, repo, marks string, useHooksPath bool) {
 	gitrepo.Git(t, repo, "config", "maintenance.auto", "true")
 }
 
+// requireControl checks that hooks fire when the package's neutralisation is
+// absent, so that a guard that sees no mark is not passing for want of hooks: a
+// traditional hook fires on every Git, a configuration-based one on a Git that
+// has them, and one from the user's global configuration likewise.
+func requireControl(t *testing.T, u gitUnderTest, marks string, global bool) {
+	t.Helper()
+	got := readFile(t, marks)
+	want := []string{"hook:post-checkout"}
+	if u.hasConfigHooks() {
+		want = append(want, "config:post-checkout", "config:awkward")
+		if global {
+			want = append(want, "global:post-checkout")
+		}
+	}
+	for _, mark := range want {
+		if !slices.Contains(strings.Fields(got), mark) {
+			t.Fatalf("the control did not run %s, so the guard proves nothing for this Git: marks = %q", mark, got)
+		}
+	}
+	t.Logf("control marks: %q", slices.Compact(slices.Sorted(slices.Values(strings.Fields(got)))))
+}
+
 func TestNoHookRunsAndNoSigningIsNeeded(t *testing.T) {
-	for _, tt := range []struct {
-		name         string
-		useHooksPath bool
-	}{
-		{"hooks under core.hooksPath", true},
-		{"hooks in the default directory", false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			g := newGit(t)
-			ctx := t.Context()
-			repo := gitrepo.New(t)
-			base := head(t, repo)
-			marks := filepath.Join(t.TempDir(), "marks")
-			hostileRepository(t, repo, marks, tt.useHooksPath)
+	for _, u := range gitsUnderTest(t) {
+		for _, tt := range []struct {
+			name         string
+			useHooksPath bool
+			global       bool
+		}{
+			{"hooks under core.hooksPath", true, false},
+			{"hooks in the default directory", false, false},
+			{"hooks of the global configuration too", true, true},
+		} {
+			t.Run(u.name+"/"+tt.name, func(t *testing.T) {
+				marks := filepath.Join(t.TempDir(), "marks")
+				var extra []string
+				if tt.global {
+					tools := t.TempDir()
+					mark := filepath.Join(tools, "mark.sh")
+					writeExecutable(t, mark, "#!/bin/sh\necho \"$1\" >> '"+marks+"'\n")
+					global := filepath.Join(tools, "gitconfig")
+					writeFile(t, global, hookConfig(mark, "g-", "global:", false, false))
+					extra = []string{"GIT_CONFIG_GLOBAL=" + global}
+				}
+				g := u.git(t, extra...)
+				ctx := t.Context()
+				repo := gitrepo.New(t)
+				base := head(t, repo)
+				hostileRepository(t, repo, marks, tt.useHooksPath)
 
-			// The control: without the neutralisation the hooks do run, so a
-			// guard that sees no mark is not passing for want of hooks. A
-			// traditional hook is enough on every Git version; configuration-based
-			// hooks run on a newer Git only.
-			control := filepath.Join(t.TempDir(), "control")
-			gitrepo.Git(t, repo, "worktree", "add", "-q", "--detach", control, base)
-			got := readFile(t, marks)
-			if !strings.Contains(got, "hook:post-checkout") {
-				t.Fatalf("the control did not run the hostile post-checkout hook, so the guard proves nothing: marks = %q", got)
-			}
-			distinct := slices.Compact(slices.Sorted(slices.Values(strings.Fields(got))))
-			t.Logf("control marks: %q (configuration-based hooks run: %v)", distinct, strings.Contains(got, "config:post-checkout"))
+				control := filepath.Join(t.TempDir(), "control")
+				u.run(t, u.env(t, extra...), repo, "worktree", "add", "-q", "--detach", control, base)
+				requireControl(t, u, marks, tt.global)
 
-			guard := func(name string, f func() error) {
-				t.Helper()
-				before := readFile(t, marks)
-				if err := f(); err != nil {
-					t.Fatalf("%s: %v", name, err)
+				guard := func(name string, f func() error) {
+					t.Helper()
+					before := readFile(t, marks)
+					if err := f(); err != nil {
+						t.Fatalf("%s: %v", name, err)
+					}
+					if after := readFile(t, marks); after != before {
+						t.Fatalf("%s ran hooks: %q", name, strings.TrimPrefix(after, before))
+					}
 				}
-				if after := readFile(t, marks); after != before {
-					t.Fatalf("%s ran hooks: %q", name, strings.TrimPrefix(after, before))
-				}
-			}
-			const integration = "refs/bellona/runs/r/integration"
-			wt := filepath.Join(t.TempDir(), "wt")
-			var cs ChangeSet
-			var cand Candidate
-			guard("Inspect", func() error { _, err := g.Inspect(ctx, repo); return err })
-			guard("CreateRef", func() error { return g.CreateRef(ctx, repo, integration, base) })
-			guard("ReadRef", func() error { _, _, err := g.ReadRef(ctx, repo, integration); return err })
-			guard("AddWorktree", func() error { return g.AddWorktree(ctx, repo, wt, base) })
-			guard("AddWorktree again", func() error { return g.AddWorktree(ctx, repo, wt, base) })
-			writeFile(t, filepath.Join(wt, "README.md"), "# Changed\n")
-			writeFile(t, filepath.Join(wt, "new.txt"), "new\n")
-			guard("Status", func() error { _, err := g.Status(ctx, wt); return err })
-			guard("ChangeSet", func() (err error) { cs, err = g.ChangeSet(ctx, wt, base); return err })
-			guard("Snapshot", func() (err error) {
-				cand, err = g.Snapshot(ctx, wt, cs, "refs/bellona/runs/r/candidates/a", "candidate", fixedTime())
-				return err
-			})
-			guard("Snapshot again", func() error {
-				_, err := g.Snapshot(ctx, wt, cs, "refs/bellona/runs/r/candidates/a", "candidate", fixedTime())
-				return err
-			})
-			guard("UpdateRef", func() error { return g.UpdateRef(ctx, repo, integration, cand.Commit, base) })
-			guard("graph queries", func() error {
-				if _, err := g.IsAncestor(ctx, repo, base, cand.Commit); err != nil {
+				const integration = "refs/bellona/runs/r/integration"
+				wt := filepath.Join(t.TempDir(), "wt")
+				var cs ChangeSet
+				var cand Candidate
+				guard("Inspect", func() error { _, err := g.Inspect(ctx, repo); return err })
+				guard("CreateRef", func() error { return g.CreateRef(ctx, repo, integration, base) })
+				guard("ReadRef", func() error { _, _, err := g.ReadRef(ctx, repo, integration); return err })
+				guard("AddWorktree", func() error { return g.AddWorktree(ctx, repo, wt, base) })
+				guard("AddWorktree again", func() error { return g.AddWorktree(ctx, repo, wt, base) })
+				guard("CheckWorktree", func() error { return g.CheckWorktree(ctx, repo, wt) })
+				writeFile(t, filepath.Join(wt, "README.md"), "# Changed\n")
+				writeFile(t, filepath.Join(wt, "new.txt"), "new\n")
+				guard("Status", func() error { _, err := g.Status(ctx, wt); return err })
+				guard("Preservation without a candidate", func() error {
+					pr, err := g.Preservation(ctx, wt, "")
+					if err == nil && !slices.Equal(pr.Unpreserved, []string{"README.md", "new.txt"}) {
+						err = fmt.Errorf("unpreserved = %q", pr.Unpreserved)
+					}
 					return err
-				}
-				if _, err := g.TreeOf(ctx, repo, cand.Commit); err != nil {
+				})
+				guard("ChangeSet", func() (err error) { cs, err = g.ChangeSet(ctx, wt, base); return err })
+				guard("Snapshot", func() (err error) {
+					cand, err = g.Snapshot(ctx, wt, cs, "refs/bellona/runs/r/candidates/a", "candidate", fixedTime())
 					return err
-				}
-				if _, err := g.FirstParent(ctx, repo, cand.Commit); err != nil {
+				})
+				guard("Snapshot again", func() error {
+					_, err := g.Snapshot(ctx, wt, cs, "refs/bellona/runs/r/candidates/a", "candidate", fixedTime())
 					return err
-				}
-				_, err := g.Diff(ctx, repo, base, cand.Commit)
-				return err
-			})
+				})
+				guard("Preservation", func() error {
+					pr, err := g.Preservation(ctx, wt, cand.Commit)
+					if err == nil && (len(pr.Unpreserved) != 0 || len(pr.Changes) != 2 || !pr.HeadPreserved) {
+						err = fmt.Errorf("preservation = %+v", pr)
+					}
+					return err
+				})
+				guard("UpdateRef", func() error { return g.UpdateRef(ctx, repo, integration, cand.Commit, base) })
+				guard("CommitChanges", func() error {
+					commits, err := g.CommitChanges(ctx, repo, base, cand.Commit, 10)
+					if err == nil && (len(commits) != 1 || commits[0].Commit != cand.Commit || len(commits[0].Changes) != 2) {
+						err = fmt.Errorf("commits = %+v", commits)
+					}
+					return err
+				})
+				guard("graph queries", func() error {
+					if _, err := g.IsAncestor(ctx, repo, base, cand.Commit); err != nil {
+						return err
+					}
+					if _, err := g.TreeOf(ctx, repo, cand.Commit); err != nil {
+						return err
+					}
+					if _, err := g.FirstParent(ctx, repo, cand.Commit); err != nil {
+						return err
+					}
+					_, err := g.Diff(ctx, repo, base, cand.Commit)
+					return err
+				})
 
-			if hdr := gitrepo.Git(t, repo, "cat-file", "commit", cand.Commit); strings.Contains(hdr, "gpgsig") {
-				t.Errorf("the candidate is signed:\n%s", hdr)
+				if hdr := gitrepo.Git(t, repo, "cat-file", "commit", cand.Commit); strings.Contains(hdr, "gpgsig") {
+					t.Errorf("the candidate is signed:\n%s", hdr)
+				}
+				if got := gitrepo.Git(t, repo, "rev-parse", "refs/heads/main"); got != base {
+					t.Errorf("the user's branch moved to %s", got)
+				}
+				if got := gitrepo.Git(t, repo, "rev-parse", integration); got != cand.Commit {
+					t.Errorf("the integration ref is at %s, want %s", got, cand.Commit)
+				}
+			})
+		}
+	}
+}
+
+// A hook that the configuration of one worktree alone defines (the
+// per-worktree configuration of extensions.worktreeConfig) is disabled for the
+// commands that run in that worktree: the hook names are read for the directory
+// of each command, not once for the repository.
+func TestHookOfOneWorktreeIsDisabledForCommandsInThatWorktree(t *testing.T) {
+	forEachGit(t, func(t *testing.T, u gitUnderTest, g *Git) {
+		ctx := t.Context()
+		repo := gitrepo.New(t)
+		base := head(t, repo)
+		marks := filepath.Join(t.TempDir(), "marks")
+		mark := filepath.Join(t.TempDir(), "mark.sh")
+		writeExecutable(t, mark, "#!/bin/sh\necho \"$1\" >> '"+marks+"'\n")
+		wt := newWorktree(t, g, repo, base)
+		gitrepo.Git(t, repo, "config", "extensions.worktreeConfig", "true")
+		gitrepo.Git(t, wt, "config", "--worktree", "hook.only-here.event", "post-index-change")
+		gitrepo.Git(t, wt, "config", "--worktree", "hook.only-here.command", "'"+mark+"' config:only-here")
+		writeFile(t, filepath.Join(wt, "new.txt"), "new\n")
+
+		// The control: the hook fires for a command of this Git without the
+		// package's neutralisation (a Git without configuration-based hooks
+		// has no such hook), and in the other worktrees it does not exist.
+		env := u.env(t)
+		u.run(t, env, wt, "add", "-A")
+		if got := readFile(t, marks); u.hasConfigHooks() && got != "config:only-here\n" {
+			t.Fatalf("the control hook fired as %q, so the guard proves nothing for this Git", got)
+		}
+		u.run(t, env, wt, "reset", "-q")
+		before := readFile(t, marks)
+
+		cs, err := g.ChangeSet(ctx, wt, base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantChanges(t, cs.Changes, Change{Path: "new.txt", Status: Added})
+		if _, err := g.Snapshot(ctx, wt, cs, "refs/bellona/runs/r/candidates/a", "candidate", fixedTime()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := g.Status(ctx, wt); err != nil {
+			t.Fatal(err)
+		}
+		if after := readFile(t, marks); after != before {
+			t.Fatalf("a hook of the worktree ran: %q", strings.TrimPrefix(after, before))
+		}
+	})
+}
+
+// The hook names that the read finds become GIT_CONFIG_KEY_<n> and
+// GIT_CONFIG_VALUE_<n> of every command but the read itself: whatever bytes a
+// name holds, and without the variables of the caller's environment.
+func TestHookNamesAreDisabledThroughTheEnvironment(t *testing.T) {
+	hostile := []string{"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=/nonexistent/hooks"}
+	g, readLog := recordingGit(t, hostile)
+	repo := gitrepo.New(t)
+	appendFile(t, filepath.Join(repo, ".git", "config"),
+		"[hook \"b-hook\"]\n\tevent = pre-commit\n\tcommand = /bin/true\n"+
+			"[hook \"b-hook\"]\n\tenabled = true\n"+
+			"[hook \""+subsection.Replace(awkwardHook)+"\"]\n\tevent = post-checkout\n\tcommand = /bin/true\n"+
+			"[hook \"a.dotted.name\"]\n\tevent = post-commit\n"+
+			"[hook]\n\tstray = 1\n"+ // a key without a name is no hook
+			"[hooks \"not-a-hook\"]\n\tevent = post-commit\n")
+	if _, err := g.Inspect(t.Context(), repo); err != nil {
+		t.Fatal(err)
+	}
+	wantKeys := []string{"hook.a.dotted.name.enabled", "hook.b-hook.enabled", "hook." + awkwardHook + ".enabled"}
+	var reads, commands int
+	for _, r := range readLog() {
+		sub := subcommandOf(r.argv)
+		if sub == "config" {
+			reads++
+			if _, ok := r.env["GIT_CONFIG_COUNT"]; ok {
+				t.Errorf("the read of the hooks has GIT_CONFIG_COUNT=%s", r.env["GIT_CONFIG_COUNT"])
 			}
-			if got := gitrepo.Git(t, repo, "rev-parse", "refs/heads/main"); got != base {
-				t.Errorf("the user's branch moved to %s", got)
+			for _, a := range r.argv {
+				if strings.HasPrefix(a, "hook.") {
+					t.Errorf("the read of the hooks has the setting %q, which would list itself", a)
+				}
 			}
-			if got := gitrepo.Git(t, repo, "rev-parse", integration); got != cand.Commit {
-				t.Errorf("the integration ref is at %s, want %s", got, cand.Commit)
+			continue
+		}
+		commands++
+		if r.env["GIT_CONFIG_COUNT"] != "3" {
+			t.Errorf("git %s: GIT_CONFIG_COUNT = %q, want 3 (the caller's 1 must not survive)", sub, r.env["GIT_CONFIG_COUNT"])
+		}
+		for i, key := range wantKeys {
+			if r.env[fmt.Sprintf("GIT_CONFIG_KEY_%d", i)] != key || r.env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)] != "false" {
+				t.Errorf("git %s: entry %d is %q = %q, want %q = false", sub, i,
+					r.env[fmt.Sprintf("GIT_CONFIG_KEY_%d", i)], r.env[fmt.Sprintf("GIT_CONFIG_VALUE_%d", i)], key)
 			}
-		})
+		}
+	}
+	if reads == 0 || reads != commands {
+		t.Errorf("%d reads of the hooks for %d commands, want one read before every command", reads, commands)
+	}
+}
+
+// subcommandOf returns the subcommand of a logged command line: the first word
+// after the -C and -c pairs.
+func subcommandOf(argv []string) string {
+	i := 0
+	for i+1 < len(argv) && (argv[i] == "-C" || argv[i] == "-c") {
+		i += 2
+	}
+	if i < len(argv) {
+		return argv[i]
+	}
+	return ""
+}
+
+func TestEveryCommandIsPrecededByAReadOfTheHooks(t *testing.T) {
+	// The order of the invocations: the read, then the command, for each call.
+	g, readLog := recordingGit(t, nil)
+	repo := gitrepo.New(t)
+	if _, err := g.Inspect(t.Context(), repo); err != nil {
+		t.Fatal(err)
+	}
+	runs := readLog()
+	if len(runs)%2 != 0 || len(runs) == 0 {
+		t.Fatalf("%d invocations, want pairs", len(runs))
+	}
+	for i := 0; i < len(runs); i += 2 {
+		if !slices.Contains(runs[i].argv, "--get-regexp") || slices.Contains(runs[i+1].argv, "--get-regexp") {
+			t.Fatalf("invocation %d is %q and %d is %q, want a read and then a command", i, runs[i].argv, i+1, runs[i+1].argv)
+		}
+	}
+}
+
+// The read of the hooks fails closed: a Git that cannot say what the
+// configuration holds runs nothing, and the error names the command and matches
+// ErrGit like the command's own.
+func TestHookReadFailureStopsTheCommand(t *testing.T) {
+	mark := filepath.Join(t.TempDir(), "ran")
+	g := rawStubGit(t, []string{"MARK=" + mark}, `for a in "$@"; do
+  if [ "$a" = "--get-regexp" ]; then echo 'fatal: bad config line 7' >&2; exit 128; fi
+done
+echo ran > "$MARK"
+`, Options{})
+	_, err := g.Inspect(t.Context(), t.TempDir())
+	wantIs(t, err, ErrGit)
+	for _, want := range []string{"rev-parse", "list the configured hooks", "status 128", "bad config line 7"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+	if code, ok := exitCode(err); !ok || code != 128 {
+		t.Errorf("exit code = %d, %v, want 128", code, ok)
+	}
+	if got := readFile(t, mark); got != "" {
+		t.Errorf("the command ran after the read failed: %q", got)
+	}
+}
+
+// What the read prints is parsed leniently: a key that is no hook is skipped,
+// names are sorted and listed once, and no output is no hook.
+func TestHookReadOutputIsParsed(t *testing.T) {
+	envLog := filepath.Join(t.TempDir(), "env")
+	g := rawStubGit(t, []string{"ENVLOG=" + envLog}, `for a in "$@"; do
+  if [ "$a" = "--get-regexp" ]; then
+    printf 'hook.zed.event\000hook.zed.command\000hook.a=b.event\000hook.x\000hook.\000hook..event\000hooks.y.z\000other.k\000hook.m.n.o.enabled\000hook.zed.enabled\000'
+    exit 0
+  fi
+done
+env | grep '^GIT_CONFIG_' | sort > "$ENVLOG"
+echo done
+`, Options{})
+	if _, err := g.run(t.Context(), t.TempDir(), nil, "status"); err != nil {
+		t.Fatal(err)
+	}
+	want := "GIT_CONFIG_COUNT=3\nGIT_CONFIG_KEY_0=hook.a=b.enabled\nGIT_CONFIG_KEY_1=hook.m.n.o.enabled\nGIT_CONFIG_KEY_2=hook.zed.enabled\n" +
+		"GIT_CONFIG_VALUE_0=false\nGIT_CONFIG_VALUE_1=false\nGIT_CONFIG_VALUE_2=false\n"
+	got := readFile(t, envLog)
+	if got != want {
+		t.Errorf("environment entries = %q, want %q", got, want)
 	}
 }

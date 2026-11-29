@@ -390,7 +390,7 @@ func TestApplyFinalEvaluationRetried(t *testing.T) {
 	pid := planner.newAttempt()
 	planner.do(withBinding(domain.AttemptScheduled{AttemptID: pid, Role: domain.RoleCoordinator}))
 	planner.do(domain.AttemptStarted{AttemptID: pid}).do(domain.AttemptFailed{AttemptID: pid, Outcome: domain.OutcomeFailed})
-	planner.do(planner.finalStarted()).do(domain.FinalEvaluationStarted{})
+	planner.acceptAll().do(planner.finalStarted()).do(domain.FinalEvaluationStarted{})
 	planner.reject(domain.FinalEvaluationRetried{FailedAttemptID: pid}, inv) // not an evaluator
 	r.do(domain.FinalEvaluationRetried{FailedAttemptID: failed})
 	r.do(domain.FinalEvaluationRetried{FailedAttemptID: timedOut})
@@ -403,7 +403,7 @@ func TestApplyFinalEvaluationRetried(t *testing.T) {
 	eval := pr.schedule(domain.RoleEvaluator, 1, phase1)
 	pr.fail(eval)
 	pr.do(domain.PhaseEvaluationRetried{Revision: 1, PhaseID: phase1, FailedAttemptID: eval})
-	pr.do(pr.finalStarted()).do(domain.FinalEvaluationStarted{})
+	pr.supersedeAll().do(pr.finalStarted()).do(domain.FinalEvaluationStarted{})
 	pr.reject(domain.FinalEvaluationRetried{FailedAttemptID: eval}, inv)
 }
 
@@ -833,7 +833,7 @@ func TestApplyGlobalRules(t *testing.T) {
 // No event is accepted once the Run is Completed or Cancelled.
 func TestApplyNothingAfterTheRunEnded(t *testing.T) {
 	completed := reachRun(t, domain.RunStateExecuting)
-	completed.do(completed.finalStarted()).do(completed.completed())
+	completed.acceptAll().do(completed.finalStarted()).do(completed.completed())
 	cancelled := reachRun(t, domain.RunStatePlanning)
 	cancelled.do(domain.RunCancelled{Reason: domain.CancelReasonUserRequest})
 	for name, r := range map[string]*run{"Completed": completed, "Cancelled": cancelled} {
@@ -949,7 +949,8 @@ func TestApplyErrorValue(t *testing.T) {
 		t.Errorf("Error() = %q", err.Error())
 	}
 	// Success returns a literal nil error, not a typed nil.
-	if _, err := Apply(r.state, nextEvent(r.state, r.finalStarted())); err != nil {
+	accepted := reachRun(t, domain.RunStateExecuting).acceptAll()
+	if _, err := Apply(accepted.state, nextEvent(accepted.state, accepted.finalStarted())); err != nil {
 		t.Errorf("Apply returned %v", err)
 	}
 }
@@ -1915,6 +1916,7 @@ func TestApplyFinalVerificationAndCompletionNameTheHead(t *testing.T) {
 	t.Run("RunCompleted at the head", func(t *testing.T) {
 		r, _, _ := phasesVerifying(t)
 		r.integrate(phase1)
+		r.integrate(phase2)
 		r.do(r.finalStarted())
 		r.reject(domain.RunCompleted{IntegrationCommit: testBase, Evidence: []domain.ArtifactRef{}}, inv)
 		r.reject(domain.RunCompleted{IntegrationCommit: commitFrom("unrelated"), Evidence: []domain.ArtifactRef{}}, inv)
@@ -1979,6 +1981,58 @@ func TestApplyEvidenceReferencesAreRegistered(t *testing.T) {
 			if !slices.Contains(r.state.Artifacts, ev) {
 				t.Errorf("the evidence %s is not registered", ev.Path)
 			}
+		}
+	})
+	t.Run("PhaseRecovering with the setup of the verification worktree", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		id := r.implementerOf(phase1)
+		setup := ref(t, domain.CheckEvidencePath(domain.CandidateSetupDir(id, 1, "deps")))
+		r.do(domain.PhaseRecovering{Revision: 1, PhaseID: phase1, Cause: domain.PhaseRecoveryCauseChecksFailed,
+			Detail: "the setup of the verification worktree failed", Evidence: []domain.ArtifactRef{setup}})
+		if !slices.Contains(r.state.Artifacts, setup) {
+			t.Errorf("the setup evidence %s is not registered", setup.Path)
+		}
+	})
+	t.Run("PhaseIntegrationQueued with the setup of the verification worktree", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateVerifying)
+		id := r.implementerOf(phase1)
+		p := r.queued(phase1)
+		setup := ref(t, domain.CheckEvidencePath(domain.CandidateSetupDir(id, 1, "deps")))
+		p.Evidence = append([]domain.ArtifactRef{setup}, p.Evidence...)
+		r.do(p)
+		for _, ev := range p.Evidence {
+			if !slices.Contains(r.state.Artifacts, ev) {
+				t.Errorf("the evidence %s is not registered", ev.Path)
+			}
+		}
+	})
+	t.Run("AttemptScheduled", func(t *testing.T) {
+		r := reachPhase(t, domain.PhaseStateReady)
+		id := r.newAttempt()
+		worktree := domain.PhaseWorktree(1, phase1)
+		deps := ref(t, domain.CheckEvidencePath(domain.SetupDir(worktree, 1, "deps")))
+		build := ref(t, domain.CheckEvidencePath(domain.SetupDir(worktree, 1, "build")))
+		input := ref(t, domain.AttemptInputPath(id))
+		p := withBinding(domain.AttemptScheduled{AttemptID: id, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1,
+			SessionID: sessionOf(id), Input: input, Evidence: []domain.ArtifactRef{deps, build}})
+		before := len(r.state.Artifacts)
+		r.do(p)
+		// The references are registered in the order of ArtifactRefs: the binding, the
+		// input and then the evidence.
+		want := []domain.ArtifactRef{p.Binding, input, deps, build}
+		if got := r.state.Artifacts[before:]; !slices.Equal(got, want) {
+			t.Errorf("registered %v, want %v", got, want)
+		}
+		// The evidence of an earlier Attempt of the same worktree is shared when the
+		// content agrees, and a path with other content is refused.
+		other := r.newAttempt()
+		again := withBinding(domain.AttemptScheduled{AttemptID: other, Role: domain.RoleCoordinator, SessionID: sessionOf(other),
+			Evidence: []domain.ArtifactRef{refWith(t, deps.Path, "another run of the setup command")}})
+		r.reject(again, inv)
+		again.Evidence = []domain.ArtifactRef{deps}
+		r.do(again)
+		if got := countRef(r.state.Artifacts, deps); got != 1 {
+			t.Errorf("the setup evidence is listed %d times", got)
 		}
 	})
 }

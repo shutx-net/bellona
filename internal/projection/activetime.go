@@ -16,11 +16,12 @@ import (
 // argument, because the projection reads no clock. The intervals are the ones of
 // the Attempts and the verification intervals of State.Verifications: a Phase is
 // charged from PhaseVerificationStarted to the event that moves it out of
-// Verifying, and the Run from FinalVerificationStarted to the event that leaves
-// FinalVerification. The preparation of the Run and the setup of a workspace are
-// not charged: no event marks their start, and every command is bounded by its
-// own timeout. The seam for a later milestone: M2 adds one interval per
-// continuation Turn of an Attempt.
+// Verifying or suspends the Run (and again from the RunResumed that follows, when
+// the Phase is still Verifying), and the Run from FinalVerificationStarted to the
+// event that leaves FinalVerification. The preparation of the Run and the setup
+// of a workspace are not charged: no event marks their start, and every command
+// is bounded by its own timeout. The seam for a later milestone: M2 adds one
+// interval per continuation Turn of an Attempt.
 
 // interval is a half-open stretch of wall-clock time.
 type interval struct{ start, end time.Time }

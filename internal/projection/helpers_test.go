@@ -445,10 +445,10 @@ func reachRun(tb testing.TB, target domain.RunState) *run {
 	case domain.RunStateExecuting:
 		r.toExecuting()
 	case domain.RunStateFinalVerification:
-		r.toExecuting()
+		r.toExecuting().acceptAll()
 		r.do(r.finalStarted())
 	case domain.RunStateFinalEvaluation:
-		r.toExecuting()
+		r.toExecuting().acceptAll()
 		r.do(r.finalStarted()).do(domain.FinalEvaluationStarted{})
 	case domain.RunStateWaitingForUser, domain.RunStateBlocked, domain.RunStateRecoveryRequired:
 		r.toExecuting()

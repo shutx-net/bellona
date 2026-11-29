@@ -151,7 +151,7 @@ func runEdgePrefix(t *testing.T, edge fsm.Edge, resume string) (*run, domain.Pay
 	case domain.EventPlanChangesRequested:
 		return reachRun(t, from), domain.PlanChangesRequested{Feedback: ref(t, "plans/rev-0001/feedback.json")}
 	case domain.EventFinalVerificationStarted:
-		r := reachRun(t, from)
+		r := reachRun(t, from).acceptAll() // row run-11: every Phase is Accepted
 		return r, r.finalStarted()
 	case domain.EventReplanningStarted:
 		cause := map[string]domain.ReplanCause{

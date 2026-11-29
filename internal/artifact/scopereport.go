@@ -16,6 +16,11 @@ const ScopeReportSchemaVersion = 1
 // set and sets Truncated.
 const MaxScopeReportChanges = 65536
 
+// MaxScopeReportCommits is the largest number of commits that a scope report
+// lists in Commits. The engine lists the first MaxScopeReportCommits commits of
+// base..head that have a violation and sets Truncated when there are more.
+const MaxScopeReportCommits = 1024
+
 // ChangeStatus says how a path differs from the base commit.
 type ChangeStatus string
 
@@ -61,6 +66,23 @@ type FileChange struct {
 	Status ChangeStatus `json:"status"`
 }
 
+// CommitScope is the violation of one commit that the Implementer made: the
+// paths that this commit changed which no change-scope pattern matches, which
+// match a protected pattern without a step that allows them, or which involve a
+// gitlink. The lists have the form of the lists of ScopeReport (sorted, unique
+// repository paths), and each is absent when empty. At least one is present: a
+// commit without a violation has no entry.
+//
+// The paths are those of the commit's own change, so a path that a later commit
+// reverts is still named here, although it is not in the net change set of the
+// report.
+type CommitScope struct {
+	Commit     domain.CommitID `json:"commit"`
+	OutOfScope []string        `json:"outOfScope,omitzero"`
+	Protected  []string        `json:"protected,omitzero"`
+	Gitlinks   []string        `json:"gitlinks,omitzero"`
+}
+
 // ScopeReport is the result of the scope inspection of one Implementer Attempt
 // (SPEC §10.2 step 2, R-INT-03, R-ART-07, R-VER-07): the change set that the
 // engine computed from the worktree, compared with the change scope, with the
@@ -72,6 +94,12 @@ type FileChange struct {
 // them: slash-separated, in clean form, sorted in byte order and without
 // repeats. Reported and actual changes are compared, never trusted: a difference
 // between them is recorded here and is not a failure by itself.
+//
+// The net change set hides a commit that adds a file and a later commit that
+// removes it again, and the candidate keeps the Implementer's commits in the
+// integration history. So the engine also inspects every commit of base..head
+// on its own (Commits), and a change that involves a gitlink, a submodule or an
+// embedded repository, is a violation in M1b (Gitlinks).
 type ScopeReport struct {
 	SchemaVersion int              `json:"schemaVersion"`
 	AttemptID     domain.AttemptID `json:"attemptId"`
@@ -98,8 +126,23 @@ type ScopeReport struct {
 	// ReportedUnchanged lists the paths that the Implementer reported and that
 	// are not in the change set.
 	ReportedUnchanged []string `json:"reportedUnchanged"`
-	// Truncated is set when the change set exceeded MaxScopeReportChanges and the
-	// report holds only the first changes. The inspection is then incomplete.
+	// Gitlinks lists the changed paths whose change involves a gitlink (a
+	// submodule or an embedded repository: a tree entry of mode 160000), as added,
+	// removed or changed. It is a subset of the changed paths. M1b treats such a
+	// change as a violation.
+	Gitlinks []string `json:"gitlinks,omitzero"`
+	// Commits has one entry for each commit of base..head that has a violation, in
+	// history order (oldest first), at most MaxScopeReportCommits entries. It
+	// names what the net change set cannot: a violation that a later commit
+	// reverted.
+	Commits []CommitScope `json:"commits,omitzero"`
+	// Truncated is set when the inspection is incomplete and the report holds only
+	// what the contract can hold: the change set exceeded MaxScopeReportChanges,
+	// the commits exceeded MaxScopeReportCommits or the paths of their entries
+	// exceeded MaxScopeReportChanges together, or a path is one that the contract
+	// cannot hold (it has a backslash, is not valid UTF-8 or is not in clean form)
+	// and is left out. Such a path always fails the Phase: nothing that was not
+	// inspected passes.
 	Truncated bool `json:"truncated,omitzero"`
 }
 
@@ -110,10 +153,14 @@ type ScopeReport struct {
 //   - Changes has at most MaxScopeReportChanges entries, each with a
 //     repository-relative path (as for an Implementer's reported files) and a
 //     valid status, sorted by path and without a repeated path.
-//   - OutOfScope, Protected and Unreported are sorted, without repeats, and
-//     subsets of the changed paths.
+//   - OutOfScope, Protected, Unreported and Gitlinks are sorted, without repeats,
+//     and subsets of the changed paths.
 //   - ReportedUnchanged is sorted, without repeats, and disjoint from the changed
 //     paths. It is bounded only by the size of the Implementer's report.
+//   - Commits has at most MaxScopeReportCommits entries, each with a valid commit
+//     that no other entry has, lists that are sorted and without repeats (they
+//     need not be changed paths of the net change set), at least one non-empty
+//     list, and together at most MaxScopeReportChanges paths.
 func (r ScopeReport) Validate() error {
 	if r.SchemaVersion != ScopeReportSchemaVersion {
 		return invalid("/schemaVersion", "schema version %d is not supported, want %d", r.SchemaVersion, ScopeReportSchemaVersion)
@@ -154,13 +201,55 @@ func (r ScopeReport) Validate() error {
 		pointer string
 		paths   []string
 	}{
-		{"/outOfScope", r.OutOfScope}, {"/protected", r.Protected}, {"/unreported", r.Unreported},
+		{"/outOfScope", r.OutOfScope}, {"/protected", r.Protected}, {"/unreported", r.Unreported}, {"/gitlinks", r.Gitlinks},
 	} {
 		if err := checkPathList(l.pointer, l.paths, changed, true); err != nil {
 			return err
 		}
 	}
-	return checkPathList("/reportedUnchanged", r.ReportedUnchanged, changed, false)
+	if err := checkPathList("/reportedUnchanged", r.ReportedUnchanged, changed, false); err != nil {
+		return err
+	}
+	return checkCommitScopes(r.Commits)
+}
+
+// checkCommitScopes checks the Commits of a report: the bound on the entries,
+// the commits and the lists of each entry, and the bound on the paths of all
+// entries together.
+func checkCommitScopes(commits []CommitScope) error {
+	if n := len(commits); n > MaxScopeReportCommits {
+		return invalid("/commits", "%d commits exceed the limit of %d", n, MaxScopeReportCommits)
+	}
+	seen := make(map[domain.CommitID]struct{}, len(commits))
+	paths := 0
+	for i, c := range commits {
+		at := fmt.Sprintf("/commits/%d", i)
+		if err := c.Commit.Validate(); err != nil {
+			return invalidCause(at+"/commit", err)
+		}
+		if _, dup := seen[c.Commit]; dup {
+			return invalid(at+"/commit", "commit %s is listed twice", c.Commit)
+		}
+		seen[c.Commit] = struct{}{}
+		if len(c.OutOfScope)+len(c.Protected)+len(c.Gitlinks) == 0 {
+			return invalid(at, "commit %s has no violation: it has no entry", c.Commit)
+		}
+		for _, l := range []struct {
+			name  string
+			paths []string
+		}{
+			{"outOfScope", c.OutOfScope}, {"protected", c.Protected}, {"gitlinks", c.Gitlinks},
+		} {
+			if err := checkPathList(at+"/"+l.name, l.paths, nil, false); err != nil {
+				return err
+			}
+			paths += len(l.paths)
+		}
+		if paths > MaxScopeReportChanges {
+			return invalid(at, "the commits list more than %d paths together", MaxScopeReportChanges)
+		}
+	}
+	return nil
 }
 
 // checkPathList checks a sorted list of unique repository paths. With inChanged
@@ -187,13 +276,15 @@ func checkPathList(pointer string, paths []string, changed map[string]struct{}, 
 
 // Violation reports whether the inspection is a scope violation (SPEC §14.1,
 // R-INT-03, R-VER-07): HEAD left the lineage of the base commit, a changed path
-// is outside the change scope, or a protected file was changed without a step
-// that names it with the matching action. A truncated report is a violation
-// too, because the part of the change set that it does not hold was not
-// inspected. The differences between the reported and the actual files are not a
-// violation.
+// is outside the change scope, a protected file was changed without a step that
+// names it with the matching action, or a change involves a gitlink. A commit
+// with a violation of its own is one too, even when a later commit reverted it.
+// A truncated report is a violation too, because the part of the change set that
+// it does not hold was not inspected. The differences between the reported and
+// the actual files are not a violation.
 func (r ScopeReport) Violation() bool {
-	return !r.HeadDescendsFromBase || len(r.OutOfScope) > 0 || len(r.Protected) > 0 || r.Truncated
+	return !r.HeadDescendsFromBase || len(r.OutOfScope) > 0 || len(r.Protected) > 0 || len(r.Gitlinks) > 0 ||
+		len(r.Commits) > 0 || r.Truncated
 }
 
 // DecodeScopeReport strictly decodes and validates a scope report.

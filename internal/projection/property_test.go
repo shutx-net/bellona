@@ -35,6 +35,7 @@ func TestPropertyRandomEvents(t *testing.T) {
 	totalSteps, totalAccepted, episodes := 0, 0, 0
 	acceptedTypes := make(map[domain.EventType]int)
 	edgesSeen := make(map[oracleKey]bool)
+	withEvidence := 0
 	for seed := uint64(1); seed <= propertySeeds; seed++ {
 		w := &walker{
 			t: t,
@@ -62,6 +63,7 @@ func TestPropertyRandomEvents(t *testing.T) {
 			t.Errorf("seed %d: only %d of %d events were accepted (%.1f%%); the generator is too wild", seed, w.accepted, w.steps, 100*share)
 		}
 		t.Logf("seed %d: %d events, %d accepted, %d rejected", seed, w.steps, w.accepted, w.steps-w.accepted)
+		withEvidence += w.scheduledWithEvidence
 		totalSteps += w.steps
 		totalAccepted += w.accepted
 	}
@@ -82,7 +84,10 @@ func TestPropertyRandomEvents(t *testing.T) {
 			t.Errorf("no %s event was accepted in %d steps", typ, totalSteps)
 		}
 	}
-	t.Logf("accepted per event type: %v", acceptedTypes)
+	if withEvidence == 0 {
+		t.Errorf("no AttemptScheduled event with setup evidence was accepted in %d steps", totalSteps)
+	}
+	t.Logf("accepted per event type: %v; %d AttemptScheduled events carried setup evidence", acceptedTypes, withEvidence)
 	walked := 0
 	var unwalked []oracleKey
 	for k := range o.fixed {
@@ -118,6 +123,7 @@ type walker struct {
 	events []domain.Event
 
 	steps, episodeSteps, accepted int
+	scheduledWithEvidence         int
 	acceptedTypes                 map[domain.EventType]int
 	edgesSeen                     map[oracleKey]bool
 }
@@ -177,6 +183,9 @@ func (w *walker) step() {
 	w.checkAccepted(before, got, e)
 	w.accepted++
 	w.acceptedTypes[e.Type]++
+	if p, ok := e.Payload.(domain.AttemptScheduled); ok && len(p.Evidence) > 0 {
+		w.scheduledWithEvidence++
+	}
 	w.events = append(w.events, e)
 	w.state = got
 
@@ -507,6 +516,20 @@ func checkPipeline(fail func(string, ...any), before, after State, e domain.Even
 		if p.Commit != b.IntegrationHead {
 			fail("FinalVerificationStarted was applied at %q, the head is %q", p.Commit, b.IntegrationHead)
 		}
+		// Row run-11 (invariant 7): every Phase of the current revision is Accepted or
+		// Superseded, and no Attempt is active.
+		rev, _ := before.CurrentRevision()
+		for _, ph := range rev.Phases {
+			if ph.State != domain.PhaseStateAccepted && ph.State != domain.PhaseStateSuperseded {
+				fail("FinalVerificationStarted was applied while phase %s was %s", ph.ID, ph.State)
+			}
+		}
+		for _, at := range before.Attempts {
+			if at.State == domain.AttemptStateScheduled || at.State == domain.AttemptStateRunning ||
+				at.State == domain.AttemptStateWaitingForUser || at.State == domain.AttemptStateUnknown {
+				fail("FinalVerificationStarted was applied while attempt %s was %s", at.ID, at.State)
+			}
+		}
 	case domain.RunCompleted:
 		if p.IntegrationCommit != b.IntegrationHead {
 			fail("RunCompleted was applied at %q, the head is %q", p.IntegrationCommit, b.IntegrationHead)
@@ -546,8 +569,10 @@ func checkPipeline(fail func(string, ...any), before, after State, e domain.Even
 	}
 
 	// The verification intervals: one open interval for each Phase in Verifying and
-	// one for the Run in FinalVerification; the old intervals change only by being
-	// closed at the event time, and the new ones start at it.
+	// one for the Run in FinalVerification, except that a Phase is not charged while
+	// the Run is suspended or after it was cancelled; the old intervals change only
+	// by being closed at the event time, and the new ones start at it.
+	charged := !after.Run.State.Suspended() && after.Run.State != domain.RunStateCancelled
 	open, want := 0, 0
 	for _, v := range after.Verifications {
 		if v.End.IsZero() {
@@ -559,15 +584,20 @@ func checkPipeline(fail func(string, ...any), before, after State, e domain.Even
 	for _, r := range after.Revisions {
 		for _, ph := range r.Phases {
 			if ph.State == domain.PhaseStateVerifying {
-				want++
+				wantOpen := 0
+				if charged {
+					wantOpen = 1
+				}
+				want += wantOpen
 				found := 0
 				for _, v := range after.Verifications {
 					if v.Revision == r.Number && v.PhaseID == ph.ID && v.End.IsZero() {
 						found++
 					}
 				}
-				if found != 1 {
-					fail("phase %s of revision %d is Verifying and has %d open intervals", ph.ID, r.Number, found)
+				if found != wantOpen {
+					fail("phase %s of revision %d is Verifying in a Run that is %s and has %d open intervals, want %d",
+						ph.ID, r.Number, after.Run.State, found, wantOpen)
 				}
 			}
 		}
@@ -1079,6 +1109,7 @@ func (g *gen) attemptScheduled() domain.Payload {
 	if g.p(0.3) {
 		p.Input = g.ref(domain.AttemptInputPath(p.AttemptID))
 	}
+	p.Evidence = g.setupEvidence(p)
 	// The binding is finalized with the launch intent, at the path of the
 	// Attempt. The payload rules that reject a binding at another path are
 	// tested in package domain, so the reference is plain here: a plain
@@ -1086,6 +1117,32 @@ func (g *gen) attemptScheduled() domain.Payload {
 	// walks of the other events stay what they were.
 	p.Binding = ref(g.t, domain.AttemptBindingPath(p.AttemptID))
 	return p
+}
+
+// setupEvidence returns the evidence of the workspace setup that an Attempt may
+// refer to, drawn from the aux stream so that it does not change the walks of the
+// other events: usually none, sometimes the evidence records of one or two setup
+// commands of the worktree of the Attempt, and now and then a record that is not
+// setup evidence (a baseline check), which the payload rules refuse. The references
+// are plain: the same path always has the same content.
+func (g *gen) setupEvidence(p domain.AttemptScheduled) []domain.ArtifactRef {
+	aux := g.aux
+	if aux.Float64() > 0.25 {
+		return nil
+	}
+	worktree := domain.IntegrationWorktree
+	if p.Role == domain.RoleImplementer {
+		worktree = domain.PhaseWorktree(max(p.Revision, 1), p.PhaseID)
+	}
+	var out []domain.ArtifactRef
+	for _, command := range []string{"deps", "build"}[:1+aux.IntN(2)] {
+		dir := domain.SetupDir(worktree, 1+aux.IntN(2), command)
+		if aux.Float64() < 0.1 {
+			dir = domain.BaselineCheckDir(1+aux.IntN(2), command)
+		}
+		out = append(out, ref(g.t, domain.CheckEvidencePath(dir)))
+	}
+	return out
 }
 
 // usage returns what a host may report, drawn from the aux stream: nothing, or a

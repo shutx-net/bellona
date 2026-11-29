@@ -345,6 +345,17 @@ func TestActiveTimeChargesAnOpenVerificationInterval(t *testing.T) {
 // FinalVerificationStarted and the event that leaves FinalVerification.
 func TestVerificationIntervalsOfAnEventDrivenRun(t *testing.T) {
 	intervalsOf := func(s State) []VerificationInterval { return s.Verifications }
+	// runIntervals returns the intervals of the Run itself: the Phases of a Run in
+	// FinalVerification are Accepted and have intervals of their own.
+	runIntervals := func(s State) []VerificationInterval {
+		var out []VerificationInterval
+		for _, v := range s.Verifications {
+			if v.PhaseID == "" {
+				out = append(out, v)
+			}
+		}
+		return out
+	}
 	t.Run("a Phase is verified, then queued", func(t *testing.T) {
 		r := reachPhase(t, domain.PhaseStateRunning)
 		if got := intervalsOf(r.state); len(got) != 0 {
@@ -420,10 +431,10 @@ func TestVerificationIntervalsOfAnEventDrivenRun(t *testing.T) {
 		}
 	})
 	t.Run("final verification", func(t *testing.T) {
-		r := reachRun(t, domain.RunStateExecuting)
+		r := reachRun(t, domain.RunStateExecuting).acceptAll()
 		r.do(r.finalStarted())
 		started := timeAt(r.state.LastSeq)
-		if got, want := intervalsOf(r.state), []VerificationInterval{{Start: started}}; !reflect.DeepEqual(got, want) {
+		if got, want := runIntervals(r.state), []VerificationInterval{{Start: started}}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("open interval %+v, want %+v", got, want)
 		}
 		// The Planner Attempt of the prefix is charged as well; the open interval
@@ -431,11 +442,11 @@ func TestVerificationIntervalsOfAnEventDrivenRun(t *testing.T) {
 		if got := r.state.RunActiveTime(started.Add(time.Minute), 0) - r.state.RunActiveTime(started, 0); got != time.Minute {
 			t.Errorf("the open interval is charged %v after a minute, want a minute", got)
 		}
-		if got := r.state.PhaseActiveTime(1, phase1, started.Add(time.Minute), 0); got != 0 {
+		if got := r.state.PhaseActiveTime(1, phase1, started.Add(time.Minute), 0) - r.state.PhaseActiveTime(1, phase1, started, 0); got != 0 {
 			t.Errorf("a Phase is charged the final verification: %v", got)
 		}
 		r.do(r.completed())
-		got := intervalsOf(r.state)
+		got := runIntervals(r.state)
 		if len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) || got[0].PhaseID != "" || got[0].Revision != 0 {
 			t.Errorf("intervals %+v, want the final verification, closed at RunCompleted", got)
 		}
@@ -443,29 +454,29 @@ func TestVerificationIntervalsOfAnEventDrivenRun(t *testing.T) {
 	t.Run("the Run leaves final verification by suspension, resumes into it and by cancellation", func(t *testing.T) {
 		r := reachRun(t, domain.RunStateFinalVerification)
 		r.suspend(domain.RunStateBlocked)
-		if got := intervalsOf(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
+		if got := runIntervals(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
 			t.Fatalf("after the suspension: %+v", got)
 		}
 		r.do(domain.RunResumed{To: domain.RunStateFinalVerification})
-		if got := intervalsOf(r.state); len(got) != 2 || !got[1].End.IsZero() || !got[1].Start.Equal(timeAt(r.state.LastSeq)) {
+		if got := runIntervals(r.state); len(got) != 2 || !got[1].End.IsZero() || !got[1].Start.Equal(timeAt(r.state.LastSeq)) {
 			t.Fatalf("after the resumption: %+v", got)
 		}
 		r.do(domain.RunCancelled{Reason: domain.CancelReasonUserRequest})
-		if got := intervalsOf(r.state); len(got) != 2 || !got[1].End.Equal(timeAt(r.state.LastSeq)) {
+		if got := runIntervals(r.state); len(got) != 2 || !got[1].End.Equal(timeAt(r.state.LastSeq)) {
 			t.Fatalf("after the cancellation: %+v", got)
 		}
 	})
 	t.Run("final verification that fails returns to Planning", func(t *testing.T) {
 		r := reachRun(t, domain.RunStateFinalVerification)
 		r.do(domain.ReplanningStarted{Cause: domain.ReplanCauseFinalVerificationFailed})
-		if got := intervalsOf(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
+		if got := runIntervals(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
 			t.Fatalf("intervals %+v", got)
 		}
 	})
 	t.Run("a Run that goes to the final evaluation closes it", func(t *testing.T) {
 		r := reachRun(t, domain.RunStateFinalVerification)
 		r.do(domain.FinalEvaluationStarted{})
-		if got := intervalsOf(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
+		if got := runIntervals(r.state); len(got) != 1 || !got[0].End.Equal(timeAt(r.state.LastSeq)) {
 			t.Fatalf("intervals %+v", got)
 		}
 	})

@@ -111,6 +111,10 @@ func TestM1bLayoutPaths(t *testing.T) {
 		{ScopeReportPath(id, 1), "attempts/attempt-0123456789abcdef/evidence/0001/scope.json"},
 		{ScopeReportPath(id, 42), "attempts/attempt-0123456789abcdef/evidence/0042/scope.json"},
 		{CandidateCheckDir(id, 1, "unit"), "attempts/attempt-0123456789abcdef/evidence/0001/checks/unit"},
+		{CandidateSetupDir(id, 1, "deps"), "attempts/attempt-0123456789abcdef/evidence/0001/setup/deps"},
+		{CandidateSetupDir(id, 42, "go.mod_download"), "attempts/attempt-0123456789abcdef/evidence/0042/setup/go.mod_download"},
+		{CheckEvidencePath(CandidateSetupDir(id, 1, "deps")), "attempts/attempt-0123456789abcdef/evidence/0001/setup/deps/evidence.json"},
+		{CheckLogPath(CandidateSetupDir(id, 1, "deps"), LogStderr), "attempts/attempt-0123456789abcdef/evidence/0001/setup/deps/stderr.log"},
 		{BaselineCheckDir(1, "unit"), "verification/baseline/0001/unit"},
 		{BaselineCheckDir(12, "go.test"), "verification/baseline/0012/go.test"},
 		{FinalCheckDir(3, "lint"), "verification/final/0003/lint"},
@@ -124,6 +128,10 @@ func TestM1bLayoutPaths(t *testing.T) {
 		{FinalWorktree, "final"},
 		{PhaseWorktree(1, "phase-01"), "rev-0001/phase-01"},
 		{PhaseWorktree(12, "a.b_c-d"), "rev-0012/a.b_c-d"},
+		{VerifyWorktree(1, "phase-01"), "verify/rev-0001/phase-01"},
+		{VerifyWorktree(12, "a.b_c-d"), "verify/rev-0012/a.b_c-d"},
+		{RoundWorktree(VerifyWorktree(1, "phase-01"), 1), "verify/rev-0001/phase-01/0001"},
+		{RoundWorktree(VerifyWorktree(9999, "phase-01"), 9999), "verify/rev-9999/phase-01/9999"},
 	}
 	for _, c := range checks {
 		if c.got != c.want {
@@ -147,6 +155,7 @@ func TestM1bLayoutPathsForTheLongestNames(t *testing.T) {
 	}
 	dirs := []string{
 		CandidateCheckDir(id, 9999, command),
+		CandidateSetupDir(id, 9999, command),
 		BaselineCheckDir(9999, command),
 		FinalCheckDir(9999, command),
 		SetupDir(IntegrationWorktree, 9999, command),
@@ -169,6 +178,57 @@ func TestM1bLayoutPathsForTheLongestNames(t *testing.T) {
 	// The worktree names are file system names that stay valid for the longest Phase ID.
 	if name := PhaseWorktree(9999, phase); len(name) != len("rev-9999/")+64 {
 		t.Errorf("PhaseWorktree = %q", name)
+	}
+	if name := VerifyWorktree(9999, phase); len(name) != len("verify/rev-9999/")+64 {
+		t.Errorf("VerifyWorktree = %q", name)
+	}
+}
+
+// TestVerifyWorktreeNamesTheRoundsOfTheVerificationOfAPhase checks that the
+// verification worktrees have a name of their own, apart from the other
+// worktrees and from the rounds of the Phase worktree they verify, and that every
+// round path is a clean relative path for the longest Phase ID.
+func TestVerifyWorktreeNamesTheRoundsOfTheVerificationOfAPhase(t *testing.T) {
+	phase := PhaseID(strings.Repeat("p", 64))
+	if err := phase.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]string{
+		"integration":          IntegrationWorktree,
+		"final":                FinalWorktree,
+		"phase worktree":       PhaseWorktree(1, "phase-01"),
+		"verify worktree":      VerifyWorktree(1, "phase-01"),
+		"verify, other phase":  VerifyWorktree(1, "phase-02"),
+		"verify, other rev":    VerifyWorktree(2, "phase-01"),
+		"phase worktree of 02": PhaseWorktree(1, "phase-02"),
+	}
+	for a, na := range names {
+		for b, nb := range names {
+			if a == b {
+				continue
+			}
+			// No name is the prefix of another one, so no round of one worktree can lie
+			// inside the directory of another.
+			if na == nb || strings.HasPrefix(na+"/", nb+"/") {
+				t.Errorf("the name of the %s (%q) equals or lies inside the name of the %s (%q)", a, na, b, nb)
+			}
+		}
+	}
+	if got := VerifyWorktree(1, "phase-01"); got != "verify/"+PhaseWorktree(1, "phase-01") {
+		t.Errorf("VerifyWorktree = %q, want the Phase worktree name below verify/", got)
+	}
+	seen := make(map[string]bool)
+	for _, name := range []string{VerifyWorktree(1, phase), VerifyWorktree(9999, phase)} {
+		for _, round := range []int{1, 2, 999, 9999} {
+			got := RoundWorktree(name, round)
+			if path.Clean(got) != got || path.IsAbs(got) || strings.HasPrefix(got, "../") || strings.ContainsAny(got, "\\\x00") {
+				t.Errorf("RoundWorktree(%q, %d) = %q is not a clean relative path", name, round, got)
+			}
+			if seen[got] {
+				t.Errorf("RoundWorktree(%q, %d) = %q repeats a path", name, round, got)
+			}
+			seen[got] = true
+		}
 	}
 }
 
@@ -247,12 +307,15 @@ func TestCheckPathsAreClassifiedAndReserved(t *testing.T) {
 	other := AttemptID("attempt-fedcba9876543210")
 	dirs := []string{
 		CandidateCheckDir(id, 1, "unit"),
+		CandidateSetupDir(id, 1, "deps"),
+		CandidateSetupDir(other, 9999, "go.mod"),
 		BaselineCheckDir(1, "unit"),
 		FinalCheckDir(2, "lint"),
 		SetupDir(IntegrationWorktree, 1, "deps"),
 		SetupDir(PhaseWorktree(1, "phase-01"), 3, "deps"),
 		"verification/x/y",
 		"attempts/x/evidence/y/checks/z",
+		"attempts/x/evidence/y/setup/z",
 	}
 	for _, dir := range dirs {
 		evidence := CheckEvidencePath(dir)
@@ -307,6 +370,18 @@ func TestCheckPathsAreClassifiedAndReserved(t *testing.T) {
 		"attempts/" + string(id) + "/evidence/0001/checks",
 		"attempts/" + string(id) + "/evidence/0001/check/unit/stdout.log",
 		"attempts/" + string(id) + "/evidence/0001/Checks/unit/stdout.log",
+		"attempts/" + string(id) + "/evidence/0001/setup/stdout.log", // no directory of a command
+		"attempts/" + string(id) + "/evidence/0001/setup/evidence.json",
+		"attempts/" + string(id) + "/evidence/0001/setup",
+		"attempts/" + string(id) + "/evidence/0001/Setup/deps/stdout.log",
+		"attempts/" + string(id) + "/evidence/0001/setups/deps/stdout.log",
+		"attempts/" + string(id) + "/evidence/0001/set-up/deps/evidence.json",
+		"attempts/" + string(id) + "/evidence/setup/deps/stdout.log", // no run number
+		"attempts/" + string(id) + "/evidence/setup/deps/evidence.json",
+		"attempts/" + string(id) + "/evidence/0001/setup/deps/events.jsonl",
+		"attempts/" + string(id) + "/evidence/0001/setup//stdout.log",
+		"attempts/" + string(id) + "/turns/0001/setup/deps/stdout.log",
+		"x/attempts/" + string(id) + "/evidence/0001/setup/deps/stdout.log",
 		"attempts/" + string(id) + "/evidence/checks/unit/stdout.log", // no run number
 		"attempts/" + string(id) + "/evidences/0001/checks/unit/stdout.log",
 		"attempts//evidence/0001/checks/unit/stdout.log",
@@ -329,11 +404,12 @@ func TestCheckPathsAreClassifiedAndReserved(t *testing.T) {
 	}
 
 	// The scope report, the Attempt input, the plan input and the evidence of a
-	// check are artifacts, never reserved.
+	// check or a setup command are artifacts, never reserved.
 	for _, p := range []string{
 		ScopeReportPath(id, 1), AttemptInputPath(id), PlanInputPath, VerificationDir,
 		CheckEvidencePath(BaselineCheckDir(1, "unit")),
 		CheckEvidencePath(CandidateCheckDir(id, 1, "unit")),
+		CheckEvidencePath(CandidateSetupDir(id, 1, "deps")),
 		"verification/baseline/0001/unit", // the directory itself
 	} {
 		if IsReservedPath(p) {
@@ -387,6 +463,46 @@ func TestCheckPathsAreClassifiedAndReserved(t *testing.T) {
 	// The scope report is not a check evidence record or a log.
 	if p := ScopeReportPath(id, 1); IsCheckEvidencePath(p) || IsCheckLogPath(p) {
 		t.Errorf("%q is classified as the evidence or a log of a command", p)
+	}
+}
+
+// TestCandidateSetupAndChecksNeverShareAPath: the setup commands of the
+// verification worktree and the checks of the candidate lie in different
+// directories of the same run, whatever the names are, and neither collides with
+// the scope report.
+func TestCandidateSetupAndChecksNeverShareAPath(t *testing.T) {
+	for _, id := range []AttemptID{"attempt-0123456789abcdef", "attempt-ffffffffffffffff"} {
+		for _, run := range []int{1, 4321, 9999} {
+			report := ScopeReportPath(id, run)
+			for _, name := range []string{"deps", "unit", "scope.json", "setup", "checks", "evidence.json", "stdout.log", strings.Repeat("c", 64)} {
+				setup, check := CandidateSetupDir(id, run, name), CandidateCheckDir(id, run, name)
+				if setup == check || strings.HasPrefix(setup, check+"/") || strings.HasPrefix(check, setup+"/") {
+					t.Errorf("setup %q and check %q collide", setup, check)
+				}
+				if setup == report || strings.HasPrefix(setup, report+"/") || strings.HasPrefix(report, setup+"/") {
+					t.Errorf("setup %q collides with the scope report %q", setup, report)
+				}
+				for _, p := range []string{setup, CheckEvidencePath(setup), CheckLogPath(setup, LogStdout), CheckLogPath(setup, LogStderr)} {
+					if err := ValidateRunPath(p); err != nil {
+						t.Errorf("path %q is not a valid Run path: %v", p, err)
+					}
+					if len(p) > MaxPathBytes {
+						t.Errorf("path %q is %d bytes long, the limit is %d", p, len(p), MaxPathBytes)
+					}
+					if IsScopeReportPath(id, p) {
+						t.Errorf("IsScopeReportPath(%q) = true", p)
+					}
+				}
+				if !IsCheckEvidencePath(CheckEvidencePath(setup)) || IsCheckLogPath(CheckEvidencePath(setup)) || IsReservedPath(CheckEvidencePath(setup)) {
+					t.Errorf("the evidence of setup command %q is misclassified", name)
+				}
+				for _, l := range []LogName{LogStdout, LogStderr} {
+					if p := CheckLogPath(setup, l); !IsCheckLogPath(p) || !IsReservedPath(p) || IsCheckEvidencePath(p) {
+						t.Errorf("the log %q of setup command %q is misclassified", p, name)
+					}
+				}
+			}
+		}
 	}
 }
 

@@ -21,9 +21,9 @@ const (
 	// and the usage of the four completion events (M1a). Version 3 adds the
 	// members of the workspace pipeline (M1b): the base commit and the
 	// evidence of RunPrepared, the evidence of RunSuspended and
-	// RunCompleted, the base commit and the input of AttemptScheduled, the
-	// detail and the evidence of PhaseRecovering, the candidate of
-	// PhaseIntegrationQueued, the integration intent of
+	// RunCompleted, the base commit, the input and the setup evidence of
+	// AttemptScheduled, the detail and the evidence of PhaseRecovering, the
+	// candidate of PhaseIntegrationQueued, the integration intent of
 	// PhaseIntegrationStarted, the observed integration commit of
 	// PhaseAccepted, the commit of FinalVerificationStarted and the final
 	// integration commit of RunCompleted. No event type was added.

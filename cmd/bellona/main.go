@@ -19,6 +19,13 @@
 // error, 2 for a usage error, 3 for a Run that is suspended (Blocked or
 // RecoveryRequired, with the reason and the detail on standard output) and 4 for
 // a Run that is Cancelled.
+//
+// A process that executes a Run must not die and leave an agent behind that
+// nothing supervises. So run and resume cancel the Run on SIGINT, SIGTERM and
+// SIGQUIT, and on SIGHUP unless the process started with SIGHUP ignored (nohup
+// keeps working), until the Run is closed; and no process gets SIGPIPE from a
+// closed standard output or error: the write fails with EPIPE, which the command
+// reports like any write error (surviveClosedPipe).
 package main
 
 import (
@@ -90,27 +97,71 @@ type deps struct {
 	// lookPath finds an executable by its bare name (exec.LookPath in main). It
 	// is asked for claude and git, and never for anything else.
 	lookPath func(file string) (string, error)
-	// notify starts the delivery of the interrupt and termination signals and
-	// returns the channel that receives them and the function that stops the
-	// delivery. Only run and resume call it, so that a read command still ends
-	// on Ctrl-C.
-	notify func() (signals <-chan os.Signal, stop func())
+	// notify starts the delivery of the given signals and returns the channel
+	// that receives them and the function that stops the delivery. Only run and
+	// resume call it, with the signals that cancel a Run (cancelSignals), so that
+	// a read command still ends on Ctrl-C.
+	notify func(sigs ...os.Signal) (signals <-chan os.Signal, stop func())
+	// hupIgnored is true when the process started with SIGHUP ignored, as a
+	// process that nohup started does. It must be read before the first call of
+	// notify, which makes a signal that was ignored deliverable.
+	hupIgnored bool
 }
 
 func main() {
+	hupIgnored := signal.Ignored(syscall.SIGHUP)
+	surviveClosedPipe()
 	os.Exit(run(os.Args[1:], deps{
-		stdout:   os.Stdout,
-		stderr:   os.Stderr,
-		getenv:   os.Getenv,
-		environ:  os.Environ,
-		getwd:    os.Getwd,
-		lookPath: exec.LookPath,
-		notify: func() (<-chan os.Signal, func()) {
-			ch := make(chan os.Signal, 1)
-			signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
-			return ch, func() { signal.Stop(ch) }
-		},
+		stdout:     os.Stdout,
+		stderr:     os.Stderr,
+		getenv:     os.Getenv,
+		environ:    os.Environ,
+		getwd:      os.Getwd,
+		lookPath:   exec.LookPath,
+		notify:     notifySignals,
+		hupIgnored: hupIgnored,
 	}))
+}
+
+// notifySignals is deps.notify of the real process: signal.Notify for sigs and
+// signal.Stop. The channel has room for a few signals, because Notify never
+// blocks and drops a signal that finds the channel full.
+func notifySignals(sigs ...os.Signal) (<-chan os.Signal, func()) {
+	ch := make(chan os.Signal, 4)
+	signal.Notify(ch, sigs...)
+	return ch, func() { signal.Stop(ch) }
+}
+
+// cancelSignals lists the signals that cancel a Run (SPEC §15): the interrupt
+// of the terminal, the termination request, SIGQUIT, and the hangup of the
+// terminal that a session closes, which is left out when the process started
+// with it ignored: a process that was started to outlive its session must keep
+// doing so (signal.Notify would make an ignored SIGHUP deliverable again).
+// Without them the process would be killed in the middle of a Run and leave an
+// agent behind that nothing supervises.
+func cancelSignals(hupIgnored bool) []os.Signal {
+	sigs := []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT}
+	if !hupIgnored {
+		sigs = append(sigs, syscall.SIGHUP)
+	}
+	return sigs
+}
+
+// surviveClosedPipe keeps a closed standard output or error from killing the
+// process. By default Go ends a process that writes to a closed pipe on file
+// descriptor 1 or 2 with SIGPIPE, which would end a Run in the middle of its
+// execution (bellona run ... | head -1, or a log reader that went away). When the
+// program asks for SIGPIPE, such a write fails with EPIPE instead, and the
+// command reports it as a write error.
+//
+// The signal is asked for with signal.Notify and the channel is never read
+// (Notify drops what finds it full), not ignored with signal.Ignore: an ignored
+// signal stays ignored in every process that Bellona starts, Git, the setup
+// commands, the checks and the agent host among them, and a process that has
+// SIGPIPE ignored does not end when its output is closed, while a signal that
+// has a handler goes back to its default in a started process.
+func surviveClosedPipe() {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 }
 
 // run executes the command line args (without the program name) and returns the

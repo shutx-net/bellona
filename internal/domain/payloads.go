@@ -19,8 +19,8 @@ import (
 // AttemptCancelled) under EventSchemaVersion 2, and added no event type. M1b
 // added, under EventSchemaVersion 3 and again without a new event type, the base
 // commit and the baseline evidence of RunPrepared, the evidence of RunSuspended
-// and RunCompleted, the base commit and the input of AttemptScheduled, the
-// detail and the evidence of PhaseRecovering, the candidate of
+// and RunCompleted, the base commit, the input and the setup evidence of
+// AttemptScheduled, the detail and the evidence of PhaseRecovering, the candidate of
 // PhaseIntegrationQueued, the integration intent of PhaseIntegrationStarted, the
 // observed integration commit of PhaseAccepted, the commit of
 // FinalVerificationStarted and the final integration commit of RunCompleted.
@@ -244,6 +244,16 @@ func verificationEvidence(at string, r ArtifactRef) error {
 	return nil
 }
 
+// setupEvidence is the accept function of the evidence of AttemptScheduled: the
+// evidence record of one run of a workspace setup command under
+// verification/setup/.
+func setupEvidence(at string, r ArtifactRef) error {
+	if !strings.HasPrefix(r.Path, VerificationDir+"/setup/") || !IsCheckEvidencePath(r.Path) {
+		return invalidField(at+"/path", "%q is not the evidence record of a setup command run under %s/setup/", r.Path, VerificationDir)
+	}
+	return nil
+}
+
 // checkEvidenceRecord is the accept function of a list that holds evidence
 // records only, wherever a command ran: the evidence record of one run of a
 // command (IsCheckEvidencePath).
@@ -391,19 +401,34 @@ func (p PolicyAmended) Validate() error {
 // with the launch intent (R-REC-01). Its path is AttemptBindingPath(AttemptID).
 // Input, when present, refers to the fixed input of the Attempt that the engine
 // writes in the same commit (R-CTX-02); its path is AttemptInputPath(AttemptID).
+//
+// Evidence, when present, lists the evidence records of the workspace setup of
+// the worktree that the Attempt starts in: the setup commands that ran before the
+// launch, each the evidence record of one run of a command under
+// verification/setup/ (IsCheckEvidencePath). The engine finalizes the evidence
+// files in the same commit as the launch intent, so this event is what refers to
+// them: a file that no event refers to is no artifact (SPEC §12.2) and Open never
+// verifies it. A Planner Attempt, which starts in the integration worktree that
+// RunPrepared already covers, has none.
 type AttemptScheduled struct {
-	AttemptID  AttemptID   `json:"attemptId"`
-	Role       Role        `json:"role"`
-	Revision   int         `json:"revision,omitzero"`
-	PhaseID    PhaseID     `json:"phaseId,omitzero"`
-	SessionID  SessionID   `json:"sessionId,omitzero"`
-	BaseCommit CommitID    `json:"baseCommit"`
-	Binding    ArtifactRef `json:"binding"`
-	Input      ArtifactRef `json:"input,omitzero"`
+	AttemptID  AttemptID     `json:"attemptId"`
+	Role       Role          `json:"role"`
+	Revision   int           `json:"revision,omitzero"`
+	PhaseID    PhaseID       `json:"phaseId,omitzero"`
+	SessionID  SessionID     `json:"sessionId,omitzero"`
+	BaseCommit CommitID      `json:"baseCommit"`
+	Binding    ArtifactRef   `json:"binding"`
+	Input      ArtifactRef   `json:"input,omitzero"`
+	Evidence   []ArtifactRef `json:"evidence,omitzero"`
 }
 
-func (AttemptScheduled) EventType() EventType          { return EventAttemptScheduled }
-func (p AttemptScheduled) ArtifactRefs() []ArtifactRef { return refs(p.Binding, p.Input) }
+func (AttemptScheduled) EventType() EventType { return EventAttemptScheduled }
+
+// ArtifactRefs returns the binding, the input and then the evidence, in that
+// order.
+func (p AttemptScheduled) ArtifactRefs() []ArtifactRef {
+	return refs(append([]ArtifactRef{p.Binding, p.Input}, p.Evidence...)...)
+}
 func (p AttemptScheduled) Validate() error {
 	if err := requireID("/attemptId", p.AttemptID); err != nil {
 		return err
@@ -427,6 +452,9 @@ func (p AttemptScheduled) Validate() error {
 		if err := checkFixedPath("/input", p.Input, AttemptInputPath(p.AttemptID)); err != nil {
 			return err
 		}
+	}
+	if err := checkRefList("/evidence", p.Evidence, setupEvidence); err != nil {
+		return err
 	}
 	switch p.Role {
 	case RoleImplementer:
@@ -724,7 +752,8 @@ func (p FinalEvaluationRetried) Validate() error {
 // WaitingForUser. Detail is optional text. Evidence is optional: the evidence
 // records of the failed baseline, setup or final verification that caused the
 // suspension, each the evidence record of one run of a command
-// (IsCheckEvidencePath).
+// (IsCheckEvidencePath): that includes the setup of the verification worktree of
+// a candidate (CandidateSetupDir).
 type RunSuspended struct {
 	To          RunState      `json:"to"`
 	Reason      SuspendReason `json:"reason"`
@@ -836,7 +865,8 @@ func (p PhaseVerificationStarted) Validate() error {
 // Evidence is optional: the scope report of an Attempt (a scope violation) and
 // the evidence records of the checks that failed, each either the scope report
 // of the Attempt whose directory holds it or the evidence record of one run of a
-// command (IsCheckEvidencePath).
+// command (IsCheckEvidencePath): a check of the candidate, or the setup of the
+// verification worktree that the checks run in (CandidateSetupDir).
 type PhaseRecovering struct {
 	Revision int                `json:"revision"`
 	PhaseID  PhaseID            `json:"phaseId"`
@@ -882,9 +912,11 @@ func (p PhaseEvaluationStarted) Validate() error           { return checkPhaseRe
 // AttemptID is the Implementer Attempt whose change set was snapshotted,
 // Candidate the candidate commit and Tree its tree. Evidence has at least one
 // entry: exactly one is the scope report of the Attempt (IsScopeReportPath), and
-// the others are the evidence records of the checks that ran against the
+// the others are the evidence records of the commands that ran against the
 // candidate, each below the evidence directory of the Attempt
-// (attempts/<attempt-id>/evidence/) and satisfying IsCheckEvidencePath.
+// (attempts/<attempt-id>/evidence/) and satisfying IsCheckEvidencePath: the
+// checks (CandidateCheckDir) and the setup of the verification worktree in which
+// they ran (CandidateSetupDir).
 type PhaseIntegrationQueued struct {
 	Revision  int           `json:"revision"`
 	PhaseID   PhaseID       `json:"phaseId"`
