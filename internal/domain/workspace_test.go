@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"testing"
 )
@@ -168,6 +169,76 @@ func TestM1bLayoutPathsForTheLongestNames(t *testing.T) {
 	// The worktree names are file system names that stay valid for the longest Phase ID.
 	if name := PhaseWorktree(9999, phase); len(name) != len("rev-9999/")+64 {
 		t.Errorf("PhaseWorktree = %q", name)
+	}
+}
+
+// TestRoundWorktreeNamesOneRoundOfEveryWorktree checks the path of a round for
+// each worktree name, the first and the last round, and that the names of phase 1
+// are the prefixes and keep their values.
+func TestRoundWorktreeNamesOneRoundOfEveryWorktree(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		round int
+		want  string
+	}{
+		{IntegrationWorktree, 1, "integration/0001"},
+		{IntegrationWorktree, 2, "integration/0002"},
+		{IntegrationWorktree, 9999, "integration/9999"},
+		{FinalWorktree, 1, "final/0001"},
+		{FinalWorktree, 2, "final/0002"},
+		{FinalWorktree, 9999, "final/9999"},
+		{PhaseWorktree(1, "phase-01"), 1, "rev-0001/phase-01/0001"},
+		{PhaseWorktree(12, "a.b_c-d"), 345, "rev-0012/a.b_c-d/0345"},
+		{PhaseWorktree(9999, "phase-01"), 9999, "rev-9999/phase-01/9999"},
+	} {
+		got := RoundWorktree(c.name, c.round)
+		if got != c.want {
+			t.Errorf("RoundWorktree(%q, %d) = %q, want %q", c.name, c.round, got, c.want)
+		}
+		if !strings.HasPrefix(got, c.name+"/") {
+			t.Errorf("%q does not start with the worktree name %q and a slash", got, c.name)
+		}
+	}
+	// The names are the prefixes and keep the values of phase 1.
+	for _, c := range []struct{ got, want string }{
+		{IntegrationWorktree, "integration"},
+		{FinalWorktree, "final"},
+		{PhaseWorktree(1, "phase-01"), "rev-0001/phase-01"},
+	} {
+		if c.got != c.want {
+			t.Errorf("the worktree name is %q, want %q", c.got, c.want)
+		}
+	}
+}
+
+// TestRoundWorktreePathsStayRelativeForTheLongestPhaseID checks that every round
+// path of the longest Phase ID is a valid relative path in clean form, with
+// path.Clean as the judge, so that no file system function is involved, and that
+// distinct rounds give distinct paths.
+func TestRoundWorktreePathsStayRelativeForTheLongestPhaseID(t *testing.T) {
+	phase := PhaseID(strings.Repeat("p", 64))
+	if err := phase.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, name := range []string{IntegrationWorktree, FinalWorktree, PhaseWorktree(1, phase), PhaseWorktree(9999, phase)} {
+		for _, round := range []int{1, 2, 10, 999, 1000, 9998, 9999} {
+			got := RoundWorktree(name, round)
+			if path.Clean(got) != got || path.IsAbs(got) || got == "." || got == ".." || strings.HasPrefix(got, "../") {
+				t.Errorf("RoundWorktree(%q, %d) = %q is not a clean relative path", name, round, got)
+			}
+			if strings.ContainsAny(got, "\\\x00") {
+				t.Errorf("RoundWorktree(%q, %d) = %q holds a backslash or a NUL byte", name, round, got)
+			}
+			if seen[got] {
+				t.Errorf("RoundWorktree(%q, %d) = %q repeats a path", name, round, got)
+			}
+			seen[got] = true
+			// A round is the last four digits, so the round numbers sort as strings.
+			if len(got) != len(name)+len("/0000") {
+				t.Errorf("RoundWorktree(%q, %d) = %q, want the name, a slash and four digits", name, round, got)
+			}
+		}
 	}
 }
 

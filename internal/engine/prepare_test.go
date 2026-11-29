@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,8 +19,11 @@ import (
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/config"
 	"github.com/shutx-net/bellona/internal/domain"
+	"github.com/shutx-net/bellona/internal/manifest"
 	"github.com/shutx-net/bellona/internal/projection"
+	"github.com/shutx-net/bellona/internal/storage"
 	"github.com/shutx-net/bellona/internal/testutil/gitrepo"
+	"github.com/shutx-net/bellona/internal/verification"
 )
 
 // The workflow driver and the preparation of a Run (SPEC §6, §9, §10.2 step 1, §13;
@@ -99,11 +103,6 @@ func requireNoAgent(t testing.TB, p *pipeline, s projection.State) {
 	if p.rt != nil && p.rt.Starts() != 0 {
 		t.Errorf("the runtime was started %d times", p.rt.Starts())
 	}
-}
-
-// integrationWorktree returns the path of the integration worktree of the Run.
-func (p *pipeline) integrationWorktree(run *Run) string {
-	return filepath.Join(p.runDir(run.ID()), "worktrees", domain.IntegrationWorktree)
 }
 
 // integrationRefOf returns the commit that the integration ref of the Run names,
@@ -341,12 +340,23 @@ func TestPrepareTakesTheRunToPlanning(t *testing.T) {
 	run := p.create(nil)
 	runDir := p.runDir(run.ID())
 	base := headOf(t, p.repo)
-	worktree := p.integrationWorktree(run)
+	// The first round: integration/0001 below the workspace root, which does not exist
+	// before the preparation.
+	worktree := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+	if want := filepath.Join(runDir, "worktrees", "integration", "0001"); worktree != want {
+		t.Fatalf("the first round is %s, want %s", worktree, want)
+	}
 
 	s := execute(t, run)
 
 	if s.Run.State != domain.RunStatePlanning {
 		t.Fatalf("the Run is %s, want Planning (suspensions %+v)", s.Run.State, s.Run.Suspensions)
+	}
+	if got := p.integrationWorktree(run); got != worktree {
+		t.Errorf("the evidence names the integration worktree %s, want %s", got, worktree)
+	}
+	if rounds := p.worktreeRounds(run, domain.IntegrationWorktree); !slices.Equal(rounds, []int{1}) {
+		t.Errorf("the integration worktree has the rounds %v, want only 1", rounds)
 	}
 	want := []domain.EventType{domain.EventRunCreated, domain.EventManifestFrozen, domain.EventRunPrepared, domain.EventStrategySelected}
 	if got := preparedEvents(t, runDir); !slices.Equal(got, want) {
@@ -480,11 +490,16 @@ func TestPrepareWithoutSetupOrChecksTakesTheRunToPlanning(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(runDir, domain.VerificationDir)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a preparation without commands made verification/: %v", err)
 	}
-	// The ref and the worktree are made all the same.
+	// The ref and the worktree are made all the same: with no evidence to name it,
+	// the worktree of the Run is the highest existing round, which is the first.
 	if ref, ok := p.integrationRefOf(t, run); !ok || ref != string(headOf(t, p.repo)) {
 		t.Errorf("the integration ref is %q (exists %v)", ref, ok)
 	}
-	if got := gitrepo.Git(t, p.integrationWorktree(run), "rev-parse", "HEAD"); got != string(headOf(t, p.repo)) {
+	worktree := p.integrationWorktree(run)
+	if want := p.worktreeRound(run, domain.IntegrationWorktree, 1); worktree != want {
+		t.Errorf("the integration worktree is %s, want %s", worktree, want)
+	}
+	if got := gitrepo.Git(t, worktree, "rev-parse", "HEAD"); got != string(headOf(t, p.repo)) {
 		t.Errorf("the integration worktree is at %s", got)
 	}
 }
@@ -686,50 +701,17 @@ func TestPrepareGitFailureBlocksTheRun(t *testing.T) {
 		if lines := order.lines(t); len(lines) != 0 {
 			t.Errorf("commands ran after the Git failure: %v", lines)
 		}
-		if _, err := os.Stat(p.integrationWorktree(run)); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("the integration worktree exists: %v", err)
-		}
-		requireNoAgent(t, p, s)
-	})
-
-	// The path of the integration worktree is taken by something that is not a
-	// worktree: Bellona neither uses nor removes it.
-	t.Run("a path that is not a worktree", func(t *testing.T) {
-		order := newRecorder(t)
-		p := preparing(t, withCommands([]string{"install"}, []string{}, map[string]config.Command{
-			"install": shell(order.line("install")),
-		}))
-		run := p.create(nil)
-		taken := p.integrationWorktree(run)
-		if err := os.MkdirAll(taken, 0o750); err != nil {
-			t.Fatal(err)
-		}
-		keep := filepath.Join(taken, "mine.txt")
-		if err := os.WriteFile(keep, []byte("not Bellona's\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		s := execute(t, run)
-
-		got := suspension(t, s)
-		if s.Run.State != domain.RunStateBlocked || got.Reason != domain.SuspendReasonMissingEnvironment ||
-			!strings.Contains(got.Detail, "integration worktree") {
-			t.Errorf("the Run is %s with the suspension %+v", s.Run.State, got)
-		}
-		if data, err := os.ReadFile(keep); err != nil || string(data) != "not Bellona's\n" {
-			t.Errorf("the file in the way: %q, %v", data, err)
-		}
-		if lines := order.lines(t); len(lines) != 0 {
-			t.Errorf("commands ran after the Git failure: %v", lines)
+		if rounds := p.worktreeRounds(run, domain.IntegrationWorktree); len(rounds) != 0 {
+			t.Errorf("the integration worktree has the rounds %v after a Git failure", rounds)
 		}
 		requireNoAgent(t, p, s)
 	})
 }
 
-// Preparing again reuses the integration ref and the worktree, writes its evidence
-// and logs under the next run number, and leaves the files of the first run as they
-// were.
-func TestPrepareAgainReusesTheRefAndTheWorktreeUnderTheNextRunNumber(t *testing.T) {
+// Preparing again uses the same integration ref and takes the next round of the
+// worktree: it writes its evidence and logs under the next run number, and leaves
+// the worktree, the evidence and the logs of the first round as they were (R-WS-07).
+func TestPrepareAgainTakesTheNextWorktreeRound(t *testing.T) {
 	order := newRecorder(t)
 	ready := filepath.Join(t.TempDir(), "ready")
 	p := preparing(t, withCommands([]string{"install"}, []string{"unit-tests"}, map[string]config.Command{
@@ -739,12 +721,15 @@ func TestPrepareAgainReusesTheRefAndTheWorktreeUnderTheNextRunNumber(t *testing.
 	run := p.create(nil)
 	runDir := p.runDir(run.ID())
 	base := string(headOf(t, p.repo))
+	round1 := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+	round2 := p.worktreeRound(run, domain.IntegrationWorktree, 2)
 
 	first := execute(t, run)
 	if first.Run.State != domain.RunStateBlocked || suspension(t, first).Reason != domain.SuspendReasonBaselineFailed {
 		t.Fatalf("the first preparation: the Run is %s with %+v", first.Run.State, first.Run.Suspensions)
 	}
 	firstFiles := fileSet(t, filepath.Join(runDir, domain.VerificationDir))
+	firstWorktree := fileSet(t, round1)
 	refBefore, _ := p.integrationRefOf(t, run)
 
 	// The environment is fixed, and the Run resumes to Created. The driver goes on
@@ -765,42 +750,833 @@ func TestPrepareAgainReusesTheRefAndTheWorktreeUnderTheNextRunNumber(t *testing.
 	if got := preparedEvents(t, runDir); !slices.Equal(got, want) {
 		t.Errorf("the events are %v, want %v", got, want)
 	}
-	// Run 0001 is byte for byte what it was.
+	// The evidence and the logs of the first run are byte for byte what they were.
 	after := fileSet(t, filepath.Join(runDir, domain.VerificationDir))
 	for name, data := range firstFiles {
 		if got, ok := after[name]; !ok || string(got) != string(data) {
 			t.Errorf("verification/%s changed or disappeared", name)
 		}
 	}
-	// The second round is under 0002.
+	// The second round is under run number 0002, and it ran in the second worktree.
 	prepared := readEvents(t, runDir)[4].Payload.(domain.RunPrepared)
 	wantDirs := []string{domain.SetupDir(domain.IntegrationWorktree, 2, "install"), domain.BaselineCheckDir(2, "unit-tests")}
 	if len(prepared.Evidence) != 2 || evidenceDir(prepared.Evidence[0]) != wantDirs[0] || evidenceDir(prepared.Evidence[1]) != wantDirs[1] {
 		t.Fatalf("RunPrepared names the evidence %+v, want the records in %v", prepared.Evidence, wantDirs)
 	}
 	for _, dir := range wantDirs {
-		if ev := readEvidence(t, runDir, dir); !ev.Passed() {
-			t.Errorf("%s: %+v", dir, ev)
+		ev := readEvidence(t, runDir, dir)
+		if !ev.Passed() || ev.Workspace != round2 {
+			t.Errorf("%s: passed %v, workspace %s, want a passed run in %s", dir, ev.Passed(), ev.Workspace, round2)
 		}
 	}
-	if got := readEvidence(t, runDir, domain.BaselineCheckDir(1, "unit-tests")); got.Passed() {
-		t.Errorf("the evidence of the first run changed: %+v", got)
+	first1 := readEvidence(t, runDir, domain.BaselineCheckDir(1, "unit-tests"))
+	if first1.Passed() || first1.Workspace != round1 {
+		t.Errorf("the evidence of the first run changed: %+v", first1)
 	}
-	// The ref and the worktree are the ones of the first round.
+	// The ref is the one of the first round, and the worktrees are two.
 	if refAfter, _ := p.integrationRefOf(t, run); refAfter != refBefore || refAfter != base {
 		t.Errorf("the integration ref moved from %s to %s, the base commit is %s", refBefore, refAfter, base)
 	}
-	worktree := p.integrationWorktree(run)
-	for _, dir := range []string{domain.SetupDir(domain.IntegrationWorktree, 1, "install"), wantDirs[0]} {
+	for n, worktree := range map[int]string{1: round1, 2: round2} {
+		dir := domain.SetupDir(domain.IntegrationWorktree, n, "install")
 		if got := readCheckLog(t, runDir, dir, domain.LogStdout); got != resolvedPath(t, worktree)+"\n" {
 			t.Errorf("%s: the setup command ran in %q, want %s", dir, got, worktree)
 		}
+		if got := gitrepo.Git(t, worktree, "rev-parse", "HEAD"); got != base {
+			t.Errorf("round %d is at %s, want the base commit %s", n, got, base)
+		}
 	}
-	if list := gitrepo.Git(t, p.repo, "worktree", "list", "--porcelain"); strings.Count(list, "\nworktree ")+1 != 2 {
-		t.Errorf("the repository has more than the main worktree and the integration worktree:\n%s", list)
+	if list := gitrepo.Git(t, p.repo, "worktree", "list", "--porcelain"); strings.Count(list, "\nworktree ")+1 != 3 {
+		t.Errorf("the repository has more than the main worktree and the two rounds:\n%s", list)
+	}
+	// The first round's worktree was not touched, cleaned or reset.
+	sameFiles(t, "the worktree of the first round", firstWorktree, fileSet(t, round1))
+	if rounds := p.worktreeRounds(run, domain.IntegrationWorktree); !slices.Equal(rounds, []int{1, 2}) {
+		t.Errorf("the integration worktree has the rounds %v, want 1 and 2", rounds)
+	}
+	if got := p.integrationWorktree(run); got != round2 {
+		t.Errorf("the integration worktree of the prepared Run is %s, want the second round %s", got, round2)
 	}
 	if lines := order.lines(t); !slices.Equal(lines, []string{"install", "unit-tests", "install", "unit-tests"}) {
 		t.Errorf("the commands ran as %v, want the setup and the check twice", lines)
+	}
+}
+
+// byproductCheck is a check that passes only when the file byproduct.txt of its
+// working directory has exactly one line: the setup command of the tests below
+// appends one line to it, so a worktree that two rounds shared would hold two.
+const byproductCheck = `test "$(wc -l < byproduct.txt | tr -d ' ')" -eq 1`
+
+// The gap that a setup command or a check can leave a byproduct that Git does not
+// ignore in the worktree: a later round must be neither blocked by it nor run over
+// it. The first round blocks with baseline_failed; the second prepares in a fresh
+// worktree, where the setup command's line is the only one, and the byproduct of
+// the first round stays as it was.
+func TestPrepareByproductOfAFailedBaselineCannotBlockTheNextRound(t *testing.T) {
+	fixed := filepath.Join(t.TempDir(), "environment-fixed")
+	p := preparing(t, withCommands([]string{"install"}, []string{"environment", "byproduct"}, map[string]config.Command{
+		"install":     shell("echo line >> byproduct.txt"),
+		"environment": shell(fmt.Sprintf("test -e '%s'", fixed)),
+		"byproduct":   shell(byproductCheck),
+	}))
+	run := p.create(nil)
+	runDir := p.runDir(run.ID())
+	round1 := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+	round2 := p.worktreeRound(run, domain.IntegrationWorktree, 2)
+
+	first := execute(t, run)
+
+	if first.Run.State != domain.RunStateBlocked || suspension(t, first).Reason != domain.SuspendReasonBaselineFailed {
+		t.Fatalf("the first round: the Run is %s with %+v", first.Run.State, first.Run.Suspensions)
+	}
+	if got := readFileOf(t, filepath.Join(round1, "byproduct.txt")); got != "line\n" {
+		t.Fatalf("the setup command left %q in the first worktree", got)
+	}
+	// The byproduct is exactly what used to block a later round: Git does not ignore
+	// it, so the worktree is not clean.
+	if status := gitrepo.Git(t, round1, "status", "--porcelain"); !strings.Contains(status, "byproduct.txt") {
+		t.Fatalf("the first worktree is clean (%q): the byproduct does not exercise the gap", status)
+	}
+	before := fileSet(t, round1)
+	evidence1 := fileSet(t, filepath.Join(runDir, domain.VerificationDir))
+
+	writeFile(t, fixed, "")
+	mustPropose(t, run, domain.RunResumed{To: domain.RunStateCreated})
+	second := execute(t, run)
+
+	if second.Run.State != domain.RunStatePlanning {
+		t.Fatalf("the second round: the Run is %s with %+v (a reused worktree would hold two lines)", second.Run.State, second.Run.Suspensions)
+	}
+	prepared := readEvents(t, runDir)[4].Payload.(domain.RunPrepared)
+	wantDirs := []string{
+		domain.SetupDir(domain.IntegrationWorktree, 2, "install"),
+		domain.BaselineCheckDir(2, "environment"),
+		domain.BaselineCheckDir(2, "byproduct"),
+	}
+	if len(prepared.Evidence) != len(wantDirs) {
+		t.Fatalf("RunPrepared names %d evidence records, want %d", len(prepared.Evidence), len(wantDirs))
+	}
+	for i, dir := range wantDirs {
+		ev := readEvidence(t, runDir, dir)
+		if evidenceDir(prepared.Evidence[i]) != dir || !ev.Passed() || ev.Workspace != round2 {
+			t.Errorf("evidence %d: %s, passed %v, workspace %s; want %s, passed, %s", i, evidenceDir(prepared.Evidence[i]), ev.Passed(), ev.Workspace, dir, round2)
+		}
+	}
+	if got := readFileOf(t, filepath.Join(round2, "byproduct.txt")); got != "line\n" {
+		t.Errorf("the second worktree holds %q, want the one line of its own setup command", got)
+	}
+	// Round 1 and its evidence and logs are byte for byte what they were.
+	sameFiles(t, "the worktree of the first round", before, fileSet(t, round1))
+	for name, data := range evidence1 {
+		if got, ok := fileSet(t, filepath.Join(runDir, domain.VerificationDir))[name]; !ok || string(got) != string(data) {
+			t.Errorf("verification/%s changed or disappeared", name)
+		}
+	}
+	if rounds := p.worktreeRounds(run, domain.IntegrationWorktree); !slices.Equal(rounds, []int{1, 2}) {
+		t.Errorf("the rounds are %v, want 1 and 2", rounds)
+	}
+	// The loop finds the worktree of the round that committed RunPrepared.
+	if got, err := p.loopOf(run).preparedWorktree(); err != nil || got != round2 {
+		t.Errorf("preparedWorktree = %q, %v; want %s", got, err, round2)
+	}
+}
+
+// The same holds after Close: a setup command that was stopped by Close after it
+// wrote its line leaves a byproduct, and the next Open and Execute prepare in the
+// next round instead of finding a worktree that is not clean.
+func TestPrepareByproductOfAnInterruptedSetupCommandCannotBlockTheNextRound(t *testing.T) {
+	scratch := t.TempDir()
+	pidFile, ready := filepath.Join(scratch, "pid"), filepath.Join(scratch, "ready")
+	p := preparing(t, withCommands([]string{"install"}, []string{"byproduct"}, map[string]config.Command{
+		// The line is written first; the command then blocks until Close stops it, or, in
+		// the second round, ends.
+		"install":   shell(fmt.Sprintf("echo line >> byproduct.txt; if [ -e '%s' ]; then exit 0; fi; echo $$ > '%s'; exec sleep 3600", ready, pidFile)),
+		"byproduct": shell(byproductCheck),
+	}))
+	run := p.create(nil)
+	runDir := p.runDir(run.ID())
+	id := run.ID()
+	round1 := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+	round2 := p.worktreeRound(run, domain.IntegrationWorktree, 2)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := run.Execute(testCtx(t))
+		done <- err
+	}()
+	// The timer of the command exists once it has started, and the process ID is
+	// written after the line.
+	if err := p.fc.WaitForDuration(testCtx(t), prepareTurn); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the setup command to record its process ID", func() bool {
+		data, err := os.ReadFile(pidFile)
+		return err == nil && strings.HasSuffix(string(data), "\n")
+	})
+	if err := run.Close(testCtx(t)); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-done; !errors.Is(err, ErrClosed) {
+		t.Fatalf("the Execute that waited returned %v, want ErrClosed", err)
+	}
+	if got := readFileOf(t, filepath.Join(round1, "byproduct.txt")); got != "line\n" {
+		t.Fatalf("the interrupted setup command left %q", got)
+	}
+	before := fileSet(t, round1)
+
+	if err := os.WriteFile(ready, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, _ := p.open(p.engine(), id, OpenParams{})
+	s := execute(t, reopened)
+
+	if s.Run.State != domain.RunStatePlanning {
+		t.Fatalf("the Run is %s with %+v after the second preparation", s.Run.State, s.Run.Suspensions)
+	}
+	prepared := readEvents(t, runDir)[2].Payload.(domain.RunPrepared)
+	wantDirs := []string{domain.SetupDir(domain.IntegrationWorktree, 2, "install"), domain.BaselineCheckDir(2, "byproduct")}
+	if len(prepared.Evidence) != 2 || evidenceDir(prepared.Evidence[0]) != wantDirs[0] || evidenceDir(prepared.Evidence[1]) != wantDirs[1] {
+		t.Fatalf("RunPrepared names the evidence %+v, want the records in %v", prepared.Evidence, wantDirs)
+	}
+	for _, dir := range wantDirs {
+		if ev := readEvidence(t, runDir, dir); !ev.Passed() || ev.Workspace != round2 {
+			t.Errorf("%s: passed %v, workspace %s, want a passed run in %s", dir, ev.Passed(), ev.Workspace, round2)
+		}
+	}
+	sameFiles(t, "the worktree of the interrupted round", before, fileSet(t, round1))
+	if got := p.integrationWorktree(reopened); got != round2 {
+		t.Errorf("the integration worktree is %s, want %s", got, round2)
+	}
+}
+
+// readFileOf returns the content of a file and fails the test when it cannot be
+// read.
+func readFileOf(t testing.TB, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// An entry that exists at the path of a round, whatever it is, takes that round: the
+// preparation uses the next round and never touches the entry. The run number of
+// the logs and the round of the worktree are two counters, so the evidence is in
+// run 0001 and names the worktree of a later round.
+func TestPrepareRoundSkipsEveryEntryThatIsAlreadyThere(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		place func(t *testing.T, dir string)
+		round int
+	}{
+		{"a file", func(t *testing.T, dir string) {
+			writeFile(t, filepath.Join(dir, "0001"), "not Bellona's\n")
+		}, 2},
+		{"a directory with a file in it", func(t *testing.T, dir string) {
+			if err := os.Mkdir(filepath.Join(dir, "0001"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "0001", "mine.txt"), "not Bellona's\n")
+		}, 2},
+		{"a dangling symbolic link and a file", func(t *testing.T, dir string) {
+			if err := os.Symlink(filepath.Join(dir, "nowhere"), filepath.Join(dir, "0001")); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, "0002"), "not Bellona's\n")
+		}, 3},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := preparing(t)
+			run := p.create(nil)
+			runDir := p.runDir(run.ID())
+			dir := filepath.Join(p.workspaceRoot(run), domain.IntegrationWorktree)
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			c.place(t, dir)
+			placed := fileSet(t, dir)
+			want := p.worktreeRound(run, domain.IntegrationWorktree, c.round)
+
+			s := execute(t, run)
+
+			if s.Run.State != domain.RunStatePlanning {
+				t.Fatalf("the Run is %s with %+v", s.Run.State, s.Run.Suspensions)
+			}
+			if got := p.integrationWorktree(run); got != want {
+				t.Errorf("the integration worktree is %s, want round %d, %s", got, c.round, want)
+			}
+			dirOfRun := domain.BaselineCheckDir(1, "unit-tests")
+			if ev := readEvidence(t, runDir, dirOfRun); ev.Workspace != want || !ev.Passed() {
+				t.Errorf("%s: workspace %s, passed %v; want a passed run in %s", dirOfRun, ev.Workspace, ev.Passed(), want)
+			}
+			now := fileSet(t, dir)
+			for name, data := range placed {
+				if got, ok := now[name]; !ok || string(got) != string(data) {
+					t.Errorf("the entry %s that was there before changed or disappeared", name)
+				}
+			}
+			if got := gitrepo.Git(t, want, "rev-parse", "HEAD"); got != string(headOf(t, p.repo)) {
+				t.Errorf("the worktree is at %s", got)
+			}
+		})
+	}
+}
+
+// A path that cannot be inspected ends the preparation before anything is created:
+// the directory of the integration worktrees is a file.
+func TestPrepareRoundThatCannotBeChosenBlocksTheRun(t *testing.T) {
+	order := newRecorder(t)
+	p := preparing(t, withCommands([]string{"install"}, []string{}, map[string]config.Command{
+		"install": shell(order.line("install")),
+	}))
+	run := p.create(nil)
+	runDir := p.runDir(run.ID())
+	root := p.workspaceRoot(run)
+	if err := os.MkdirAll(root, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	taken := filepath.Join(root, domain.IntegrationWorktree)
+	writeFile(t, taken, "not Bellona's\n")
+
+	s := execute(t, run)
+
+	got := suspension(t, s)
+	if s.Run.State != domain.RunStateBlocked || got.Reason != domain.SuspendReasonMissingEnvironment || got.ResumeState != domain.RunStateCreated ||
+		!strings.Contains(got.Detail, "choosing the integration worktree failed") {
+		t.Errorf("the Run is %s with the suspension %+v", s.Run.State, got)
+	}
+	if suspended := lastEvent(t, runDir).Payload.(domain.RunSuspended); len(suspended.Evidence) != 0 {
+		t.Errorf("the suspension has evidence: %+v", suspended.Evidence)
+	}
+	if data := readFileOf(t, taken); data != "not Bellona's\n" {
+		t.Errorf("the file in the way holds %q", data)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, domain.VerificationDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("logs were created for a preparation that could not start: %v", err)
+	}
+	if _, ok := p.integrationRefOf(t, run); ok {
+		t.Error("the integration ref was created for a preparation that could not start")
+	}
+	if lines := order.lines(t); len(lines) != 0 {
+		t.Errorf("commands ran: %v", lines)
+	}
+	requireNoAgent(t, p, s)
+}
+
+// The round of the worktree and the run number of the logs are two counters. A
+// round whose Git call failed took a run number and no worktree, so the retry uses
+// run 0002 and the first worktree path; the evidence names the worktree that the
+// command really ran in.
+func TestPrepareRoundAndRunNumberAreIndependentCounters(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH")
+	}
+	marker := filepath.Join(t.TempDir(), "fail")
+	wrapper := filepath.Join(t.TempDir(), "git")
+	script := fmt.Sprintf("#!/bin/sh\nif [ -e '%s' ]; then echo 'simulated Git failure' >&2; exit 7; fi\nexec '%s' \"$@\"\n", marker, realGit)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := preparing(t, withCommands([]string{"install"}, []string{"unit-tests"}, map[string]config.Command{
+		"install":    shell("pwd -P"),
+		"unit-tests": shell("pwd -P"),
+	}))
+	p.eng = p.engine(func(o *Options) { o.GitPath = wrapper })
+	run := p.create(nil)
+	runDir := p.runDir(run.ID())
+	round1 := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+	writeFile(t, marker, "")
+
+	first := execute(t, run)
+	if got := suspension(t, first); first.Run.State != domain.RunStateBlocked || got.Reason != domain.SuspendReasonMissingEnvironment {
+		t.Fatalf("the first round: the Run is %s with %+v", first.Run.State, got)
+	}
+	if rounds := p.worktreeRounds(run, domain.IntegrationWorktree); len(rounds) != 0 {
+		t.Fatalf("the failed round created the worktree rounds %v", rounds)
+	}
+	// The failed round took run 0001 for its logs.
+	logPath := filepath.Join(runDir, filepath.FromSlash(domain.CheckLogPath(domain.SetupDir(domain.IntegrationWorktree, 1, "install"), domain.LogStdout)))
+	if _, err := os.Stat(logPath); err != nil {
+		t.Fatalf("the failed round left no log: %v", err)
+	}
+
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	mustPropose(t, run, domain.RunResumed{To: domain.RunStateCreated})
+	second := execute(t, run)
+
+	if second.Run.State != domain.RunStatePlanning {
+		t.Fatalf("the second round: the Run is %s with %+v", second.Run.State, second.Run.Suspensions)
+	}
+	prepared := readEvents(t, runDir)[4].Payload.(domain.RunPrepared)
+	wantDirs := []string{domain.SetupDir(domain.IntegrationWorktree, 2, "install"), domain.BaselineCheckDir(2, "unit-tests")}
+	if len(prepared.Evidence) != 2 || evidenceDir(prepared.Evidence[0]) != wantDirs[0] || evidenceDir(prepared.Evidence[1]) != wantDirs[1] {
+		t.Fatalf("RunPrepared names the evidence %+v, want the records in %v", prepared.Evidence, wantDirs)
+	}
+	for _, dir := range wantDirs {
+		if ev := readEvidence(t, runDir, dir); ev.Workspace != round1 {
+			t.Errorf("%s: the workspace is %s, want the first worktree path %s", dir, ev.Workspace, round1)
+		}
+		if got := readCheckLog(t, runDir, dir, domain.LogStdout); got != resolvedPath(t, round1)+"\n" {
+			t.Errorf("%s: the command ran in %q, want %s", dir, got, round1)
+		}
+	}
+	if got := p.integrationWorktree(run); got != round1 {
+		t.Errorf("the integration worktree is %s, want %s", got, round1)
+	}
+}
+
+// A Git that fails while it adds the worktree can leave a directory behind. The
+// next round skips it and leaves it alone: it neither blocks the Run nor is reused.
+func TestPrepareRoundLeftBehindByAFailedWorktreeAddIsSkipped(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is not on PATH")
+	}
+	marker := filepath.Join(t.TempDir(), "fail")
+	wrapper := filepath.Join(t.TempDir(), "git")
+	// Only "worktree add --detach <path> <commit>" has --detach: the wrapper makes the
+	// directory, puts a file in it and fails, as a Git that stops half way would.
+	script := fmt.Sprintf(`#!/bin/sh
+if [ -e '%s' ]; then
+	prev=""
+	for a in "$@"; do
+		if [ "$prev" = "--detach" ]; then
+			mkdir -p "$a" && echo partial > "$a/partial.txt"
+			echo 'simulated failure while adding the worktree' >&2
+			exit 7
+		fi
+		prev="$a"
+	done
+fi
+exec '%s' "$@"
+`, marker, realGit)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := preparing(t, withCommands([]string{}, []string{"unit-tests"}, map[string]config.Command{
+		"unit-tests": shell("pwd -P"),
+	}))
+	p.eng = p.engine(func(o *Options) { o.GitPath = wrapper })
+	run := p.create(nil)
+	runDir := p.runDir(run.ID())
+	round1 := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+	round2 := p.worktreeRound(run, domain.IntegrationWorktree, 2)
+	writeFile(t, marker, "")
+
+	first := execute(t, run)
+
+	got := suspension(t, first)
+	if first.Run.State != domain.RunStateBlocked || got.Reason != domain.SuspendReasonMissingEnvironment ||
+		!strings.Contains(got.Detail, "simulated failure while adding the worktree") {
+		t.Fatalf("the first round: the Run is %s with %+v", first.Run.State, got)
+	}
+	if left := readFileOf(t, filepath.Join(round1, "partial.txt")); left != "partial\n" {
+		t.Fatalf("the failed round left %q", left)
+	}
+
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	mustPropose(t, run, domain.RunResumed{To: domain.RunStateCreated})
+	second := execute(t, run)
+
+	if second.Run.State != domain.RunStatePlanning {
+		t.Fatalf("the second round: the Run is %s with %+v", second.Run.State, second.Run.Suspensions)
+	}
+	if left := readFileOf(t, filepath.Join(round1, "partial.txt")); left != "partial\n" {
+		t.Errorf("the leftover of the failed round changed: %q", left)
+	}
+	if got := p.integrationWorktree(run); got != round2 {
+		t.Errorf("the integration worktree is %s, want %s", got, round2)
+	}
+	if ev := readEvidence(t, runDir, domain.BaselineCheckDir(2, "unit-tests")); ev.Workspace != round2 || !ev.Passed() {
+		t.Errorf("the evidence is %+v, want a passed run in %s", ev, round2)
+	}
+}
+
+// freshWorktree takes the smallest round whose path does not exist, skips every
+// kind of entry without touching it, creates nothing, and fails for a path that it
+// cannot inspect and for a name whose rounds are all taken.
+func TestPrepareFreshWorktreeTakesTheSmallestFreeRound(t *testing.T) {
+	loopAt := func(root string) *loop {
+		return &loop{manifest: manifest.Manifest{Repository: manifest.RepositoryRecord{WorkspaceRoot: root}}}
+	}
+	phase := domain.PhaseWorktree(1, "phase-01")
+
+	t.Run("a workspace root that does not exist yet", func(t *testing.T) {
+		root := filepath.Join(t.TempDir(), "worktrees")
+		got, round, err := loopAt(root).freshWorktree(domain.IntegrationWorktree)
+		if err != nil || round != 1 || got != filepath.Join(root, "integration", "0001") {
+			t.Errorf("freshWorktree = %q, %d, %v", got, round, err)
+		}
+		if _, err := os.Lstat(root); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("freshWorktree created the workspace root: %v", err)
+		}
+	})
+
+	t.Run("every kind of entry takes its round and stays as it was", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "integration")
+		if err := os.MkdirAll(filepath.Join(dir, "0003", "inner"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "0001"), "a file\n")
+		if err := os.Symlink(filepath.Join(root, "nowhere"), filepath.Join(dir, "0002")); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "0003", "inner", "mine.txt"), "a directory\n")
+		before := fileSet(t, root)
+
+		got, round, err := loopAt(root).freshWorktree(domain.IntegrationWorktree)
+
+		if err != nil || round != 4 || got != filepath.Join(dir, "0004") {
+			t.Errorf("freshWorktree = %q, %d, %v; want round 4", got, round, err)
+		}
+		sameFiles(t, "the workspace root", before, fileSet(t, root))
+	})
+
+	t.Run("the smallest free round, not the next after the highest", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "final")
+		for _, n := range []string{"0001", "0003"} {
+			if err := os.MkdirAll(filepath.Join(dir, n), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, round, err := loopAt(root).freshWorktree(domain.FinalWorktree)
+		if err != nil || round != 2 || got != filepath.Join(dir, "0002") {
+			t.Errorf("freshWorktree = %q, %d, %v; want round 2", got, round, err)
+		}
+	})
+
+	t.Run("every name counts its own rounds, and a name may hold a slash", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(root, "integration", "0001"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		l := loopAt(root)
+		for _, c := range []struct {
+			name  string
+			round int
+			want  string
+		}{
+			{domain.IntegrationWorktree, 2, filepath.Join(root, "integration", "0002")},
+			{domain.FinalWorktree, 1, filepath.Join(root, "final", "0001")},
+			{phase, 1, filepath.Join(root, "rev-0001", "phase-01", "0001")},
+		} {
+			got, round, err := l.freshWorktree(c.name)
+			if err != nil || round != c.round || got != c.want {
+				t.Errorf("freshWorktree(%q) = %q, %d, %v; want round %d, %s", c.name, got, round, err, c.round, c.want)
+			}
+		}
+	})
+
+	t.Run("a directory that is a file cannot be inspected", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, filepath.Join(root, "integration"), "a file\n")
+		_, _, err := loopAt(root).freshWorktree(domain.IntegrationWorktree)
+		if err == nil || !strings.Contains(err.Error(), "inspect") {
+			t.Errorf("freshWorktree: %v, want an inspect error", err)
+		}
+		if got := readFileOf(t, filepath.Join(root, "integration")); got != "a file\n" {
+			t.Errorf("the file holds %q", got)
+		}
+	})
+
+	t.Run("a Run without a workspace root", func(t *testing.T) {
+		if _, _, err := loopAt("").freshWorktree(domain.IntegrationWorktree); err == nil {
+			t.Error("freshWorktree accepted a Run without a workspace root")
+		}
+	})
+
+	t.Run("round 9999 is the last, and a name with every round taken is an error", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "integration")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		take := func(n int) {
+			if err := os.Symlink("nowhere", filepath.Join(dir, fmt.Sprintf("%04d", n))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for n := 1; n < maxWorktreeRound; n++ {
+			take(n)
+		}
+		got, round, err := loopAt(root).freshWorktree(domain.IntegrationWorktree)
+		if err != nil || round != maxWorktreeRound || got != filepath.Join(dir, "9999") {
+			t.Fatalf("freshWorktree = %q, %d, %v; want round 9999", got, round, err)
+		}
+		take(maxWorktreeRound)
+		got, round, err = loopAt(root).freshWorktree(domain.IntegrationWorktree)
+		if err == nil || got != "" || round != 0 || !strings.Contains(err.Error(), "9999") {
+			t.Errorf("freshWorktree = %q, %d, %v; want an error that names the rounds", got, round, err)
+		}
+	})
+}
+
+// preparedWorktree finds the integration worktree of a prepared Run: the workspace
+// of the evidence of the round that committed RunPrepared, and with no evidence the
+// highest-numbered existing round. A Run whose worktree is gone gets an error.
+func TestPreparedWorktreeIsTheIntegrationWorktreeOfTheRoundThatCommittedRunPrepared(t *testing.T) {
+	prepared := func(t *testing.T, p *pipeline) *Run {
+		t.Helper()
+		run := p.create(nil)
+		if s := execute(t, run); s.Run.State != domain.RunStatePlanning {
+			t.Fatalf("the Run is %s with %+v", s.Run.State, s.Run.Suspensions)
+		}
+		return run
+	}
+	withEvidence := func(t *testing.T) *pipeline {
+		return preparing(t, withCommands([]string{"install"}, []string{"unit-tests"}, map[string]config.Command{
+			"install": shell("exit 0"), "unit-tests": shell("exit 0"),
+		}))
+	}
+	withoutCommands := func(t *testing.T) *pipeline {
+		return preparing(t, withCommands([]string{}, []string{}, nil))
+	}
+
+	t.Run("the first round, named by the evidence", func(t *testing.T) {
+		p := withEvidence(t)
+		run := prepared(t, p)
+		want := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+		if oracle := p.integrationWorktree(run); oracle != want {
+			t.Fatalf("the test oracle says %s, want %s", oracle, want)
+		}
+		if got, err := p.loopOf(run).preparedWorktree(); err != nil || got != want {
+			t.Errorf("preparedWorktree = %q, %v; want %s", got, err, want)
+		}
+	})
+
+	t.Run("no evidence: the highest existing round, and only a directory counts", func(t *testing.T) {
+		p := withoutCommands(t)
+		run := p.create(nil)
+		dir := filepath.Join(p.workspaceRoot(run), domain.IntegrationWorktree)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, "0001"), "not Bellona's\n") // takes round 1: the worktree is round 2
+		execute(t, run)
+		round2 := p.worktreeRound(run, domain.IntegrationWorktree, 2)
+		// Entries that sort higher but are no worktree: a file, a link to the worktree, a
+		// directory that is not a round number.
+		writeFile(t, filepath.Join(dir, "0003"), "a file\n")
+		if err := os.Symlink(round2, filepath.Join(dir, "0004")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(filepath.Join(dir, "9999x"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := p.loopOf(run).preparedWorktree(); err != nil || got != round2 {
+			t.Errorf("preparedWorktree = %q, %v; want %s", got, err, round2)
+		}
+	})
+
+	t.Run("the worktree of the prepared Run is gone", func(t *testing.T) {
+		p := withEvidence(t)
+		run := prepared(t, p)
+		round1 := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+		l := p.loopOf(run)
+		if err := os.RemoveAll(round1); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := l.preparedWorktree(); err == nil || got != "" || !strings.Contains(err.Error(), "no longer exists") || !strings.Contains(err.Error(), round1) {
+			t.Errorf("preparedWorktree = %q, %v; want an error that says the worktree no longer exists", got, err)
+		}
+	})
+
+	t.Run("the worktree is a file", func(t *testing.T) {
+		p := withEvidence(t)
+		run := prepared(t, p)
+		round1 := p.worktreeRound(run, domain.IntegrationWorktree, 1)
+		l := p.loopOf(run)
+		if err := os.RemoveAll(round1); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, round1, "not a worktree\n")
+		if _, err := l.preparedWorktree(); err == nil || !strings.Contains(err.Error(), "not a directory") {
+			t.Errorf("preparedWorktree: %v, want an error that says it is not a directory", err)
+		}
+	})
+
+	t.Run("no evidence and no round on disk", func(t *testing.T) {
+		p := withoutCommands(t)
+		run := prepared(t, p)
+		root := p.workspaceRoot(run)
+		l := p.loopOf(run)
+		if err := os.RemoveAll(p.worktreeRound(run, domain.IntegrationWorktree, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.preparedWorktree(); err == nil || !strings.Contains(err.Error(), "holds no round") {
+			t.Errorf("preparedWorktree: %v, want an error for a directory without rounds", err)
+		}
+		if err := os.RemoveAll(filepath.Join(root, domain.IntegrationWorktree)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := l.preparedWorktree(); err == nil || !strings.Contains(err.Error(), "does not exist") {
+			t.Errorf("preparedWorktree: %v, want an error for a missing directory", err)
+		}
+	})
+
+	t.Run("a Run that is not prepared", func(t *testing.T) {
+		p := withEvidence(t)
+		run := p.create(nil)
+		if _, err := p.loopOf(run).preparedWorktree(); err == nil || !strings.Contains(err.Error(), "not been prepared") {
+			t.Errorf("preparedWorktree: %v, want an error for a Run in Created", err)
+		}
+	})
+
+	t.Run("a RunPrepared that a test proposed has no worktree", func(t *testing.T) {
+		p := withEvidence(t)
+		run := p.create(nil)
+		moveToPlanning(t, run, headOf(t, p.repo))
+		if _, err := p.loopOf(run).preparedWorktree(); err == nil {
+			t.Error("preparedWorktree found a worktree that was never created")
+		}
+	})
+}
+
+// A state that the engine cannot have produced is an error and never a guess: the
+// evidence of the last round names two workspaces, a workspace that is no round of
+// the integration worktree, or a record of another kind. Evidence of an earlier
+// round is ignored, whatever it says.
+func TestPreparedWorktreeRefusesEvidenceThatDoesNotAgree(t *testing.T) {
+	base := domain.CommitID(strings.Repeat("a", 40))
+	type record struct {
+		kind      artifact.CheckKind
+		dir       string
+		workspace func(root string) string
+	}
+	round := func(n int) func(string) string {
+		return func(root string) string { return filepath.Join(root, "integration", fmt.Sprintf("%04d", n)) }
+	}
+	for _, c := range []struct {
+		name    string
+		records []record
+		want    string // the worktree, relative to the root; empty for an error
+		errText string
+	}{
+		{"two records that agree", []record{
+			{artifact.CheckKindSetup, domain.SetupDir(domain.IntegrationWorktree, 2, "install"), round(1)},
+			{artifact.CheckKindBaseline, domain.BaselineCheckDir(2, "unit-tests"), round(1)},
+		}, "integration/0001", ""},
+		{"two workspaces in one round", []record{
+			{artifact.CheckKindSetup, domain.SetupDir(domain.IntegrationWorktree, 1, "install"), round(1)},
+			{artifact.CheckKindBaseline, domain.BaselineCheckDir(1, "unit-tests"), round(2)},
+		}, "", "two workspaces"},
+		{"evidence of an earlier round is ignored", []record{
+			{artifact.CheckKindBaseline, domain.BaselineCheckDir(1, "unit-tests"), round(9)},
+			{artifact.CheckKindSetup, domain.SetupDir(domain.IntegrationWorktree, 2, "install"), round(2)},
+			{artifact.CheckKindBaseline, domain.BaselineCheckDir(2, "unit-tests"), round(2)},
+		}, "integration/0002", ""},
+		{"a workspace outside the workspace root", []record{
+			{artifact.CheckKindBaseline, domain.BaselineCheckDir(1, "unit-tests"), func(string) string { return "/elsewhere/integration/0001" }},
+		}, "", "not a round of the integration worktree"},
+		{"a workspace that is not a round", []record{
+			{artifact.CheckKindBaseline, domain.BaselineCheckDir(1, "unit-tests"), func(root string) string { return filepath.Join(root, "integration") }},
+		}, "", "not a round of the integration worktree"},
+		{"a workspace below a round", []record{
+			{artifact.CheckKindBaseline, domain.BaselineCheckDir(1, "unit-tests"), func(root string) string { return filepath.Join(round(1)(root), "sub") }},
+		}, "", "not a round of the integration worktree"},
+		{"the worktree of another name", []record{
+			{artifact.CheckKindBaseline, domain.BaselineCheckDir(1, "unit-tests"), func(root string) string { return filepath.Join(root, "final", "0001") }},
+		}, "", "not a round of the integration worktree"},
+		{"a record of another kind", []record{
+			{artifact.CheckKindFinal, domain.BaselineCheckDir(1, "unit-tests"), round(1)},
+		}, "", "kind final"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l := bareLoop(t)
+			root := t.TempDir()
+			l.manifest.Repository.WorkspaceRoot = root
+			l.state.Run.BaseCommit = base
+			for _, r := range c.records {
+				ws := r.workspace(root)
+				target := artifact.CheckTarget{Commit: base, Tree: domain.TreeID(strings.Repeat("b", 40))}
+				if r.kind == artifact.CheckKindSetup {
+					target.Tree = ""
+				}
+				start := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+				f, err := evidenceFile(evidenceInput{kind: r.kind, workspace: ws, target: target, run: commandRun{
+					name: path.Base(r.dir), argv: []string{"sh", "-c", "exit 0"}, dir: r.dir, timeout: time.Minute,
+					result: verification.Result{Outcome: verification.OutcomeExited, StartedAt: start, EndedAt: start.Add(time.Second)},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := l.store.WriteArtifact(f.Path, f.Data)
+				if err != nil {
+					t.Fatal(err)
+				}
+				l.state.Artifacts = append(l.state.Artifacts, ref)
+				if err := os.MkdirAll(ws, 0o750); err != nil && !strings.HasPrefix(ws, "/elsewhere") {
+					t.Fatal(err)
+				}
+			}
+
+			got, err := l.preparedWorktree()
+
+			if c.want == "" {
+				if err == nil || got != "" || !strings.Contains(err.Error(), c.errText) {
+					t.Errorf("preparedWorktree = %q, %v; want an error that mentions %q", got, err, c.errText)
+				}
+				return
+			}
+			if want := filepath.Join(root, filepath.FromSlash(c.want)); err != nil || got != want {
+				t.Errorf("preparedWorktree = %q, %v; want %s", got, err, want)
+			}
+		})
+	}
+
+	t.Run("an evidence record that is gone", func(t *testing.T) {
+		l := bareLoop(t)
+		l.manifest.Repository.WorkspaceRoot = t.TempDir()
+		l.state.Run.BaseCommit = base
+		l.state.Artifacts = []domain.ArtifactRef{{
+			Path: domain.CheckEvidencePath(domain.BaselineCheckDir(1, "unit-tests")), Size: 1, SHA256: strings.Repeat("0", 64),
+		}}
+		if _, err := l.preparedWorktree(); !errors.Is(err, storage.ErrArtifactMissing) {
+			t.Errorf("preparedWorktree: %v, want storage.ErrArtifactMissing", err)
+		}
+	})
+}
+
+// Only the canonical evidence path of a setup command of the integration worktree
+// or of a baseline check counts as the evidence of a preparation round.
+func TestPreparationEvidenceRunKnowsTheEvidenceOfAPreparationRound(t *testing.T) {
+	for _, c := range []struct {
+		path string
+		run  int
+		ok   bool
+	}{
+		{"verification/baseline/0001/unit-tests/evidence.json", 1, true},
+		{"verification/baseline/9999/a/evidence.json", 9999, true},
+		{"verification/setup/integration/0002/install/evidence.json", 2, true},
+		{"verification/setup/integration/0010/scope.json/evidence.json", 10, true},
+		{"verification/baseline/1/unit/evidence.json", 0, false},
+		{"verification/baseline/0000/unit/evidence.json", 0, false},
+		{"verification/baseline/10000/unit/evidence.json", 0, false},
+		{"verification/baseline/+001/unit/evidence.json", 0, false},
+		{"verification/baseline/-001/unit/evidence.json", 0, false},
+		{"verification/baseline//unit/evidence.json", 0, false},
+		{"verification/baseline/0001/evidence.json", 0, false},
+		{"verification/baseline/0001/unit/stdout.log", 0, false},
+		{"verification/baseline/0001/unit/sub/evidence.json", 0, false},
+		{"verification/final/0001/unit/evidence.json", 0, false},
+		{"verification/setup/final/0001/install/evidence.json", 0, false},
+		{"verification/setup/rev-0001/phase-01/0001/install/evidence.json", 0, false},
+		{"verification/setup/integration/0001/a/b/evidence.json", 0, false},
+		{"attempts/attempt-0123456789abcdef/evidence/0001/checks/unit/evidence.json", 0, false},
+		{"evidence.json", 0, false},
+		{"", 0, false},
+	} {
+		if run, ok := preparationEvidenceRun(c.path); run != c.run || ok != c.ok {
+			t.Errorf("preparationEvidenceRun(%q) = %d, %v; want %d, %v", c.path, run, ok, c.run, c.ok)
+		}
 	}
 }
 

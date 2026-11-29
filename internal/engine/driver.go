@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -58,26 +57,33 @@ import (
 //
 // A Run in Created is prepared by one job (SPEC §9, §10.2 step 1, §13): create the
 // integration ref refs/bellona/runs/<run-id>/integration at the frozen base commit,
-// add the integration worktree <workspace root>/integration detached at that
-// commit, run the commands of workspace.setup in order in it, and then, only when
-// they all passed, every command of verification.requiredChecks, all of them even
-// when one fails. Each command runs through internal/verification with the Turn
-// timeout and the grace period of the frozen policy and no deadline: the
+// add a fresh integration worktree <workspace root>/integration/<round> detached at
+// that commit, run the commands of workspace.setup in order in it, and then, only
+// when they all passed, every command of verification.requiredChecks, all of them
+// even when one fails. Each command runs through internal/verification with the
+// Turn timeout and the grace period of the frozen policy and no deadline: the
 // preparation is not charged to the active time, and a command is bounded by its
 // own timeout. The loop creates the two logs of every command first, at one run
 // number for the whole preparation (the smallest that is free), and writes one
-// evidence record for every command that ran. The job creates the ref and the
-// worktree, which no other process of the Run uses yet, so it is the only code
-// that touches the integration ref before the first integration.
+// evidence record for every command that ran, which names the worktree of the round
+// as its workspace. The job creates the ref and the worktree, which no other process
+// of the Run uses yet, so it is the only code that touches the integration ref
+// before the first integration.
 //
 // It ends in exactly one event, and in none of the three suspensions has an Attempt
 // been scheduled: RunPrepared with the evidence of the setup and of the baseline;
 // RunSuspended to Blocked with the reason missing_environment for a Git failure or
 // a setup command that did not pass, whose resume state is Created; or
 // RunSuspended to Blocked with the reason baseline_failed, with the evidence of
-// every check. A Run that resumes to Created is prepared again: the ref and the
-// worktree are reused, and the logs and the evidence of the new round go to the
-// next run number, so the files of an earlier round stay as they were.
+// every check. A Run that resumes to Created is prepared again, in a new round: the
+// ref is the same (creating it is idempotent), the worktree is the smallest round
+// whose path does not exist (see worktrees.go: integration/0002 when the first
+// round created its directory, integration/0001 again when it did not), and the
+// logs and the evidence of the new round go to the smallest free run number. The worktrees are created per round and never reused across
+// rounds, never cleaned or reset and never deleted (R-WS-07): a byproduct that a
+// setup command or a check left in the worktree of an earlier round can neither
+// block a later round nor reach its baseline checks, and the files of the earlier
+// round, its worktree, its evidence and its logs, stay as they were.
 
 // jobKind says what a job on the command lane does.
 type jobKind int
@@ -274,26 +280,32 @@ type jobCommand struct {
 type prepareJob struct {
 	git *workspace.Git
 	// repo is the top level of the user's repository, ref the integration ref, base
-	// the base commit and worktree the absolute path of the integration worktree.
+	// the base commit and worktree the absolute path of the integration worktree of
+	// this round, which the loop chose (freshWorktree) and which does not exist yet.
 	repo, ref, base, worktree string
 	setup, checks             []jobCommand
 }
 
-// prepareOutcome is what the preparation job reports. gitErr is the Git failure
-// that ended it before any command ran, if there was one. setup and checks hold
-// the commands that ran, in order: the setup stops at the first command that does
-// not pass, and no check runs unless every setup command passed.
+// prepareOutcome is what the preparation job reports. worktree is the integration
+// worktree of the round, the path that the loop chose and the job was given: the
+// evidence of the round names it as its workspace. gitErr is the Git failure that
+// ended the job before any command ran, if there was one. setup and checks hold the
+// commands that ran, in order: the setup stops at the first command that does not
+// pass, and no check runs unless every setup command passed.
 type prepareOutcome struct {
+	worktree      string
 	gitErr        error
 	tree          string
 	setup, checks []commandRun
 }
 
 // prepare starts the preparation of a Run in Created, unless the lane is busy.
-// It creates the logs of the setup commands and of the required checks under one
-// run number and starts the job. A command of the policy that cannot be run ends
-// the preparation at once: the Run is blocked with missing_environment, since the
-// frozen policy cannot change. It reports whether it committed an event.
+// It picks the next round of the integration worktree (freshWorktree), creates the
+// logs of the setup commands and of the required checks under one run number and
+// starts the job. A command of the policy that cannot be run, or a worktree path
+// that cannot be chosen, ends the preparation at once: the Run is blocked with
+// missing_environment, with the resume state Created, like a Git failure. It
+// reports whether it committed an event.
 func (l *loop) prepare() bool {
 	if l.job != nil {
 		return false
@@ -313,8 +325,21 @@ func (l *loop) prepare() bool {
 		})
 	}
 
+	// The worktree of this round is chosen here, before the logs and the job, and it
+	// travels with the job and its result: finishPrepare must not choose again. The
+	// round of the worktree and the run number of the logs are two counters, so the
+	// one cannot be derived from the other.
+	worktree, _, err := l.freshWorktree(domain.IntegrationWorktree)
+	if err != nil {
+		return l.driverCommit(domain.RunSuspended{
+			To:          domain.RunStateBlocked,
+			Reason:      domain.SuspendReasonMissingEnvironment,
+			ResumeState: domain.RunStateCreated,
+			Detail:      shorten("choosing the integration worktree failed: "+oneLine(err), domain.MaxTextBytes),
+		})
+	}
+
 	repo := l.manifest.Repository
-	worktree := filepath.Join(repo.WorkspaceRoot, domain.IntegrationWorktree)
 	dirs := make([]func(run int) string, 0, len(setup)+len(checks))
 	for _, c := range setup {
 		dirs = append(dirs, func(run int) string { return domain.SetupDir(domain.IntegrationWorktree, run, c.name) })
@@ -348,13 +373,14 @@ func (l *loop) prepare() bool {
 }
 
 // runPrepare is the body of the preparation job. It runs on its own goroutine and
-// touches nothing of the loop: it creates the integration ref and the worktree
-// (both are idempotent, so a second preparation reuses them), reads the tree of
-// the base commit, runs the setup commands in order and stops at the first that
-// does not pass, and otherwise runs every required check. It closes every log it
-// was given before it returns, also those of commands that never ran.
+// touches nothing of the loop: it creates the integration ref (idempotent, so a
+// second preparation uses the same one) and the worktree of the round, which the
+// loop chose because no entry exists at its path, reads the tree of the base
+// commit, runs the setup commands in order and stops at the first that does not
+// pass, and otherwise runs every required check. It closes every log it was given
+// before it returns, also those of commands that never ran.
 func runPrepare(ctx context.Context, p prepareJob) prepareOutcome {
-	var out prepareOutcome
+	out := prepareOutcome{worktree: p.worktree}
 	defer func() {
 		for _, c := range slices.Concat(p.setup, p.checks) {
 			c.logs.close()
@@ -399,9 +425,8 @@ func runPrepare(ctx context.Context, p prepareJob) prepareOutcome {
 // cannot be recorded can cause, blocks the Run with missing_environment and says
 // so, with the evidence that could be built: no run is dropped silently.
 func (l *loop) finishPrepare(out prepareOutcome) {
-	repo := l.manifest.Repository
-	base := repo.BaseCommit
-	worktree := filepath.Join(repo.WorkspaceRoot, domain.IntegrationWorktree)
+	base := l.manifest.Repository.BaseCommit
+	worktree := out.worktree // the round that the job ran in, not chosen again
 
 	var files []newFile
 	var refs []domain.ArtifactRef

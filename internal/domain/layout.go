@@ -43,19 +43,40 @@ const (
 
 // The names of the Bellona-managed worktrees, relative to the Run's workspace
 // root. They are file system names, never Run-relative artifact paths.
+//
+// A name is not itself a worktree: it is the directory that holds the rounds of
+// that worktree (RoundWorktree). Every worktree that the engine creates is fresh,
+// under a round number, and is never reused by a later round, cleaned, reset or
+// deleted (R-WS-07, SPEC §9, §13): a setup command or a check can leave files
+// that are not ignored in a worktree, and a later round that ran over them could
+// have a failure masked by them. The rounds of an earlier preparation, dispatch
+// or final verification therefore stay on disk, untouched.
 const (
-	// IntegrationWorktree is the worktree of the integration line: the Planner
-	// Attempt, workspace setup and the baseline checks run there.
+	// IntegrationWorktree names the rounds of the worktree of the integration
+	// line: the Planner Attempt, workspace setup and the baseline checks of one
+	// preparation of the Run run in <name>/<round>.
 	IntegrationWorktree = "integration"
-	// FinalWorktree is the fresh worktree at the final integration commit, where
-	// final verification runs.
+	// FinalWorktree names the rounds of the fresh worktree at the final
+	// integration commit, where final verification runs.
 	FinalWorktree = "final"
 )
 
-// PhaseWorktree returns the name of the worktree of one Phase of a plan
-// revision: rev-<revision, four digits>/<phase-id>.
+// PhaseWorktree returns the name of the worktrees of one Phase of a plan
+// revision: rev-<revision, four digits>/<phase-id>. Like IntegrationWorktree and
+// FinalWorktree it names the directory that holds the rounds of the worktree, one
+// for each dispatch of the Phase (RoundWorktree).
 func PhaseWorktree(revision int, id PhaseID) string {
 	return fmt.Sprintf("rev-%04d/%s", revision, id)
+}
+
+// RoundWorktree returns the path, relative to the workspace root, of one round of
+// the worktree that name names (IntegrationWorktree, FinalWorktree or
+// PhaseWorktree): <name>/<round, four digits>, for example integration/0001,
+// final/0002 or rev-0001/phase-01/0001. The round is from 1 to 9999: the number
+// has four digits, and the engine, which picks the smallest round whose path does
+// not exist, checks the range. The path uses slashes, like the names.
+func RoundWorktree(name string, round int) string {
+	return fmt.Sprintf("%s/%04d", name, round)
 }
 
 // RoleDefinitionPath returns the path of the frozen definition of role r:
@@ -226,7 +247,9 @@ func FinalCheckDir(run int, check string) string {
 // SetupDir returns the directory of the run-th run of a workspace setup command
 // in a worktree: verification/setup/<worktree>/<run, four digits>/<command>.
 // The worktree is one of the worktree names (IntegrationWorktree, FinalWorktree
-// or PhaseWorktree), so it may hold a slash.
+// or PhaseWorktree), so it may hold a slash. The run number counts the runs of
+// the command, not the rounds of the worktree (RoundWorktree): the two numbers are
+// chosen independently and can differ.
 func SetupDir(worktree string, run int, command string) string {
 	return fmt.Sprintf("%s/setup/%s/%04d/%s", VerificationDir, worktree, run, command)
 }

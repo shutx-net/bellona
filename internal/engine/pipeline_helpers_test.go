@@ -3,9 +3,11 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/shutx-net/bellona/internal/projection"
 	"github.com/shutx-net/bellona/internal/runtime/fake"
 	"github.com/shutx-net/bellona/internal/runtime/planfile"
+	"github.com/shutx-net/bellona/internal/storage"
 	"github.com/shutx-net/bellona/internal/strictjson"
 	"github.com/shutx-net/bellona/internal/testutil/fakeclock"
 	"github.com/shutx-net/bellona/internal/testutil/gitrepo"
@@ -267,6 +270,99 @@ func (p *pipeline) refuse(params CreateParams, want ...error) refusal {
 	requireNoRunDirectory(p.t, p.env)
 	p.t.Logf("Create refused: %v", err)
 	return refusal{t: p.t, err: err}
+}
+
+// workspaceRoot returns the directory that holds the worktrees of the Run, from
+// its manifest.
+func (p *pipeline) workspaceRoot(run *Run) string {
+	p.t.Helper()
+	return readManifest(p.t, p.runDir(run.ID())).Repository.WorkspaceRoot
+}
+
+// worktreeRound returns the path of round n of the worktree that name names
+// (domain.IntegrationWorktree, domain.FinalWorktree or domain.PhaseWorktree) in the
+// workspace root of the Run. The worktree need not exist.
+func (p *pipeline) worktreeRound(run *Run, name string, n int) string {
+	p.t.Helper()
+	return filepath.Join(p.workspaceRoot(run), filepath.FromSlash(domain.RoundWorktree(name, n)))
+}
+
+// worktreeRounds lists the rounds of the worktree that name names that exist on
+// disk as an entry of any kind, in ascending order: the entries of
+// <workspace root>/<name> whose names are four-digit round numbers. It is empty
+// when the directory does not exist.
+func (p *pipeline) worktreeRounds(run *Run, name string) []int {
+	p.t.Helper()
+	entries, err := os.ReadDir(filepath.Join(p.workspaceRoot(run), filepath.FromSlash(name)))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	rounds := []int{}
+	for _, e := range entries {
+		if n, err := strconv.Atoi(e.Name()); err == nil && len(e.Name()) == 4 && n >= 1 && fmt.Sprintf("%04d", n) == e.Name() {
+			rounds = append(rounds, n)
+		}
+	}
+	slices.Sort(rounds)
+	return rounds
+}
+
+// loopOf returns a loop over the directory of a Run, for a test of a helper of the
+// loop that reads the projected state, the manifest and the store: the Run is
+// closed, its store is opened again, and the state is the replay of its journal.
+// It is the state that an Open would hand to the control loop. The Run must be
+// settled, with no job or worker running.
+func (p *pipeline) loopOf(run *Run) *loop {
+	p.t.Helper()
+	id := run.ID()
+	if err := run.Close(testCtx(p.t)); err != nil {
+		p.t.Fatalf("Close: %v", err)
+	}
+	runDir := p.runDir(id)
+	store, err := storage.OpenRun(runDir, storage.Options{})
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	p.t.Cleanup(func() { _ = store.Close() })
+	journal, err := store.LoadJournal()
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	state, err := projection.Replay(journal.Events)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	return &loop{eng: p.eng, id: id, store: store, state: state, manifest: readManifest(p.t, runDir)}
+}
+
+// integrationWorktree returns the integration worktree of a prepared Run: the
+// workspace that the evidence listed by RunPrepared records, and, when RunPrepared
+// lists none, the highest-numbered round that exists. It reads the journal and the
+// evidence from disk and uses no code of the engine, so a test of the engine's own
+// lookup (preparedWorktree) has an oracle. It fails the test for a Run that is not
+// prepared or has no integration worktree.
+func (p *pipeline) integrationWorktree(run *Run) string {
+	p.t.Helper()
+	runDir := p.runDir(run.ID())
+	for _, ev := range readEvents(p.t, runDir) {
+		prepared, ok := ev.Payload.(domain.RunPrepared)
+		if !ok {
+			continue
+		}
+		if len(prepared.Evidence) > 0 {
+			return readEvidence(p.t, runDir, evidenceDir(prepared.Evidence[0])).Workspace
+		}
+		rounds := p.worktreeRounds(run, domain.IntegrationWorktree)
+		if len(rounds) == 0 {
+			p.t.Fatal("the Run is prepared without evidence and has no integration worktree")
+		}
+		return p.worktreeRound(run, domain.IntegrationWorktree, rounds[len(rounds)-1])
+	}
+	p.t.Fatal("the Run is not prepared: the journal has no RunPrepared")
+	return ""
 }
 
 // planBytes encodes the plan in the compact form that a user's file might have;

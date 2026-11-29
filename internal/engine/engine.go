@@ -215,14 +215,28 @@
 // including one that timed out, was cut or never started, is a failed command.
 //
 // A Run in Created is prepared (R-VER-04, R-WS-03, R-INT-01): the integration ref
-// at the base commit, the integration worktree, the workspace.setup commands, and
-// then every required check on the base commit. The preparation commits RunPrepared
-// with the evidence, or blocks the Run before any agent is launched: RunSuspended
-// to Blocked with missing_environment for a Git failure or a failing setup command,
-// and with baseline_failed for a failing check, in both cases with the resume state
-// Created. StrategySelection passes without a Coordinator, because M1b delegates no
-// decision. The later steps of the workflow (planning, scheduling, verification,
-// integration) are added by the following phases of M1b.
+// at the base commit, a fresh integration worktree, the workspace.setup commands,
+// and then every required check on the base commit. The preparation commits
+// RunPrepared with the evidence, or blocks the Run before any agent is launched:
+// RunSuspended to Blocked with missing_environment for a Git failure or a failing
+// setup command, and with baseline_failed for a failing check, in both cases with
+// the resume state Created. StrategySelection passes without a Coordinator, because
+// M1b delegates no decision. The later steps of the workflow (planning, scheduling,
+// verification, integration) are added by the following phases of M1b.
+//
+// Worktrees are created per round (R-WS-02, R-WS-07; worktrees.go). Every worktree
+// that the engine creates lies at <workspace root>/<name>/<round>, with the round
+// the smallest four-digit number whose path does not exist: the integration
+// worktree of a preparation is integration/0001, and a preparation that follows a
+// failed baseline, a Close or a crash gets integration/0002 when the earlier round
+// created its directory (and the smallest free round otherwise), and so on. The Phase
+// worktrees and the final-verification worktree follow the same scheme, with the
+// names rev-<revision>/<phase-id> and final. Nothing is reused, cleaned or
+// deleted: a setup command or a check can leave a file that Git does not ignore,
+// and a later round that ran over it could have a failure masked by it, so every
+// round starts from a fresh checkout of its commit and the earlier rounds stay on
+// disk as they were. An entry that already exists at a round's path, whatever it
+// is, takes that round and is never touched.
 //
 // # Scope
 //
