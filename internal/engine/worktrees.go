@@ -16,7 +16,8 @@ import (
 
 // Worktree rounds (SPEC §9, §13; R-WS-02, R-WS-07). Every worktree that the engine
 // creates is fresh: <workspace root>/<name>/<round>, where name is
-// domain.IntegrationWorktree, domain.FinalWorktree or domain.PhaseWorktree and the
+// domain.IntegrationWorktree, domain.FinalWorktree, domain.PhaseWorktree or
+// domain.VerifyWorktree (the worktree in which the checks of a candidate run) and the
 // round (domain.RoundWorktree) is the smallest number from 1 whose path does not
 // exist. A round is never reused by a later round, never cleaned or reset, and
 // never deleted: the rounds of an earlier preparation, dispatch or final
@@ -40,11 +41,18 @@ import (
 // an interrupted dispatch of a Phase, a repeated final verification.
 //
 // The round is chosen by the control loop before it starts the job that creates
-// the worktree (freshWorktree). Nothing else creates a path below the workspace
-// root while the Run is open: the command lane runs one job at a time, and the Run
-// lock keeps every other Bellona process out, so the choice cannot race. A path
-// that exists for another reason, a directory, a file or a symbolic link that
-// someone placed there, is skipped and never touched.
+// the worktree (freshWorktree). The loop and its command lane create the worktrees
+// of the Run, one job at a time, and the Run lock keeps every other Bellona process
+// out, but that does not make the choice free of races: the Implementers run
+// concurrently with the loop, up to execution.maxConcurrency of them, as external
+// processes with Bellona's own privileges, and nothing keeps one of them from
+// creating a path below the workspace root between the choice and the job that adds
+// the worktree. The safety of a round rests on internal/workspace.AddWorktree, which
+// accepts an existing path only when it is a clean worktree of this repository at the
+// commit and refuses every other entry (ErrWorktreeConflict), and on the checks that
+// follow it, not on the choice. A path that exists when the round is chosen, a
+// directory, a file or a symbolic link that someone placed there, is skipped and never
+// touched.
 //
 // The round number of a worktree and the run number of the logs and the evidence
 // of a command (createCheckLogs) are two counters. Each is the smallest free

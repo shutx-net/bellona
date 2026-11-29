@@ -315,8 +315,10 @@ func writeSummary(p *printer, v engine.View) {
 
 // writeInspection prints what inspect shows: the status, the repository record,
 // the Attempts, the candidates, the integrations, the evidence with its result and
-// every worktree round, with the ones that hold changes that nothing preserves
-// marked, because removing such a worktree loses work (R-WS-07).
+// every worktree round, with the ones that hold work that nothing preserves
+// marked, because removing such a worktree loses work (R-WS-07): a commit that no
+// ref of Bellona reaches (head-preserved=no), or changed paths that no candidate
+// holds (listed as "unpreserved:" lines).
 func writeInspection(p *printer, in engine.Inspection) {
 	writeStatus(p, in.View)
 	st := in.State
@@ -392,6 +394,7 @@ func writeInspection(p *printer, in engine.Inspection) {
 		fields := []string{
 			"exists=" + yesNo(w.Exists),
 			"head=" + orDash(string(w.Head)),
+			"head-preserved=" + headPreserved(w),
 			"changes=" + strconv.Itoa(len(w.Changes)),
 			"unpreserved=" + yesNo(w.Unpreserved),
 		}
@@ -406,13 +409,53 @@ func writeInspection(p *printer, in engine.Inspection) {
 		for _, c := range w.Changes {
 			p.f("  change: %s %s\n", c.Status, c.Path)
 		}
-		if w.Unpreserved {
-			p.f("  warning: this worktree holds changes that no candidate preserves; removing it loses them\n")
+		for _, path := range w.UnpreservedPaths {
+			p.f("  unpreserved: %s\n", path)
+		}
+		for _, warning := range worktreeWarnings(w) {
+			p.f("  warning: %s\n", warning)
 		}
 		if w.Err != "" {
 			p.f("  error: %s\n", w.Err)
 		}
 	}
+}
+
+// headPreserved is the value of the head-preserved field of a worktree: yes when a ref of
+// Bellona reaches the commit of its HEAD, no when none does, unknown when Git could not say,
+// and "-" for a worktree that is not there. The engine sets Err when it could not judge a part
+// of the worktree and leaves HeadPreserved false then, so a "no" is printed only for a worktree
+// that was judged completely.
+func headPreserved(w engine.WorktreeInfo) string {
+	switch {
+	case !w.Exists:
+		return "-"
+	case w.HeadPreserved:
+		return "yes"
+	case w.Err != "":
+		return "unknown"
+	}
+	return "no"
+}
+
+// worktreeWarnings says, for each cause, why removing the worktree would lose work
+// (R-WS-07). Two things are lost separately: a commit that no ref of Bellona reaches (an
+// Implementer's own commit that was never snapshotted, or a commit made in the integration
+// worktree, which leaves nothing to see in the changes), and the content of changed paths that
+// no candidate holds. A worktree that Git could not judge is reported as such, because the
+// engine counts it as unpreserved.
+func worktreeWarnings(w engine.WorktreeInfo) []string {
+	var out []string
+	if w.Exists && w.Head != "" && !w.HeadPreserved && w.Err == "" {
+		out = append(out, fmt.Sprintf("the commit %s that this worktree's HEAD names is reachable from no ref of Bellona (a commit that was made in the worktree and never snapshotted); removing the worktree loses it", w.Head))
+	}
+	if len(w.UnpreservedPaths) > 0 {
+		out = append(out, "this worktree holds changes that no candidate preserves; removing it loses them")
+	}
+	if w.Unpreserved && len(out) == 0 {
+		out = append(out, "whether this worktree holds work that nothing preserves could not be determined, so it counts as holding some (see the error below); removing it may lose it")
+	}
+	return out
 }
 
 // yesNo formats a boolean for a key=value field.

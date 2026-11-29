@@ -17,6 +17,7 @@ import (
 	"github.com/shutx-net/bellona/internal/manifest"
 	"github.com/shutx-net/bellona/internal/projection"
 	"github.com/shutx-net/bellona/internal/storage"
+	"github.com/shutx-net/bellona/internal/workspace"
 )
 
 // Read-only access for other processes (SPEC §15, §15.1; R-CLI-01). status, inspect and
@@ -31,8 +32,9 @@ import (
 // produce.
 //
 // Inspect adds what a person asks for next: the evidence that the events refer to, every
-// log with its size, and every worktree of the Run with what it holds. Its Git calls
-// (workspace.Status and reads of refs) change nothing in the repository.
+// log with its size, and every worktree of the Run with what it holds and whether Bellona's refs
+// preserve it. Its Git calls (workspace.Preservation, which reads the worktree's status, refs and
+// file contents, and reads of refs) change nothing in the repository.
 
 // View is the state of a Run as another process may read it.
 type View struct {
@@ -165,7 +167,7 @@ type Inspection struct {
 	// Logs lists every log file of the Run with its size, sorted by path.
 	Logs []LogInfo
 	// Worktrees lists every worktree round of the Run: integration, then the Phases, then
-	// final, each in round order.
+	// the verification rounds of the candidates, then final, each in round order.
 	Worktrees []WorktreeInfo
 }
 
@@ -206,9 +208,10 @@ type WorktreeChange struct {
 
 // WorktreeInfo describes one worktree round of the Run (SPEC §13; R-WS-07).
 type WorktreeInfo struct {
-	// Name is the worktree that the round belongs to: "integration", "final" or
-	// "rev-<revision>/<phase-id>" (domain.PhaseWorktree), and Round its number. Path is
-	// the absolute directory.
+	// Name is the worktree that the round belongs to: "integration", "final",
+	// "rev-<revision>/<phase-id>" (domain.PhaseWorktree) or
+	// "verify/rev-<revision>/<phase-id>" (domain.VerifyWorktree, where the checks of a
+	// candidate run), and Round its number. Path is the absolute directory.
 	Name  string
 	Round int
 	Path  string
@@ -217,25 +220,39 @@ type WorktreeInfo struct {
 	Exists bool
 	// Head is the commit that the worktree's HEAD names; empty when it could not be read.
 	Head domain.CommitID
+	// HeadPreserved is true when a ref below refs/bellona/ (the integration ref, a candidate
+	// ref) reaches Head. A commit that nothing but the worktree reaches, such as an Implementer's
+	// own commit that was never snapshotted (a scope violation) or a commit made in the
+	// integration worktree, is lost when the worktree is removed, even when Changes is empty.
+	// It is false when it could not be determined (see Err).
+	HeadPreserved bool
 	// Changes are the paths that differ from Head: the tracked paths that were modified,
 	// deleted or changed in type, and the untracked paths that Git does not ignore.
 	Changes []WorktreeChange
 	// AttemptID is the Implementer Attempt that worked in a Phase round. Candidate is the
 	// commit that the ref of that Attempt's candidate names, which preserves the change set
 	// that the Attempt left (SPEC §10.2 step 2); both are empty for the other worktrees and
-	// for a round whose Attempt was never snapshotted.
+	// for a round whose Attempt was never snapshotted. A verification round has no Attempt
+	// of its own: it is checked out at its candidate, so its HEAD is the candidate.
 	AttemptID domain.AttemptID
 	Candidate domain.CommitID
-	// Unpreserved is true when the worktree has changes that nothing preserves: it has
-	// changes, and no candidate covers every one of them. Removing such a worktree by hand
-	// loses work (R-WS-07). A candidate covers a changed path when the candidate commit
-	// differs from the worktree's HEAD at that path, so the changes that a check made
-	// after the snapshot, and everything in the integration and final worktrees, count as
-	// unpreserved.
+	// UnpreservedPaths are the changed paths whose content no candidate holds, sorted: the
+	// candidate is the one of the Attempt that worked in a Phase round and the HEAD of a
+	// verification round, and there is none for the integration and final rounds and for a
+	// Phase round that was never snapshotted, so every changed path is listed there. A path
+	// counts when the worktree and the candidate hold something else at it (another content
+	// or mode, a file that the candidate lacks or the reverse), so a file that was rewritten
+	// after the snapshot is listed although the candidate names the path. A gitlink (a
+	// submodule or a repository inside the worktree) is always listed, because the
+	// commit that it names says nothing about the repository's own commits and files.
+	UnpreservedPaths []string
+	// Unpreserved is true when removing the worktree loses work (R-WS-07): Head is not
+	// HeadPreserved, or UnpreservedPaths is not empty. When Git could not judge the worktree
+	// it is true as well, with the reason in Err.
 	Unpreserved bool
 	// Err says why a part of this entry could not be determined (Git failed, the engine has
-	// no Git); the members that depend on it are then empty and, when there are changes that
-	// could not be judged, Unpreserved is true.
+	// no Git); the members that depend on it are then empty, and, when Git could not judge a
+	// worktree that exists, Unpreserved is true.
 	Err string
 }
 
@@ -249,12 +266,15 @@ type WorktreeInfo struct {
 // evidence of a run of a command, read through the store with its size and hash verified.
 // The logs are listed from the directories (storage.ListLogs). The worktrees are the round
 // directories that exist below the workspace root, found by reading
-// <root>/integration, <root>/rev-NNNN/<phase-id> and <root>/final, and the rounds that an
-// Attempt binding or an evidence record names whose directory is gone. For each existing
-// one, workspace.Status says what it holds relative to its HEAD, and for the round of an
-// Implementer Attempt the ref of its candidate says whether the change set was preserved. It
-// needs the engine's Git (Options.GitPath) for that; without it, every existing worktree
-// reports the reason in Err.
+// <root>/integration, <root>/rev-NNNN/<phase-id>, <root>/verify/rev-NNNN/<phase-id> and
+// <root>/final, and the rounds that an Attempt binding or an evidence record names whose
+// directory is gone. For each existing one, workspace.Preservation says what it holds relative
+// to its HEAD and whether that work is preserved, by content: whether a Bellona ref reaches
+// the HEAD, and which changed paths hold something that the candidate does not. The candidate
+// is the one that the ref of the Attempt that worked in a Phase round names, and the HEAD of a
+// verification round; the integration and final rounds have none, so everything they hold
+// beyond what a Bellona ref reaches is unpreserved. It needs the engine's Git
+// (Options.GitPath) for that; without it, every existing worktree reports the reason in Err.
 func (e *Engine) Inspect(ctx context.Context, id domain.RunID) (Inspection, error) {
 	v, err := e.Read(ctx, id)
 	if err != nil {
@@ -403,20 +423,40 @@ func entryExists(p string) bool {
 	return err == nil || !errors.Is(err, fs.ErrNotExist)
 }
 
-// worktreeGroup orders the worktrees: integration, the Phases, final.
+// inspectVerifyDir is the directory below the workspace root that holds the verification
+// worktrees: the first element of domain.VerifyWorktree.
+var inspectVerifyDir = strings.SplitN(domain.VerifyWorktree(1, "phase-01"), "/", 2)[0]
+
+// isVerificationRound reports whether name is the name of a verification worktree
+// (domain.VerifyWorktree), where the checks of a candidate run.
+func isVerificationRound(name string) bool {
+	return strings.HasPrefix(name, inspectVerifyDir+"/")
+}
+
+// worktreeGroup orders the worktrees: integration, the Phases, the verification rounds of the
+// candidates, final.
 func worktreeGroup(name string) int {
-	switch name {
-	case domain.IntegrationWorktree:
+	switch {
+	case name == domain.IntegrationWorktree:
 		return 0
-	case domain.FinalWorktree:
+	case isVerificationRound(name):
 		return 2
+	case name == domain.FinalWorktree:
+		return 3
 	}
 	return 1
 }
 
-// describeWorktree fills Head, Changes, the candidate and Unpreserved of one existing
-// worktree. It changes nothing: workspace.Status takes no optional locks, and the other
-// calls only read refs and trees.
+// describeWorktree fills Head, Changes, the candidate and the preservation members of one
+// existing worktree: whether Bellona's refs reach its HEAD, and which of its changes hold
+// content that no candidate has (R-WS-07). It changes nothing: workspace.Preservation runs Git
+// without optional locks and hashes without writing, and the other calls only read refs.
+//
+// The candidate that the changes are compared with is the one of the Attempt that worked in a
+// Phase round (the commit of its candidate ref), the HEAD of a verification round (it is
+// checked out at its candidate), and none for the integration and final rounds and for a
+// Phase round that was never snapshotted: then every changed path is unpreserved. What cannot
+// be judged counts against the worktree: a failure of Git sets Err and Unpreserved.
 func (e *Engine) describeWorktree(ctx context.Context, v View, info *WorktreeInfo, owner domain.AttemptID) {
 	if !info.Exists {
 		return
@@ -425,23 +465,10 @@ func (e *Engine) describeWorktree(ctx context.Context, v View, info *WorktreeInf
 		info.Err = "the engine has no Git (Options.GitPath is empty), so the worktree was not examined"
 		return
 	}
-	st, err := e.git.Status(ctx, info.Path)
-	if err != nil {
-		info.Err = "the status of the worktree could not be read: " + oneLine(err)
-		return
-	}
-	info.Head = domain.CommitID(st.Head)
-	for _, c := range st.Changes {
-		info.Changes = append(info.Changes, WorktreeChange{Path: c.Path, Status: string(c.Status)})
-	}
-	if len(st.Changes) == 0 && owner == "" {
-		return
-	}
-
-	// The candidate of the Attempt that worked here preserves its change set.
-	var covered map[string]bool
 	repo := v.Manifest.Repository.Root
-	if owner != "" {
+	candidate := ""
+	switch {
+	case owner != "":
 		info.AttemptID = owner
 		commit, ok, err := e.git.ReadRef(ctx, repo, domain.CandidateRef(v.RunID, owner))
 		switch {
@@ -449,32 +476,74 @@ func (e *Engine) describeWorktree(ctx context.Context, v View, info *WorktreeInf
 			info.Err = "the candidate ref could not be read: " + oneLine(err)
 		case ok:
 			info.Candidate = domain.CommitID(commit)
-			if len(st.Changes) > 0 {
-				changes, err := e.git.Diff(ctx, repo, st.Head, commit)
-				if err != nil {
-					info.Err = "the candidate could not be compared with HEAD: " + oneLine(err)
-					break
-				}
-				covered = make(map[string]bool, len(changes))
-				for _, c := range changes {
-					covered[c.Path] = true
-				}
-			}
+			candidate = commit
 		}
-	}
-	for _, c := range st.Changes {
-		if !covered[c.Path] {
+	case isVerificationRound(info.Name):
+		// A verification worktree is checked out at the commit of its candidate, so the
+		// candidate is its own HEAD, which the status gives.
+		st, err := e.git.Status(ctx, info.Path)
+		if err != nil {
+			info.Err = "the status of the worktree could not be read: " + oneLine(err)
 			info.Unpreserved = true
 			return
 		}
+		candidate = st.Head
 	}
+	pr, err := e.git.Preservation(ctx, info.Path, candidate)
+	if err != nil {
+		// Git could not say what the worktree holds or what is preserved. The listing is kept
+		// when the status can still be read, and the worktree counts as unpreserved.
+		info.Err = joinReasons(info.Err, "the preservation of the worktree could not be judged: "+oneLine(err))
+		info.Unpreserved = true
+		if st, serr := e.git.Status(ctx, info.Path); serr == nil {
+			info.Head = domain.CommitID(st.Head)
+			for _, c := range st.Changes {
+				info.Changes = append(info.Changes, WorktreeChange{Path: c.Path, Status: string(c.Status)})
+			}
+		}
+		return
+	}
+	info.Head = domain.CommitID(pr.Head)
+	info.HeadPreserved = pr.HeadPreserved
+	for _, c := range pr.Changes {
+		info.Changes = append(info.Changes, WorktreeChange{Path: c.Path, Status: string(c.Status)})
+	}
+	info.UnpreservedPaths, info.Unpreserved = unpreservedWork(pr)
+}
+
+// unpreservedWork says what removing a worktree would lose, from what workspace.Preservation
+// reports: the changed paths whose content no candidate holds, sorted (nil when there are none),
+// and whether anything is lost, which is the case when a path is listed or no Bellona ref
+// reaches the HEAD. A gitlink is always listed: Preservation compares it by the commit that the
+// nested repository's HEAD names, which proves nothing about that repository's own commits and
+// its uncommitted files.
+func unpreservedWork(pr workspace.Preservation) (paths []string, unpreserved bool) {
+	paths = slices.Clone(pr.Unpreserved)
+	for _, c := range pr.Changes {
+		if c.Gitlink && !slices.Contains(paths, c.Path) {
+			paths = append(paths, c.Path)
+		}
+	}
+	slices.Sort(paths)
+	if len(paths) == 0 {
+		paths = nil
+	}
+	return paths, !pr.HeadPreserved || len(paths) > 0
+}
+
+// joinReasons joins two reasons for Err.
+func joinReasons(first, second string) string {
+	if first == "" {
+		return second
+	}
+	return first + "; " + second
 }
 
 // roundDirectories returns the paths of the round directories that exist below the
-// workspace root, by reading <root>/integration, <root>/rev-NNNN/<phase-id> and
-// <root>/final. A name that is no round, and an entry that is not a real directory (a file,
-// a symbolic link), is no worktree and is left out. A directory that does not exist yet has
-// no rounds.
+// workspace root, by reading <root>/integration, <root>/rev-NNNN/<phase-id>,
+// <root>/verify/rev-NNNN/<phase-id> and <root>/final. A name that is no round, and an entry
+// that is not a real directory (a file, a symbolic link), is no worktree and is left out. A
+// directory that does not exist yet has no rounds.
 func roundDirectories(root string) ([]string, error) {
 	var out []string
 	rounds := func(dir, name string) error {
@@ -497,29 +566,36 @@ func roundDirectories(root string) ([]string, error) {
 			return nil, err
 		}
 	}
-	revisions, err := os.ReadDir(root)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		return out, nil
-	case err != nil:
-		return nil, fmt.Errorf("read %s: %w", root, err)
-	}
-	for _, rev := range revisions {
-		if n, ok := strings.CutPrefix(rev.Name(), "rev-"); !ok || !rev.IsDir() || len(n) != 4 {
+	// The Phase worktrees lie in <root>/rev-NNNN/<phase-id>, and the verification worktrees of
+	// the candidates in the same layout below <root>/verify.
+	for _, group := range []struct{ dir, prefix string }{
+		{root, ""},
+		{filepath.Join(root, inspectVerifyDir), inspectVerifyDir + "/"},
+	} {
+		revisions, err := os.ReadDir(group.dir)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
 			continue
-		} else if _, err := strconv.Atoi(n); err != nil {
-			continue
+		case err != nil:
+			return nil, fmt.Errorf("read %s: %w", group.dir, err)
 		}
-		phases, err := os.ReadDir(filepath.Join(root, rev.Name()))
-		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", filepath.Join(root, rev.Name()), err)
-		}
-		for _, ph := range phases {
-			if !ph.IsDir() || domain.PhaseID(ph.Name()).Validate() != nil {
+		for _, rev := range revisions {
+			if n, ok := strings.CutPrefix(rev.Name(), "rev-"); !ok || !rev.IsDir() || len(n) != 4 {
+				continue
+			} else if _, err := strconv.Atoi(n); err != nil {
 				continue
 			}
-			if err := rounds(filepath.Join(root, rev.Name(), ph.Name()), rev.Name()+"/"+ph.Name()); err != nil {
-				return nil, err
+			phases, err := os.ReadDir(filepath.Join(group.dir, rev.Name()))
+			if err != nil {
+				return nil, fmt.Errorf("read %s: %w", filepath.Join(group.dir, rev.Name()), err)
+			}
+			for _, ph := range phases {
+				if !ph.IsDir() || domain.PhaseID(ph.Name()).Validate() != nil {
+					continue
+				}
+				if err := rounds(filepath.Join(group.dir, rev.Name(), ph.Name()), group.prefix+rev.Name()+"/"+ph.Name()); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -528,7 +604,8 @@ func roundDirectories(root string) ([]string, error) {
 
 // parseRound splits the path of a worktree round into the name of its worktree and the
 // round: p must lie below root as <name>/<round> in the canonical spelling, with the name
-// integration, final, or rev-<revision, four digits>/<phase-id>.
+// integration, final, rev-<revision, four digits>/<phase-id>, or the name of a verification
+// worktree, verify/rev-<revision, four digits>/<phase-id>.
 func parseRound(root, p string) (name string, round int, ok bool) {
 	rel, err := filepath.Rel(root, p)
 	if err != nil {
@@ -545,7 +622,7 @@ func parseRound(root, p string) (name string, round int, ok bool) {
 	case domain.IntegrationWorktree, domain.FinalWorktree:
 		return name, n, true
 	}
-	revDir, phase, found := strings.Cut(name, "/")
+	revDir, phase, found := strings.Cut(strings.TrimPrefix(name, inspectVerifyDir+"/"), "/")
 	if !found || !strings.HasPrefix(revDir, "rev-") || len(revDir) != len("rev-0000") || domain.PhaseID(phase).Validate() != nil {
 		return "", 0, false
 	}

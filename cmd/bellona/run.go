@@ -97,30 +97,58 @@ func cmdRun(args []string, d deps) int {
 		return failf(d, "the working directory: %w", err)
 	}
 	repoDir := resolvePath(wd, o.repo)
-	top, err := repositoryTop(repoDir)
-	if err != nil {
+	if err := requireDirectory(repoDir); err != nil {
 		return fail(d, err)
 	}
 	planBytes, err := readFile(resolvePath(wd, o.plan), maxFileBytes)
 	if err != nil {
 		return failf(d, "the plan: %w", err)
 	}
-	cfg, err := resolveConfig(d, top, cli, o.trustProject)
-	if err != nil {
-		return fail(d, err)
-	}
-	env := d.environ()
 	claude, git, err := executables(d, wd, o.claude, o.git)
 	if err != nil {
 		return fail(d, err)
 	}
-	eng, err := newEngine(d, env, claude, git)
+	// The engine comes first: it is the one that tells where the repository's top level
+	// is, and the project configuration is read from there.
+	eng, err := newEngine(d, d.environ(), claude, git)
 	if err != nil {
 		return fail(d, err)
 	}
+	return startRun(d, eng, eng.RepositoryRoot, runRequest{
+		request: positional[0], repoDir: repoDir, plan: planBytes, cli: cli, trustProject: o.trustProject,
+	})
+}
+
+// runRequest is what run has gathered before it asks for the repository's top level.
+type runRequest struct {
+	request      string
+	repoDir      string // the directory inside the repository, absolute
+	plan         []byte
+	cli          config.Config // the layer of the command line
+	trustProject bool
+}
+
+// startRun creates the Run of r and executes it. It asks topLevel for the top level of the
+// repository that holds r.repoDir, reads the project configuration from there, and hands the
+// same top level to Create as CreateParams.ProjectRoot, so that the configuration that is
+// frozen is the one of the repository that the Run is created for, and the engine refuses the
+// Run before it writes anything when its own answer differs (SPEC §14). Git decides what the
+// top level is: it resolves a symbolic link to the directory that it leads to and skips a .git
+// entry that is no repository, so the command does not look for one itself. topLevel is
+// (*engine.Engine).RepositoryRoot; a test puts another answer in its place, because Git gives
+// the same answer to the command and to Create and so never makes the comparison of Create fire.
+func startRun(d deps, eng *engine.Engine, topLevel func(ctx context.Context, dir string) (string, error), r runRequest) int {
 	ctx := context.Background()
+	top, err := topLevel(ctx, r.repoDir)
+	if err != nil {
+		return fail(d, err)
+	}
+	cfg, err := resolveConfig(d, top, r.cli, r.trustProject)
+	if err != nil {
+		return fail(d, err)
+	}
 	run, err := eng.Create(ctx, engine.CreateParams{
-		Request: positional[0], Config: cfg, Repository: repoDir, Plan: planBytes,
+		Request: r.request, Config: cfg, Repository: r.repoDir, ProjectRoot: top, Plan: r.plan,
 	})
 	if err != nil {
 		fail(d, err)
@@ -130,13 +158,6 @@ func cmdRun(args []string, d deps) int {
 		return exitError
 	}
 	note(d, "created run %s", run.ID())
-	// The project configuration was read from the top level that the command
-	// found by itself. The Run records the top level that Git reports; when the
-	// two differ, a bellona.json may have been missed, and the Run must not
-	// execute under a configuration that the user did not mean.
-	if err := checkTopLevel(ctx, eng, run.ID(), top); err != nil {
-		return report(d, eng, run.ID(), err, run.Close(ctx))
-	}
 	runErr, closeErr := drive(d, run, false)
 	return report(d, eng, run.ID(), runErr, closeErr)
 }
@@ -223,16 +244,21 @@ var errWaitAbandoned = errors.New("stopped waiting for the running Attempts to e
 //
 // The signals are watched until Close has returned, because Close can take long:
 // Execute can end with an error of the driver while Attempts still run, and Close
-// waits for them, up to their time limit. A Run that is closing cannot be
-// cancelled any more (Run.Cancel returns engine.ErrClosed), so a signal that
-// arrives then is answered in two steps. The first says so and that the Attempts
-// are waited for; the second gives up the wait: it ends the context of Close, the
-// engine stops its workers at once and the lock is released, and the Attempts that
-// had not ended stay Scheduled or Running in the journal, which a later Open
-// reports as uncertain (closeErr then wraps errWaitAbandoned). Giving up is the
-// second step, not the first, because the Attempts that are waited for commit
-// their outcomes and leave a Run that resume can continue, while an Attempt whose
-// outcome is unknown makes the Run need the reconciliation of M3.
+// waits for them, up to their time limit. A Run that is closing still serves
+// Run.Cancel, so the first signal that arrives then cancels it like any other: the
+// Attempts are stopped in stages, their completion events and RunCancelled are
+// committed, Close returns, and the exit status is 1 because Execute had failed.
+// The two-step answer below is the fallback for a Run.Cancel that answers
+// engine.ErrClosed, which the real engine does only once its loop has ended, so
+// in practice not while Close waits (a test makes it do so). The first signal then
+// says that the Run cannot be cancelled and that the Attempts are waited for; the
+// second gives up the wait: it ends the context of Close, the engine stops its
+// workers at once and the lock is released, and the Attempts that had not ended
+// stay Scheduled or Running in the journal, which a later Open reports as
+// uncertain (closeErr then wraps errWaitAbandoned). Giving up is the second step,
+// not the first, because the Attempts that are waited for commit their outcomes
+// and leave a Run that resume can continue, while an Attempt whose outcome is
+// unknown makes the Run need the reconciliation of M3.
 func drive(d deps, run runner, resume bool) (runErr, closeErr error) {
 	ctx := context.Background()
 	signals, stop := d.notify(cancelSignals(d.hupIgnored)...)
@@ -429,29 +455,6 @@ func joinAnd(items []string) string {
 	}
 }
 
-// checkTopLevel compares the repository top level that the command used to find
-// the project configuration with the one that the Run recorded.
-func checkTopLevel(ctx context.Context, eng *engine.Engine, id domain.RunID, top string) error {
-	view, err := eng.Read(ctx, id)
-	if err != nil {
-		return fmt.Errorf("read run %s: %w", id, err)
-	}
-	want := evalPath(view.Manifest.Repository.Root)
-	if got := evalPath(top); got != want {
-		return fmt.Errorf("the project configuration was looked for in %s, but Git reports the repository top level %s; run %s was created and not started: set --repo to the top level, or use a configuration file of your own",
-			top, want, id)
-	}
-	return nil
-}
-
-// evalPath resolves the symbolic links of path when it can.
-func evalPath(path string) string {
-	if p, err := filepath.EvalSymlinks(path); err == nil {
-		return p
-	}
-	return filepath.Clean(path)
-}
-
 // resolvePath makes path absolute against the working directory wd; an empty
 // path is wd itself.
 func resolvePath(wd, path string) string {
@@ -464,28 +467,18 @@ func resolvePath(wd, path string) string {
 	return filepath.Clean(path)
 }
 
-// repositoryTop returns the top level of the working tree that holds dir: the
-// nearest directory, dir included, that has a .git entry (a directory, or a file
-// in a linked worktree or a submodule). The command needs it before the engine
-// exists, to find the project configuration; the engine asks Git for the
-// authoritative top level when it creates the Run, and the command compares the
-// two (checkTopLevel).
-func repositoryTop(dir string) (string, error) {
+// requireDirectory fails unless dir is a directory. Git, which tells where the repository is,
+// would report a directory that does not exist, or a file, as a path that is not inside a
+// repository, which says less.
+func requireDirectory(dir string) error {
 	info, err := os.Stat(dir)
 	switch {
 	case err != nil:
-		return "", fmt.Errorf("the repository directory: %w", err)
+		return fmt.Errorf("the repository directory: %w", err)
 	case !info.IsDir():
-		return "", fmt.Errorf("the repository directory %s is not a directory", dir)
+		return fmt.Errorf("the repository directory %s is not a directory", dir)
 	}
-	for p := dir; ; p = filepath.Dir(p) {
-		if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil {
-			return p, nil
-		}
-		if filepath.Dir(p) == p {
-			return "", fmt.Errorf("%s is not inside a Git repository", dir)
-		}
-	}
+	return nil
 }
 
 // readFile reads a file of at most max bytes. The path is cleaned first: it is a
@@ -565,7 +558,8 @@ func cliLayer(o runOptions, set map[string]bool) config.Config {
 
 // resolveConfig reads the configuration layers and merges them (SPEC §14): the
 // command line, the user file, the project file at the top level of the
-// repository, and the built-in defaults, in that order. The project file is
+// repository (top, the directory that Git reports), and the built-in defaults, in
+// that order. The project file is
 // applied only with --trust-project, because its commands run on the user's
 // machine; without the flag the Run is refused and the message names the file
 // and the flag, so that the file is never dropped silently (decision OQ4).

@@ -25,10 +25,11 @@ import (
 //     does. The file is never removed, by anyone: a request that cannot be carried out stays
 //     where it is, and a Run that is cancelled needs it no more.
 //   - Engine.Cancel, for the command line. When another process holds the Run (the lock is
-//     taken) it writes the request file and reports CancelRequested; when no process holds
-//     it, it opens the Run, which takes the lock, commits RunCancelled itself, closes it,
-//     and reports Cancelled. A suspended Run has no control loop, so this is the only way
-//     to cancel one.
+//     taken) it writes the request file, tries to open the Run once more in case the holder
+//     released it meanwhile, and reports CancelRequested if the lock is still taken; when no
+//     process holds it, it opens the Run, which takes the lock, commits RunCancelled itself,
+//     closes it, and reports Cancelled. A suspended Run has no control loop, so this is the
+//     only way to cancel one.
 //
 // # What the loop does
 //
@@ -64,6 +65,19 @@ import (
 // A Phase that is Integrating when the Run is cancelled stays Integrating: the cancellation
 // is no unknown-outcome event for it, and the integration ref is never rewound. A Run that is
 // terminal returns ErrTerminal.
+//
+// # A handle that is closing
+//
+// Close waits for the Attempts that run and for the job on the command lane, up to their time
+// limits, and a caller that wants out has only Run.Cancel to ask with. A handle that is closing
+// therefore serves Run.Cancel like any other, as long as it has an Attempt or a job to wait for:
+// dispatch has stopped already, the Attempts and the job are asked to stop, their completion
+// events are committed, RunCancelled is committed (the handle can still commit), and Close then
+// returns at once. When the Run cannot be cancelled (an Attempt that no worker of this handle
+// runs, or an unknown outcome, ErrNeedsReconciliation), the answer is the refusal as always, but a
+// closing handle still stops its workers and its job: nobody can use their results any more,
+// and Close need not wait for them. Cancel returns ErrClosed only after Close has returned. The
+// request file is not looked for while the handle closes.
 
 // ErrTerminal: the Run is Completed or Cancelled, so it can be neither cancelled nor
 // resumed.
@@ -109,12 +123,15 @@ type cancellation struct {
 // that one of them worked for keeps its state. Calling it again while the cancellation is
 // under way waits for the same end.
 //
-// It refuses, committing nothing, with ErrNeedsReconciliation when an Attempt is Unknown or
+// It refuses, committing no RunCancelled, with ErrNeedsReconciliation when an Attempt is Unknown or
 // is Scheduled or Running without an execution of this handle, because run-26 requires
 // every active Attempt to be terminated and reconciled (see the comment on cancellation in
-// this file), with ErrTerminal for a Run that is Completed or Cancelled, with ErrClosed after
-// Close and with an error wrapping ErrRunFailed after a storage failure. A suspended Run, or
-// a Run that nothing runs, is cancelled at once. When ctx ends after the request was
+// this file); a handle that is closing still stops its workers then, and the completion events
+// of their Attempts are committed as they end, with ErrTerminal for a Run that is Completed or Cancelled, with ErrClosed once
+// Close has returned and with an error wrapping ErrRunFailed after a storage failure. A
+// suspended Run, or a Run that nothing runs, is cancelled at once. A handle whose Close is
+// waiting for an Attempt or for a job is cancelled like any other, so that Close returns
+// promptly (see "A handle that is closing" in this file). When ctx ends after the request was
 // accepted, the loop still carries the cancellation out: the caller learns only the context
 // error, and State shows what happened.
 func (r *Run) Cancel(ctx context.Context) error {
@@ -147,12 +164,20 @@ func (l *loop) beginCancel(waiter chan reply) {
 		if waiter != nil {
 			l.cancel.waiters = append(l.cancel.waiters, waiter)
 		}
-	case l.closing:
-		answer(ErrClosed)
 	case l.state.Run.State.Terminal():
 		answer(ErrTerminal)
 	default:
+		// A handle that is closing is served like any other, and not refused with ErrClosed: the
+		// loop of a closing handle serves requests only while a worker or the job on the command
+		// lane is still active (run stops it at the first moment that none is), and a Close that
+		// waits for an Attempt is what a caller who wants out cancels the Run for.
 		if why := l.unreconciled(); why != "" {
+			if l.closing {
+				// The Run cannot be cancelled, but this handle is going away, and Close
+				// should not wait for Attempts that nobody can use any more: they are
+				// stopped, their completion events are committed, and Close returns.
+				l.stopWork()
+			}
 			answer(fmt.Errorf("%w: %s", ErrNeedsReconciliation, why))
 			return
 		}
@@ -161,15 +186,22 @@ func (l *loop) beginCancel(waiter chan reply) {
 		if waiter != nil {
 			l.cancel.waiters = append(l.cancel.waiters, waiter)
 		}
-		l.eng.logger.Info("cancelling the Run", "run", l.id, "state", string(l.state.Run.State), "workers", len(l.workers))
-		for _, w := range l.workers {
-			if !w.cancelled {
-				w.cancelled = true
-				close(w.cancel) // the worker starts the staged stop with the cause requested
-			}
-		}
-		l.cancelJob()
+		l.eng.logger.Info("cancelling the Run", "run", l.id, "state", string(l.state.Run.State), "workers", len(l.workers), "closing", l.closing)
+		l.stopWork()
 	}
+}
+
+// stopWork asks every worker that runs an Attempt, and the job on the command lane, to stop:
+// each starts its staged stop (R-PROC-04), the Attempts with the cause requested, and their
+// last results arrive as usual.
+func (l *loop) stopWork() {
+	for _, w := range l.workers {
+		if !w.cancelled {
+			w.cancelled = true
+			close(w.cancel) // the worker starts the staged stop with the cause requested
+		}
+	}
+	l.cancelJob()
 }
 
 // unreconciled says which Attempts keep the Run from being cancelled (run-26): an Attempt
@@ -285,23 +317,51 @@ func (l *loop) pollFired() {
 // holds any more by the time it is found stays in the Run directory and is carried out by
 // the next process that executes the Run.
 //
+// The holder may release the Run while the request is written: it may have ended, or it may
+// have been closed, after the first attempt to open the Run failed. Then nobody would look at
+// the file, and the caller would be told that a cancellation was requested for a Run that no
+// process drives (the file would cancel it only at the next Execute, right after a resume).
+// Cancel therefore opens the Run once more after it has written the request. If the lock is
+// free by then it goes on as for a Run that nobody holds, with the same rules, and reports
+// Cancelled; the request file stays where it is, as it always does. If the Run is still
+// held, the holder's loop can find the file at its next poll, and Cancel reports
+// CancelRequested. A holder that releases the Run after that second attempt leaves the file
+// for the next Execute, which is the best that can be done without a lock.
+//
 // When nobody holds the Run, Cancel opens it (the Run lock, the journal and the manifest are
 // checked and the snapshot is repaired, as Open does, and the runtime is never called),
 // applies the rules of Run.Cancel, commits RunCancelled for a suspended or idle Run (no
 // execution of the Run is running in a handle that was just opened, so there is nothing to
 // wait for), closes the handle and returns Cancelled. It refuses with ErrNeedsReconciliation
 // a Run that a crash left with an Attempt that is Scheduled, Running or Unknown, committing
-// nothing (run-26), and with ErrTerminal a Run that is Completed or Cancelled. The errors of
-// Open (storage.ErrRunNotFound, ErrIncompatible, ErrIncompleteRun and the others) are
-// returned as they are. If the Run was cancelled and releasing it failed, Cancel returns
-// Cancelled with the error of the release.
+// nothing (run-26), and with ErrTerminal a Run that is Completed or Cancelled, also when the
+// holder finished it after the request was written. The errors of Open (storage.ErrRunNotFound,
+// ErrIncompatible, ErrIncompleteRun and the others) are returned as they are. If the Run was
+// cancelled and releasing it failed, Cancel returns Cancelled with the error of the release.
 func (e *Engine) Cancel(ctx context.Context, id domain.RunID) (CancelOutcome, error) {
+	return e.cancel(ctx, id, nil)
+}
+
+// cancel is Cancel with a seam for the tests. afterRequest, when it is not nil, is called once
+// the request file has been written because another process held the Run, and before the Run is
+// opened again: a test releases the holder there, which is the race that the second attempt
+// closes.
+func (e *Engine) cancel(ctx context.Context, id domain.RunID, afterRequest func()) (CancelOutcome, error) {
 	run, _, err := e.Open(ctx, id, OpenParams{})
 	if errors.Is(err, storage.ErrLocked) {
 		if rerr := storage.RequestCancel(storage.RunDir(e.stateRoot, id), e.clock()); rerr != nil {
 			return "", fmt.Errorf("the Run is held by another process and the cancellation request could not be written: %w", rerr)
 		}
-		return CancelRequested, nil
+		if afterRequest != nil {
+			afterRequest()
+		}
+		run, _, err = e.Open(ctx, id, OpenParams{})
+		if errors.Is(err, storage.ErrLocked) {
+			return CancelRequested, nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("the cancellation request was written, but the Run could not be opened again: %w", err)
+		}
 	}
 	if err != nil {
 		return "", err

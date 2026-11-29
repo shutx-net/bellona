@@ -1154,14 +1154,21 @@ func (l *loop) latestImplementer(ph projection.Phase) (projection.Attempt, bool)
 	return projection.Attempt{}, false
 }
 
-// stepEnded settles the first Running Phase, in plan order, whose latest Implementer
-// Attempt has ended. It reports whether it committed an event.
+// stepEnded settles the Running Phases, in plan order, whose latest Implementer Attempt
+// has ended, and stops at the first that it settles. A Phase whose Attempt Finished with the
+// status implemented stays Running, with its Attempt, until its verification can start
+// (settleFinished), and the Phases after it are still settled. It reports whether it
+// committed an event, or stopped the handle: the loop then takes no other step in this turn
+// (step stops at its next call), so that nothing starts after a failure.
 func (l *loop) stepEnded(rev projection.Revision) bool {
 	for _, ph := range rev.Phases {
 		if ph.State != domain.PhaseStateRunning {
 			continue
 		}
 		if a, ok := l.latestImplementer(ph); ok && l.settleImplementer(rev.Number, ph, a) {
+			return true
+		}
+		if l.failed != nil {
 			return true
 		}
 	}
@@ -1197,12 +1204,23 @@ func (l *loop) settleImplementer(revision int, ph projection.Phase, a projection
 	return false
 }
 
-// settleFinished judges the Implementer Attempt that Finished: its output is read
-// through the store and decoded, and its binding must describe the Attempt
-// (checkBinding), or the Phase is Recovering with the cause output_invalid; a status
-// other than implemented is Recovering with status_reported; implemented moves the
-// Phase to Verifying. The agent's report decides nothing about acceptance: the
-// verification that follows looks at the worktree (invariant 3).
+// settleFinished judges the Implementer Attempt that Finished. The engine's own artifacts
+// are read first, through the store: the output, the binding and the input. A failure to
+// read one of them (missing, modified, unreadable) is a storage failure, which stops the
+// handle (SPEC §12.2: a lost or modified artifact is detected and the Run stops), and not a
+// verdict on the Implementer. What was read is then judged: an output that does not decode,
+// or a binding that does not describe the Attempt (checkAttemptBinding), moves the Phase to
+// Recovering with the cause output_invalid; a status other than implemented is Recovering
+// with status_reported; implemented moves the Phase to Verifying when its verification can
+// start, and otherwise changes nothing, so that the Phase waits in Running with its finished
+// Attempt (in flight, and not charged: SPEC §11.2 charges the time in which verification
+// runs, not the wait for the command lane). The agent's report decides nothing about
+// acceptance: the verification that follows looks at the worktree (invariant 3).
+//
+// The verification can start when the command lane is free, dispatch is not stopped, and
+// no other Phase of the revision is Verifying. The loop starts the job in the same advance
+// (stepVerify), so PhaseVerificationStarted, which opens the Phase's verification interval,
+// is committed when the job starts.
 func (l *loop) settleFinished(revision int, ph projection.Phase, a projection.Attempt) bool {
 	invalid := func(why string) bool {
 		return l.driverCommit(domain.PhaseRecovering{
@@ -1212,7 +1230,17 @@ func (l *loop) settleFinished(revision int, ph projection.Phase, a projection.At
 	}
 	raw, err := l.store.ReadArtifact(a.Output)
 	if err != nil {
-		return invalid("its output cannot be read: " + oneLine(err))
+		_ = l.fail(fmt.Sprintf("read the output of the Implementer Attempt %s", a.ID), err)
+		return false
+	}
+	for _, ref := range []domain.ArtifactRef{a.Binding, a.Input} {
+		if ref.IsZero() {
+			continue // checkAttemptBinding says what a missing reference means
+		}
+		if _, err := l.store.ReadArtifact(ref); err != nil {
+			_ = l.fail(fmt.Sprintf("read %s of the Implementer Attempt %s", ref.Path, a.ID), err)
+			return false
+		}
 	}
 	result, err := artifact.DecodeImplementationResult(raw)
 	if err != nil {
@@ -1229,6 +1257,11 @@ func (l *loop) settleFinished(revision int, ph projection.Phase, a projection.At
 		return l.driverCommit(domain.PhaseRecovering{
 			Revision: revision, PhaseID: ph.ID, Cause: domain.PhaseRecoveryCauseStatusReported, Detail: shorten(text, domain.MaxTextBytes),
 		})
+	}
+	rev, ok := l.state.CurrentRevision()
+	if !ok || l.job != nil || l.dispatchStopped(rev) ||
+		slices.ContainsFunc(rev.Phases, func(other projection.Phase) bool { return other.State == domain.PhaseStateVerifying }) {
+		return false // the verification starts when the lane is free and nothing else is verified
 	}
 	return l.driverCommit(domain.PhaseVerificationStarted{Revision: revision, PhaseID: ph.ID, AttemptID: a.ID})
 }

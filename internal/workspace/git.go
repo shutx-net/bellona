@@ -288,8 +288,10 @@ func (g *Git) ReadRef(ctx context.Context, repo, ref string) (commit string, ok 
 
 // CreateRef creates ref at commit and fails when it exists. It returns nil
 // when the ref exists already at that same commit, so a repeated call is
-// harmless, and ErrRefExists when it exists at another commit. ref must be a
-// Bellona ref (ErrNotBellonaRef) and commit a commit of the repository.
+// harmless, and ErrRefExists when it exists at another commit or names an
+// object that is not a commit (a tree or a blob, which git update-ref accepts
+// below refs/bellona/). ref must be a Bellona ref (ErrNotBellonaRef) and commit
+// a commit of the repository.
 func (g *Git) CreateRef(ctx context.Context, repo, ref, commit string) error {
 	if err := checkBellonaRef(ref); err != nil {
 		return err
@@ -317,6 +319,10 @@ func (g *Git) CreateRef(ctx context.Context, repo, ref, commit string) error {
 		return nil
 	case ok:
 		return fmt.Errorf("%w: %s is at %s, not %s", ErrRefExists, ref, cur, commit)
+	}
+	// A ref that names no commit may still exist: it names a tree or a blob.
+	if obj, probe := g.text(ctx, repo, nil, "rev-parse", "--verify", "-q", ref); probe == nil {
+		return fmt.Errorf("%w: %s names %s, which is not a commit", ErrRefExists, ref, obj)
 	}
 	return err
 }

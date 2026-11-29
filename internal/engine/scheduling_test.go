@@ -951,8 +951,10 @@ func TestUnknownOutcomeWaitsForTheRunningImplementerBeforeSuspendingTheRun(t *te
 	if s.Run.State != domain.RunStateRecoveryRequired || suspension(t, s).Reason != domain.SuspendReasonUnknownOutcome {
 		t.Fatalf("the Run is %s with %+v, want RecoveryRequired with unknown_outcome", s.Run.State, s.Run.Suspensions)
 	}
+	// Dispatch is stopped, so the verification of phase-01 does not start: the Phase waits in
+	// Running with its finished Attempt, and PhaseVerificationStarted is not committed.
 	for id, want := range map[domain.PhaseID]domain.PhaseState{
-		"phase-01": domain.PhaseStateVerifying, "phase-02": domain.PhaseStateRecoveryRequired, "phase-03": domain.PhaseStateReady,
+		"phase-01": domain.PhaseStateRunning, "phase-02": domain.PhaseStateRecoveryRequired, "phase-03": domain.PhaseStateReady,
 	} {
 		if got := phaseOf(t, s, id).State; got != want {
 			t.Errorf("%s is %s, want %s", id, got, want)
@@ -965,8 +967,8 @@ func TestUnknownOutcomeWaitsForTheRunningImplementerBeforeSuspendingTheRun(t *te
 	suspendedPhase := slices.Index(lines, "PhaseSuspended phase-02")
 	finished := indexAfter(lines, suspendedPhase, string(domain.EventAttemptFinished)) // the Planner's ended long before
 	verifying, suspendedRun := slices.Index(lines, "PhaseVerificationStarted phase-01"), slices.Index(lines, "RunSuspended")
-	if !(suspendedPhase >= 0 && suspendedPhase < finished && finished < verifying && verifying < suspendedRun) {
-		t.Errorf("the events are %v, want the Phase suspended, then phase-01 finished and verifying, and the Run suspended last", lines)
+	if !(suspendedPhase >= 0 && suspendedPhase < finished && finished < suspendedRun) || verifying >= 0 {
+		t.Errorf("the events are %v, want the Phase suspended, then phase-01 finished without a verification, and the Run suspended last", lines)
 	}
 }
 
@@ -1232,7 +1234,9 @@ func TestDispatchClosedDuringTheSetupLeavesItsRoundBehind(t *testing.T) {
 	// because untracked files that the setup leaves enter the change set), then tells the
 	// test through the pipe that it runs and blocks until Close stops it; in the second
 	// round it ends.
-	install := shell(fmt.Sprintf(`case "$PWD" in */rev-0001/*) mkdir -p alpha; echo round >> alpha/marker.txt; if [ -e '%s' ]; then exit 0; fi; echo up > '%s'; exec sleep 3600;; esac`, ready, fifo))
+	// The verification worktree of the candidate is below verify/ and matches */rev-0001/* too: the
+	// setup does nothing there, because it would change a tracked file of the candidate.
+	install := shell(fmt.Sprintf(`case "$PWD" in */verify/*) ;; */rev-0001/*) mkdir -p alpha; echo round >> alpha/marker.txt; if [ -e '%s' ]; then exit 0; fi; echo up > '%s'; exec sleep 3600;; esac`, ready, fifo))
 	rt := completing(t)
 	p := driven(t, rt, withCommands([]string{"install"}, []string{"unit-tests"}, map[string]config.Command{"install": install}))
 	run := p.create(planBytes(t, independentPlan(phase1)))

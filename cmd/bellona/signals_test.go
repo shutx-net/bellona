@@ -522,6 +522,18 @@ type driverFailure struct {
 	err      error
 	closing  chan struct{} // closed when the control loop is closing
 	executed chan struct{} // closed when the real Execute has returned
+	// refuseCancel makes Cancel answer engine.ErrClosed without asking the engine: what a
+	// closing handle used to answer. The engine now cancels a closing handle that still waits
+	// for an Attempt, so this is how a test reaches the second step of drive, the one that
+	// gives the wait up, against the real engine and the stub.
+	refuseCancel bool
+}
+
+func (r *driverFailure) Cancel(ctx context.Context) error {
+	if r.refuseCancel {
+		return engine.ErrClosed
+	}
+	return r.Run.Cancel(ctx)
 }
 
 func (r *driverFailure) Execute(ctx context.Context) (projection.State, error) {
@@ -577,72 +589,75 @@ func waitExited(pid int) error {
 	}
 }
 
-// A driver error that leaves an Implementer running makes Close wait for it, and a
-// Run that is closing cannot be cancelled. Ctrl-C then says so, and a second one
-// gives the wait up: the control loop stops its workers, the stub ends, the lock is
-// released, and the command reports that the Attempt's outcome is unknown. The
-// barrier is never released, so only the signals can end the stub.
-func TestSignalsWhileCloseWaitsForAnAttemptGiveUpTheWait(t *testing.T) {
+// closeWait is a real Run with an Implementer that the stub holds at its barrier and whose
+// Execute ended with an error of the driver, so that drive is in Close, waiting for the Attempt:
+// the state of the second step of drive, and of the cancellation of a closing handle.
+type closeWait struct {
+	w         *world
+	d         deps
+	stdout    *bytes.Buffer
+	stderr    *syncBuffer
+	eng       *engine.Engine
+	run       *engine.Run
+	failing   *driverFailure
+	errDriver error
+	launch    string // the file in which the stub records its process ID
+	out       <-chan driveResult
+}
+
+// startCloseWait creates the Run, starts drive on it and returns once the control loop is closing.
+// The barrier is never released, so only a cancellation, or the end of the wait, can end the stub.
+// With refuseCancel the handle answers Run.Cancel with engine.ErrClosed (see driverFailure).
+func startCloseWait(t *testing.T, refuseCancel bool) *closeWait {
+	t.Helper()
 	w := newWorld(t)
-	stderr := newSyncBuffer()
-	var stdout bytes.Buffer
-	d := w.deps(&stdout, &lockedWriter{w: stderr})
+	c := &closeWait{w: w, stderr: newSyncBuffer(), stdout: new(bytes.Buffer)}
+	c.d = w.deps(c.stdout, &lockedWriter{w: c.stderr})
 
 	repo := repoWith(t, projectConfig("unit-tests"))
 	barrier := claudestub.NewBarrier(t, 1)
-	launch := filepath.Join(t.TempDir(), "launch")
+	c.launch = filepath.Join(t.TempDir(), "launch")
 	scenario := alpha
 	scenario.Barrier = barrier.Name()
-	scenario.RecordLaunch = launch
+	scenario.RecordLaunch = c.launch
 
 	ctx := context.Background()
 	plan, err := readFile(planFile(t, scenario), maxFileBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := resolveConfig(d, repo, cliLayer(runOptions{}, map[string]bool{}), true)
+	cfg, err := resolveConfig(c.d, repo, cliLayer(runOptions{}, map[string]bool{}), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	claude, git, err := executables(d, w.cwd, "", "")
+	claude, git, err := executables(c.d, w.cwd, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng, err := newEngine(d, d.environ(), claude, git)
+	c.eng, err = newEngine(c.d, c.d.environ(), claude, git)
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := eng.Create(ctx, engine.CreateParams{Request: "Add the alpha file", Config: cfg, Repository: repo, Plan: plan})
+	c.run, err = c.eng.Create(ctx, engine.CreateParams{Request: "Add the alpha file", Config: cfg, Repository: repo, Plan: plan})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	errDriver := errors.New("the workflow driver stopped (an error that the test injects)")
-	failing := &driverFailure{Run: run, barrier: barrier, err: errDriver, closing: make(chan struct{}), executed: make(chan struct{})}
-	out := startDrive(d, failing, false)
-	await(t, failing.closing, "the control loop closing")
+	c.errDriver = errors.New("the workflow driver stopped (an error that the test injects)")
+	c.failing = &driverFailure{
+		Run: c.run, barrier: barrier, err: c.errDriver, refuseCancel: refuseCancel,
+		closing: make(chan struct{}), executed: make(chan struct{}),
+	}
+	c.out = startDrive(c.d, c.failing, false)
+	await(t, c.failing.closing, "the control loop closing")
+	return c
+}
 
-	w.signals <- syscall.SIGINT
-	stderr.waitFor(t, "a Run that is closing cannot be cancelled")
-	select {
-	case <-out:
-		t.Fatal("drive returned after the first signal, which only says that the Attempt is waited for")
-	default:
-	}
-	w.signals <- syscall.SIGINT
-	stderr.waitFor(t, "not waiting any longer for the running Attempts")
-	res := awaitDrive(t, out)
-	await(t, failing.executed, "the return of the real Execute")
-	if !errors.Is(res.runErr, errDriver) {
-		t.Errorf("runErr = %v, want the injected error", res.runErr)
-	}
-	if !errors.Is(res.closeErr, errWaitAbandoned) {
-		t.Errorf("closeErr = %v, want errWaitAbandoned", res.closeErr)
-	}
-
-	// The stub was at its barrier, which nothing released: the control loop stopped
-	// its worker, and the host got the staged stop.
-	data, err := os.ReadFile(launch)
+// requireStubEnded fails the test unless the stub that the launch record names ends: the
+// control loop stopped its worker, and the host got the staged stop.
+func (c *closeWait) requireStubEnded(t *testing.T) {
+	t.Helper()
+	data, err := os.ReadFile(c.launch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -659,12 +674,86 @@ func TestSignalsWhileCloseWaitsForAnAttemptGiveUpTheWait(t *testing.T) {
 			t.Fatalf("waiting for the stub %d: %v", pid, err)
 		}
 	case <-time.After(time.Minute):
-		t.Fatalf("the stub %d still runs after the wait was given up", pid)
+		t.Fatalf("the stub %d still runs", pid)
 	}
+}
+
+// A driver error that leaves an Implementer running makes Close wait for it. The engine cancels
+// a handle that is closing, so the first signal is enough: Run.Cancel stops the Attempt in
+// stages, the engine commits its end and RunCancelled, Close returns and the lock is released.
+// Nothing is abandoned, and nothing needs the reconciliation of M3. The barrier is never
+// released, so only the signal can end the stub.
+func TestASignalWhileCloseWaitsForAnAttemptCancelsTheRunAgainstTheRealEngine(t *testing.T) {
+	c := startCloseWait(t, false)
+
+	c.w.signals <- syscall.SIGINT
+	res := awaitDrive(t, c.out)
+	await(t, c.failing.executed, "the return of the real Execute")
+
+	if !errors.Is(res.runErr, c.errDriver) {
+		t.Errorf("runErr = %v, want the injected error", res.runErr)
+	}
+	if res.closeErr != nil {
+		t.Errorf("closeErr = %v: the Run was cancelled, so Close returns without giving anything up", res.closeErr)
+	}
+	c.requireStubEnded(t)
+	if got := c.stderr.String(); strings.Contains(got, "cannot be cancelled") || !strings.Contains(got, "received interrupt: cancelling the Run") {
+		t.Errorf("stderr is not the report of a cancellation:\n%s", got)
+	}
+
+	// The command reports the injected error, and the Run is Cancelled, with its Attempt
+	// cancelled and the lock released.
+	if code := report(c.d, c.eng, c.run.ID(), res.runErr, res.closeErr); code != exitError {
+		t.Errorf("exit status = %d, want %d: the driver failed", code, exitError)
+	}
+	if got := fact(t, c.stdout.String(), "state"); got != "Cancelled" {
+		t.Errorf("state = %q, want Cancelled", got)
+	}
+	reopened, rep, err := c.eng.Open(context.Background(), c.run.ID(), engine.OpenParams{})
+	if err != nil {
+		t.Fatalf("the Run does not open again: %v", err)
+	}
+	if len(rep.UncertainAttempts) != 0 {
+		t.Errorf("the Run has %d uncertain Attempts, want none: the Attempt was cancelled and recorded", len(rep.UncertainAttempts))
+	}
+	if err := reopened.Close(context.Background()); err != nil {
+		t.Error(err)
+	}
+}
+
+// When the Run cannot be cancelled while it closes (here the handle answers ErrClosed, as the
+// engine used to), Ctrl-C says so, and a second one gives the wait up: the control loop stops
+// its workers, the stub ends, the lock is released, and the command reports that the Attempt's
+// outcome is unknown. The barrier is never released, so only the signals can end the stub.
+func TestSignalsWhileCloseWaitsForAnAttemptGiveUpTheWait(t *testing.T) {
+	c := startCloseWait(t, true)
+	stderr, stdout := c.stderr, c.stdout
+
+	c.w.signals <- syscall.SIGINT
+	stderr.waitFor(t, "a Run that is closing cannot be cancelled")
+	select {
+	case <-c.out:
+		t.Fatal("drive returned after the first signal, which only says that the Attempt is waited for")
+	default:
+	}
+	c.w.signals <- syscall.SIGINT
+	stderr.waitFor(t, "not waiting any longer for the running Attempts")
+	res := awaitDrive(t, c.out)
+	await(t, c.failing.executed, "the return of the real Execute")
+	if !errors.Is(res.runErr, c.errDriver) {
+		t.Errorf("runErr = %v, want the injected error", res.runErr)
+	}
+	if !errors.Is(res.closeErr, errWaitAbandoned) {
+		t.Errorf("closeErr = %v, want errWaitAbandoned", res.closeErr)
+	}
+
+	// The stub was at its barrier, which nothing released: the control loop stopped
+	// its worker, and the host got the staged stop.
+	c.requireStubEnded(t)
 
 	// The command reports the outcome, which is an error, and the lock is released:
 	// the Run opens again, and the Attempt is uncertain.
-	if code := report(d, eng, run.ID(), res.runErr, res.closeErr); code != exitError {
+	if code := report(c.d, c.eng, c.run.ID(), res.runErr, res.closeErr); code != exitError {
 		t.Errorf("exit status = %d, want %d", code, exitError)
 	}
 	if want := "was closed without waiting for its running Attempts to end; their outcome is unknown"; !strings.Contains(stderr.String(), want) {
@@ -676,14 +765,14 @@ func TestSignalsWhileCloseWaitsForAnAttemptGiveUpTheWait(t *testing.T) {
 	if got := fact(t, stdout.String(), "state"); got != "Executing" {
 		t.Errorf("state = %q, want Executing", got)
 	}
-	reopened, rep, err := eng.Open(ctx, run.ID(), engine.OpenParams{})
+	reopened, rep, err := c.eng.Open(context.Background(), c.run.ID(), engine.OpenParams{})
 	if err != nil {
 		t.Fatalf("the Run does not open again: %v", err)
 	}
 	if len(rep.UncertainAttempts) != 1 {
 		t.Errorf("the Run has %d uncertain Attempts, want the Implementer", len(rep.UncertainAttempts))
 	}
-	if err := reopened.Close(ctx); err != nil {
+	if err := reopened.Close(context.Background()); err != nil {
 		t.Error(err)
 	}
 }

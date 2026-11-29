@@ -368,10 +368,10 @@ func TestGateCandidate(t *testing.T) {
 	}
 	names := []string{"unit-tests", "lint"}
 	good := []artifact.CheckEvidence{ev("unit-tests", nil), ev("lint", nil)}
-	if err := gateCandidate(names, good, want); err != nil {
+	if err := gateCandidate(nil, nil, names, good, want); err != nil {
 		t.Fatalf("the gate refuses good evidence: %v", err)
 	}
-	if err := gateCandidate(nil, nil, want); err != nil {
+	if err := gateCandidate(nil, nil, nil, nil, want); err != nil {
 		t.Errorf("the gate refuses a candidate with no mandatory check: %v", err)
 	}
 	for _, c := range []struct {
@@ -394,7 +394,7 @@ func TestGateCandidate(t *testing.T) {
 		{"evidence for another revision", []artifact.CheckEvidence{ev("unit-tests", func(e *artifact.CheckEvidence) { e.Target.Revision = 2 }), ev("lint", nil)}, "not this candidate"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			err := gateCandidate(names, c.evidence, want)
+			err := gateCandidate(nil, nil, names, c.evidence, want)
 			if err == nil || !strings.Contains(err.Error(), c.mention) {
 				t.Errorf("the gate returned %v, want an error that mentions %q", err, c.mention)
 			}
@@ -579,9 +579,10 @@ func phaseRound1(p *pipeline, run *Run, id domain.PhaseID) string {
 // change set of the worktree is snapshotted as a commit with the base as its parent, the
 // tree of the worktree, the engine clock's time as its date and a create-only Bellona ref,
 // before the checks run; the mandatory checks (the required ones, then the references of
-// the Phase that are not listed) ran in the Phase worktree in that order with evidence
-// bound to the candidate; and PhaseIntegrationQueued names the candidate, its tree and the
-// evidence, the scope report first. The worktree's files and index are as they were, and
+// the Phase that are not listed) ran in a fresh verification worktree at the candidate, never
+// in the Phase worktree, in that order with evidence bound to the candidate; and
+// PhaseIntegrationQueued names the candidate, its tree and the evidence, the scope report
+// first. The worktree's files and index are as they were, and
 // the user's checkout is untouched.
 func TestVerifyQueuesACleanCandidate(t *testing.T) {
 	order := newRecorder(t)
@@ -659,23 +660,25 @@ func TestVerifyQueuesACleanCandidate(t *testing.T) {
 		t.Fatalf("the evidence is %v, want %v", gotPaths, wantPaths)
 	}
 	turn := mustTimeLimits(t, p.cfg).Turn
+	verified := p.worktreeRound(run, domain.VerifyWorktree(1, phase1), 1)
 	for _, name := range []string{"unit-tests", "lint"} {
 		dir := domain.CandidateCheckDir(a.ID, 1, name)
 		ev := readEvidence(t, runDir, dir)
 		wantTarget := artifact.CheckTarget{Commit: domain.CommitID(commit), Tree: domain.TreeID(tree), Revision: 1, PhaseID: phase1, AttemptID: a.ID}
 		if ev.Kind != artifact.CheckKindCandidate || ev.Command != name || !ev.Passed() || ev.Target != wantTarget ||
-			ev.Workspace != worktree || ev.Timeout != turn.String() || ev.StartedAt.IsZero() || ev.EndedAt.IsZero() {
-			t.Errorf("the evidence of %s is %+v, want a passed candidate check in %s targeting %+v", name, ev, worktree, wantTarget)
+			ev.Workspace != verified || ev.Timeout != turn.String() || ev.StartedAt.IsZero() || ev.EndedAt.IsZero() {
+			t.Errorf("the evidence of %s is %+v, want a passed candidate check in %s targeting %+v", name, ev, verified, wantTarget)
 		}
 	}
-	// The checks ran in the Phase worktree, in the order of the list.
+	// The checks ran in the verification worktree, in the order of the list, and none ran in
+	// the Phase worktree.
 	var ran []string
 	for _, line := range order.lines(t) {
 		if strings.Contains(line, "/rev-0001/") {
 			ran = append(ran, line)
 		}
 	}
-	if want := []string{"unit-" + worktree, "lint-" + worktree}; !slices.Equal(ran, want) {
+	if want := []string{"unit-" + verified, "lint-" + verified}; !slices.Equal(ran, want) {
 		t.Errorf("the checks of the Phase ran as %v, want %v", ran, want)
 	}
 
@@ -743,7 +746,7 @@ func TestVerifyRunsEveryMandatoryCheckOnce(t *testing.T) {
 		}
 	}
 	var ran []string
-	worktree := phaseRound1(p, run, phase1)
+	worktree := p.worktreeRound(run, domain.VerifyWorktree(1, phase1), 1)
 	for _, line := range order.lines(t) {
 		if strings.Contains(line, "/rev-0001/") {
 			ran = append(ran, strings.TrimSuffix(line, worktree))

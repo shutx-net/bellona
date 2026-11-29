@@ -20,6 +20,7 @@ import (
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/config"
 	"github.com/shutx-net/bellona/internal/domain"
+	"github.com/shutx-net/bellona/internal/engine"
 	"github.com/shutx-net/bellona/internal/fsm"
 	"github.com/shutx-net/bellona/internal/strictjson"
 	"github.com/shutx-net/bellona/internal/testutil/claudestub"
@@ -651,29 +652,6 @@ func TestExecutableResolution(t *testing.T) {
 	}
 }
 
-func TestRepositoryTop(t *testing.T) {
-	repo := repoWith(t, "")
-	sub := filepath.Join(repo, "a", "b")
-	if err := os.MkdirAll(sub, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	for _, dir := range []string{repo, filepath.Join(repo, "a"), sub} {
-		got, err := repositoryTop(dir)
-		if err != nil || got != repo {
-			t.Errorf("repositoryTop(%s) = %q, %v, want %q", dir, got, err, repo)
-		}
-	}
-	if _, err := repositoryTop(t.TempDir()); err == nil || !strings.Contains(err.Error(), "not inside a Git repository") {
-		t.Errorf("a directory outside a repository: error = %v", err)
-	}
-	if _, err := repositoryTop(filepath.Join(repo, "missing")); err == nil {
-		t.Error("a directory that does not exist was accepted")
-	}
-	if _, err := repositoryTop(filepath.Join(repo, "README.md")); err == nil || !strings.Contains(err.Error(), "not a directory") {
-		t.Errorf("a file: error = %v", err)
-	}
-}
-
 func TestLookupInTakesTheLastEntry(t *testing.T) {
 	look := lookupIn([]string{"A=1", "B=2", "A=3", "C=", "=x", "noequals"})
 	for name, want := range map[string]string{"A": "3", "B": "2", "C": ""} {
@@ -799,14 +777,18 @@ func TestRunCompletes(t *testing.T) {
 			"candidate phase-01: commit=",
 			"kind=baseline command=unit-tests", "kind=candidate command=unit-tests", "kind=final command=unit-tests",
 			"result=passed", "exit=0",
-			"worktree integration/0001:", "worktree rev-0001/phase-01/0001:", "worktree final/0001:",
+			"worktree integration/0001:", "worktree rev-0001/phase-01/0001:", "worktree verify/rev-0001/phase-01/0001:",
+			"worktree final/0001:",
 		} {
 			if !strings.Contains(out, want) {
 				t.Errorf("inspect does not show %q:\n%s", want, out)
 			}
 		}
-		if strings.Contains(out, "result=failed") || strings.Contains(out, "unpreserved=yes") {
-			t.Errorf("inspect reports a failure or unpreserved changes in a clean Run:\n%s", out)
+		if strings.Contains(out, "result=failed") || strings.Contains(out, "unpreserved=yes") || strings.Contains(out, "head-preserved=no") {
+			t.Errorf("inspect reports a failure or unpreserved work in a clean Run:\n%s", out)
+		}
+		if got := strings.Count(out, "head-preserved=yes"); got != 4 {
+			t.Errorf("inspect shows %d worktrees whose HEAD is preserved, want 4 (integration, Phase, verification, final):\n%s", got, out)
 		}
 	})
 	t.Run("logs lists every log with its size and prints one", func(t *testing.T) {
@@ -1073,36 +1055,6 @@ func TestRunOutsideARepository(t *testing.T) {
 	}
 }
 
-// The project configuration is looked for at the top level that the command finds
-// by walking up to a .git entry. Git skips a .git directory that is no repository,
-// so here the two disagree: a bellona.json at Git's top level would have been
-// missed, and the Run, which the user's file lets the engine create, is not started.
-func TestRunIsNotStartedWhenTheTopLevelsDisagree(t *testing.T) {
-	w := newWorld(t)
-	userFile, _ := userConfigPath(w.get)
-	if err := os.MkdirAll(filepath.Dir(userFile), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(userFile, []byte(projectConfig("unit-tests")), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	repo := repoWith(t, projectConfig("no-alpha")) // the project file that would be missed
-	sub := filepath.Join(repo, "sub")
-	if err := os.MkdirAll(filepath.Join(sub, ".git"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	r := w.cli("run", "--plan", planFile(t, alpha), "--repo", sub, "--trust-project", "request")
-	id := requireState(t, r, 1, "Created")
-	for _, want := range []string{"repository top level", string(id), "not started"} {
-		if !strings.Contains(r.stderr, want) {
-			t.Errorf("stderr does not mention %q:\n%s", want, r.stderr)
-		}
-	}
-	if strings.Contains(r.stderr, "type=AttemptScheduled") || strings.Contains(r.stderr, "type=RunPrepared") {
-		t.Errorf("the Run was started:\n%s", r.stderr)
-	}
-}
-
 // A required check that fails on the candidate gives status 3 and no completion:
 // the Phase waits in Recovering, the candidate is preserved with its failed
 // evidence, and nothing reaches the integration ref.
@@ -1162,16 +1114,172 @@ func TestInspectMarksUnpreservedChanges(t *testing.T) {
 			line = l
 		}
 	}
-	if !strings.Contains(line, "unpreserved=yes") || !strings.Contains(line, "changes=2") {
-		t.Errorf("the Phase worktree is not marked:\n%s", in.stdout)
+	// The HEAD is the base commit, which the integration ref reaches: only the two paths
+	// are unpreserved.
+	for _, want := range []string{"unpreserved=yes", "changes=2", "head-preserved=yes"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the Phase worktree line does not hold %q:\n%s", want, in.stdout)
+		}
 	}
-	for _, want := range []string{"  change: added alpha/file.txt", "  change: added outside/file.txt", "  warning: this worktree holds changes that no candidate preserves"} {
+	for _, want := range []string{
+		"  change: added alpha/file.txt", "  change: added outside/file.txt",
+		"  unpreserved: alpha/file.txt", "  unpreserved: outside/file.txt",
+		"  warning: this worktree holds changes that no candidate preserves",
+	} {
 		if !strings.Contains(in.stdout, want) {
 			t.Errorf("inspect does not show %q:\n%s", want, in.stdout)
 		}
 	}
+	if strings.Contains(in.stdout, "reachable from no ref of Bellona") {
+		t.Errorf("inspect says a commit is lost, but the HEAD is the base commit:\n%s", in.stdout)
+	}
 	if strings.Contains(bellonaRefs(t, repo), "/candidates/") {
 		t.Errorf("a scope violation was snapshotted:\n%s", bellonaRefs(t, repo))
+	}
+}
+
+// A commit that was made in a worktree, with the changes committed, leaves the worktree
+// clean and its HEAD on a commit that no ref of Bellona reaches: removing the worktree
+// loses the commit, although there is no changed path to list. inspect says so, and does not
+// say that there are changes that no candidate preserves.
+func TestInspectMarksACommitThatNoRefReaches(t *testing.T) {
+	w := newWorld(t)
+	repo := repoWith(t, projectConfig("unit-tests"))
+	scenario := writeFiles(map[string]string{"alpha/file.txt": "alpha\n", "outside/file.txt": "outside the scope\n"})
+	r := w.cli("run", "--plan", planFile(t, scenario), "--repo", repo, "--trust-project", "Add the alpha file")
+	id := requireState(t, r, 3, "Blocked")
+	phaseWorktree := filepath.Join(w.stateRoot(), "runs", string(id), "worktrees", "rev-0001", "phase-01", "0001")
+	gitrepo.Git(t, phaseWorktree, "add", "-A")
+	gitrepo.Git(t, phaseWorktree, "-c", "commit.gpgsign=false", "commit", "--no-verify", "-q", "-m", "the Implementer's own commit")
+	head := gitrepo.Git(t, phaseWorktree, "rev-parse", "HEAD")
+
+	in := w.cli("inspect", string(id))
+	if in.code != 0 {
+		t.Fatalf("inspect = %d, stderr %q", in.code, in.stderr)
+	}
+	var line string
+	for _, l := range strings.Split(in.stdout, "\n") {
+		if strings.HasPrefix(l, "worktree rev-0001/phase-01/0001: ") {
+			line = l
+		}
+	}
+	for _, want := range []string{"exists=yes", "head=" + head, "head-preserved=no", "changes=0", "unpreserved=yes"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the Phase worktree line does not hold %q:\n%s", want, in.stdout)
+		}
+	}
+	if want := "  warning: the commit " + head + " that this worktree's HEAD names is reachable from no ref of Bellona"; !strings.Contains(in.stdout, want) {
+		t.Errorf("inspect does not warn about the commit (%q):\n%s", want, in.stdout)
+	}
+	for _, unwanted := range []string{"holds changes that no candidate preserves", "  unpreserved: ", "  change: "} {
+		if strings.Contains(in.stdout, unwanted) {
+			t.Errorf("inspect shows %q for a worktree with no changed path:\n%s", unwanted, in.stdout)
+		}
+	}
+}
+
+// The worktree lines of inspect for each way that work can be lost or can not be judged: the
+// head-preserved field says yes, no or unknown ("-" for a worktree that is gone), the paths
+// that no candidate holds are listed, and each cause has its own warning.
+func TestWriteInspectionWorktreeFields(t *testing.T) {
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	tests := []struct {
+		name string
+		w    engine.WorktreeInfo
+		// field is the head-preserved value that the line must hold.
+		field string
+		// has and lacks are parts that the lines of the worktree must and must not hold.
+		has, lacks []string
+	}{
+		{
+			name:  "everything is preserved",
+			w:     engine.WorktreeInfo{Exists: true, Head: head, HeadPreserved: true},
+			field: "yes",
+			lacks: []string{"warning:", "unpreserved:", "error:"},
+		},
+		{
+			name:  "a commit that no ref reaches, nothing changed",
+			w:     engine.WorktreeInfo{Exists: true, Head: head, Unpreserved: true},
+			field: "no",
+			has:   []string{"unpreserved=yes", "warning: the commit " + head + " that this worktree's HEAD names is reachable from no ref of Bellona"},
+			lacks: []string{"holds changes", "  unpreserved: ", "could not be determined"},
+		},
+		{
+			name: "changed paths that no candidate holds, the HEAD is preserved",
+			w: engine.WorktreeInfo{
+				Exists: true, Head: head, HeadPreserved: true, Unpreserved: true,
+				Changes:          []engine.WorktreeChange{{Path: "a.txt", Status: "modified"}, {Path: "b.txt", Status: "added"}},
+				UnpreservedPaths: []string{"b.txt"},
+			},
+			field: "yes",
+			has:   []string{"changes=2", "  change: modified a.txt", "  change: added b.txt", "  unpreserved: b.txt", "warning: this worktree holds changes that no candidate preserves; removing it loses them"},
+			lacks: []string{"  unpreserved: a.txt", "reachable from no ref"},
+		},
+		{
+			name: "both a commit and changed paths",
+			w: engine.WorktreeInfo{
+				Exists: true, Head: head, Unpreserved: true,
+				Changes:          []engine.WorktreeChange{{Path: "a.txt", Status: "added"}},
+				UnpreservedPaths: []string{"a.txt"},
+			},
+			field: "no",
+			has:   []string{"  unpreserved: a.txt", "reachable from no ref of Bellona", "holds changes that no candidate preserves"},
+		},
+		{
+			name: "Git could not judge the worktree",
+			w: engine.WorktreeInfo{
+				Exists: true, Head: head, Unpreserved: true,
+				Err: "the preservation of the worktree could not be judged: git failed",
+			},
+			field: "unknown",
+			has:   []string{"unpreserved=yes", "warning: whether this worktree holds work that nothing preserves could not be determined", "  error: the preservation of the worktree could not be judged: git failed"},
+			lacks: []string{"reachable from no ref", "holds changes"},
+		},
+		{
+			name:  "the engine has no Git",
+			w:     engine.WorktreeInfo{Exists: true, Err: "the engine has no Git (Options.GitPath is empty), so the worktree was not examined"},
+			field: "unknown",
+			has:   []string{"unpreserved=no", "  error: the engine has no Git"},
+			lacks: []string{"warning:"},
+		},
+		{
+			name:  "the worktree is gone",
+			w:     engine.WorktreeInfo{Exists: false},
+			field: "-",
+			has:   []string{"exists=no", "head=-", "unpreserved=no"},
+			lacks: []string{"warning:", "error:"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.w.Name, tt.w.Round, tt.w.Path = "integration", 1, "/state/worktrees/integration/0001"
+			var out strings.Builder
+			p := &printer{w: &out}
+			writeInspection(p, engine.Inspection{Worktrees: []engine.WorktreeInfo{tt.w}})
+			if p.err != nil {
+				t.Fatal(p.err)
+			}
+			text := out.String()
+			var line string
+			for _, l := range strings.Split(text, "\n") {
+				if strings.HasPrefix(l, "worktree integration/0001: ") {
+					line = l
+				}
+			}
+			if !strings.Contains(line, " head-preserved="+tt.field+" ") {
+				t.Errorf("the worktree line does not hold head-preserved=%s:\n%s", tt.field, text)
+			}
+			for _, want := range tt.has {
+				if !strings.Contains(text, want) {
+					t.Errorf("the output does not hold %q:\n%s", want, text)
+				}
+			}
+			for _, unwanted := range tt.lacks {
+				if strings.Contains(text, unwanted) {
+					t.Errorf("the output holds %q:\n%s", unwanted, text)
+				}
+			}
+		})
 	}
 }
 

@@ -37,6 +37,19 @@ type CreateParams struct {
 	// freezes the repository in the manifest (see Create). Empty means a Run
 	// without a repository, which is what the M1a tests create.
 	Repository string
+	// ProjectRoot, when it is set, is the directory that the caller read the project's
+	// configuration from (the bellona.json of the repository, SPEC §14). Create refuses
+	// the Run with ErrProjectRootMismatch, before it writes anything, unless it is
+	// exactly the top level of the repository that Git reports for Repository, which
+	// RepositoryRoot returns: a caller that finds the top level in another way (for
+	// example by walking up to a .git entry, which Git does not accept as a repository
+	// everywhere, and which a symbolic link leads to another place) would otherwise
+	// freeze the configuration of one directory for a Run in another. The comparison is
+	// of the cleaned paths, with no link resolved, because Git's answer has them
+	// resolved already. A Run without a repository has no top level, so setting
+	// ProjectRoot without Repository is refused too. Empty means that the caller makes
+	// no claim.
+	ProjectRoot string
 	// Plan holds the bytes of the hand-written plan, which becomes the output of
 	// the Planner (SPEC §18). When it is not nil, Create validates it, freezes it
 	// in its canonical encoding as definitions/plan.json and serves the Planner
@@ -79,6 +92,10 @@ type CreateParams struct {
 // as the base commit, the ref HEAD points at, whether the working tree was dirty,
 // the integration ref and the workspace root. Create writes nothing into the
 // repository.
+//
+// With ProjectRoot set, Create also refuses the Run unless ProjectRoot is the top level of
+// that repository (ErrProjectRootMismatch), right after the repository was inspected, and
+// refuses a ProjectRoot for a Run without a repository.
 //
 // With Plan set, Create also checks that the engine has a Runtime and a
 // PlannerRuntime (ErrNoRuntime), that the plan decodes and validates
@@ -137,6 +154,8 @@ func (e *Engine) Create(ctx context.Context, p CreateParams) (*Run, error) {
 			return nil, err
 		}
 		repo = &r
+	} else if p.ProjectRoot != "" {
+		return nil, fmt.Errorf("%w: the project root %q was given for a Run without a repository, which has no top level", ErrProjectRootMismatch, p.ProjectRoot)
 	}
 	// The plan is validated, frozen and given to the plan runtime before the
 	// engine's own runtime is described.
@@ -337,9 +356,58 @@ func runtimeRecords(d agent.Description, planner *agent.Description, cfg config.
 	return runtimes, agents, nil
 }
 
+// RepositoryRoot returns the top level of the repository that contains dir, the way Git
+// reports it: the working tree's directory with its symbolic links resolved, which is what
+// Create freezes as the Run's repository root. It is the answer to give CreateParams.ProjectRoot
+// (and to read the project's configuration from): a caller that finds the top level on its own,
+// for example by walking up the path to a .git entry, can disagree with Git, which resolves a
+// symbolic link to the directory that it leads to and does not accept a .git entry that is not a
+// repository. dir must be an absolute path of a directory inside the working tree.
+//
+// It runs the inspection that Create runs (workspace.Inspect, with the same errors), so it needs
+// the engine's Git and a repository with a commit; it does not apply the configuration checks
+// of Create and does not require a clean working tree. It changes nothing: Git runs without
+// optional locks. Without Options.GitPath, for a directory that is not absolute or not inside a
+// Git repository, and for a repository without a commit it fails with an error that matches
+// ErrNoRepository.
+func (e *Engine) RepositoryRoot(ctx context.Context, dir string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	repo, err := e.inspectDirectory(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	return repo.Root, nil
+}
+
+// inspectDirectory is the inspection of the repository that contains dir, shared by Create and
+// RepositoryRoot: the engine has a workspace manager, the directory is absolute and inside a Git
+// repository that has a commit. The errors match ErrNoRepository, except that a failure that is
+// none of these is returned with the directory named.
+func (e *Engine) inspectDirectory(ctx context.Context, dir string) (workspace.Repository, error) {
+	if e.git == nil {
+		return workspace.Repository{}, fmt.Errorf("%w: the engine has no Git (Options.GitPath is empty), so it cannot work on %q", ErrNoRepository, dir)
+	}
+	if !filepath.IsAbs(dir) {
+		return workspace.Repository{}, fmt.Errorf("%w: the repository directory %q is not an absolute path", ErrNoRepository, dir)
+	}
+	repo, err := e.git.Inspect(ctx, filepath.Clean(dir))
+	switch {
+	case errors.Is(err, workspace.ErrNoCommit):
+		return workspace.Repository{}, fmt.Errorf("%w: %q has no commit, and a Run needs a base commit: %w", ErrNoRepository, dir, err)
+	case errors.Is(err, workspace.ErrGit):
+		return workspace.Repository{}, fmt.Errorf("%w: %q is not inside a Git repository that Git can read: %w", ErrNoRepository, dir, err)
+	case err != nil:
+		return workspace.Repository{}, fmt.Errorf("engine: inspect the repository %q: %w", dir, err)
+	}
+	return repo, nil
+}
+
 // inspectRepository makes the repository checks of Create, in this order: the
 // engine has a workspace manager; the configuration can be honoured
 // (checkAvailable); the directory is inside a Git repository that has a commit;
+// the project root that the caller claims is the top level of that repository;
 // the working tree is clean when the configuration requires it. It changes
 // nothing: the inspection runs Git without optional locks.
 func (e *Engine) inspectRepository(ctx context.Context, p CreateParams) (workspace.Repository, error) {
@@ -349,17 +417,13 @@ func (e *Engine) inspectRepository(ctx context.Context, p CreateParams) (workspa
 	if err := checkAvailable(p.Config, p.Plan != nil); err != nil {
 		return workspace.Repository{}, err
 	}
-	if !filepath.IsAbs(p.Repository) {
-		return workspace.Repository{}, fmt.Errorf("%w: the repository directory %q is not an absolute path", ErrNoRepository, p.Repository)
+	repo, err := e.inspectDirectory(ctx, p.Repository)
+	if err != nil {
+		return workspace.Repository{}, err
 	}
-	repo, err := e.git.Inspect(ctx, filepath.Clean(p.Repository))
-	switch {
-	case errors.Is(err, workspace.ErrNoCommit):
-		return workspace.Repository{}, fmt.Errorf("%w: %q has no commit, and a Run needs a base commit: %w", ErrNoRepository, p.Repository, err)
-	case errors.Is(err, workspace.ErrGit):
-		return workspace.Repository{}, fmt.Errorf("%w: %q is not inside a Git repository that Git can read: %w", ErrNoRepository, p.Repository, err)
-	case err != nil:
-		return workspace.Repository{}, fmt.Errorf("engine: inspect the repository %q: %w", p.Repository, err)
+	if p.ProjectRoot != "" && filepath.Clean(p.ProjectRoot) != repo.Root {
+		return workspace.Repository{}, fmt.Errorf("%w: the configuration was read from %q, but Git reports %q as the top level of the repository that contains %q; use the top level that Git reports (RepositoryRoot), so that the Run is frozen under the configuration of its own repository",
+			ErrProjectRootMismatch, p.ProjectRoot, repo.Root, p.Repository)
 	}
 	if clean := p.Config.Workspace.RequireCleanRepository; repo.Dirty && (clean == nil || *clean) {
 		return workspace.Repository{}, fmt.Errorf("%w: %s has uncommitted changes or untracked files that Git does not ignore; commit, stash or remove them, or set workspace.requireCleanRepository to false (SPEC §13, R-WS-01)",

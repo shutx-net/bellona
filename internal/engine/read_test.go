@@ -128,8 +128,8 @@ func TestReadAndInspectWhileAnotherHandleHoldsTheRun(t *testing.T) {
 		t.Errorf("the worktrees are %v, want %v", names, want)
 	}
 	for _, w := range in.Worktrees {
-		if !w.Exists || w.Head == "" || len(w.Changes) != 0 || w.Unpreserved || w.Err != "" {
-			t.Errorf("the worktree %s/%d is %+v, want an existing worktree without changes", w.Name, w.Round, w)
+		if !w.Exists || w.Head == "" || !w.HeadPreserved || len(w.Changes) != 0 || len(w.UnpreservedPaths) != 0 || w.Unpreserved || w.Err != "" {
+			t.Errorf("the worktree %s/%d is %+v, want an existing worktree without changes, whose HEAD a Bellona ref reaches", w.Name, w.Round, w)
 		}
 	}
 	if got := in.Worktrees[1].AttemptID; got != implementer.ID {
@@ -286,6 +286,22 @@ func TestInspectShowsTheEvidenceTheLogsAndTheWorktreesOfACompletedRun(t *testing
 	if err != nil {
 		t.Fatalf("Inspect: %v", err)
 	}
+	// The verification rounds, where the engine checks the candidates in a worktree of their own,
+	// lie between the Phase worktrees and the final one; each is checked out at a candidate that a
+	// ref holds. The list below is the rest.
+	var verifications []WorktreeInfo
+	in.Worktrees = slices.DeleteFunc(slices.Clone(in.Worktrees), func(w WorktreeInfo) bool {
+		if isVerificationRound(w.Name) {
+			verifications = append(verifications, w)
+			return true
+		}
+		return false
+	})
+	for _, w := range verifications {
+		if !w.Exists || w.Head == "" || !w.HeadPreserved || w.Err != "" {
+			t.Errorf("the verification worktree %s/%d is %+v, want an existing worktree at a candidate that a ref holds", w.Name, w.Round, w)
+		}
+	}
 
 	// The evidence: the baseline check, the candidate checks of each Phase (the required check
 	// and the references of the plan), and the final checks.
@@ -353,7 +369,7 @@ func TestInspectShowsTheEvidenceTheLogsAndTheWorktreesOfACompletedRun(t *testing
 	}
 	heads := []domain.CommitID{base, base, phaseOf(t, s, phase1).IntegrationCommit, finalCommit}
 	for i, w := range in.Worktrees {
-		if !w.Exists || w.Head != heads[i] || w.Unpreserved || w.Err != "" || w.Path != p.worktreeRound(run, w.Name, w.Round) {
+		if !w.Exists || w.Head != heads[i] || !w.HeadPreserved || w.Unpreserved || len(w.UnpreservedPaths) != 0 || w.Err != "" || w.Path != p.worktreeRound(run, w.Name, w.Round) {
 			t.Errorf("the worktree %s/%d is %+v, want an existing worktree at %s", w.Name, w.Round, w, heads[i])
 		}
 	}
@@ -376,28 +392,32 @@ func TestInspectShowsTheEvidenceTheLogsAndTheWorktreesOfACompletedRun(t *testing
 
 // A Phase worktree that holds changes is Unpreserved unless a candidate covers every one of
 // them (R-WS-07): a scope violation is never snapshotted, so its changes are unpreserved; a
-// candidate whose checks failed is preserved on its ref; and a file that a check left in the
+// candidate whose checks failed is preserved on its ref; and a file that someone left in the
 // worktree after the snapshot is no part of the candidate, so it is unpreserved although the
-// candidate exists.
+// candidate exists. The file is written by the test after the Run, so that the case does not
+// depend on where the engine runs the checks.
 func TestInspectReportsWhichChangesOfAWorktreeAreUnpreserved(t *testing.T) {
 	type outcome struct {
 		unpreserved bool
 		candidate   bool
 		changes     []string
+		paths       []string // the changed paths that the candidate does not hold
 	}
 	for _, tc := range []struct {
 		name  string
 		files map[string]string
 		check string
+		after map[string]string // written into the Phase worktree after the Run
 		want  outcome
 	}{
-		{"a scope violation is not snapshotted", map[string]string{"zzz/outside.txt": "x\n"}, "exit 0",
-			outcome{unpreserved: true, changes: []string{"zzz/outside.txt"}}},
-		{"a candidate whose checks failed is preserved", map[string]string{"alpha/file.txt": "alpha\n"}, "exit 1",
+		{"a scope violation is not snapshotted", map[string]string{"zzz/outside.txt": "x\n"}, "exit 0", nil,
+			outcome{unpreserved: true, changes: []string{"zzz/outside.txt"}, paths: []string{"zzz/outside.txt"}}},
+		{"a candidate whose checks failed is preserved", map[string]string{"alpha/file.txt": "alpha\n"}, "exit 1", nil,
 			outcome{candidate: true, changes: []string{"alpha/file.txt"}}},
-		{"a byproduct of a check is not covered by the candidate", map[string]string{"alpha/file.txt": "alpha\n"}, "echo x > byproduct.txt; exit 1",
-			outcome{unpreserved: true, candidate: true, changes: []string{"alpha/file.txt", "byproduct.txt"}}},
-		{"an integrated Phase is preserved by its candidate", map[string]string{"alpha/file.txt": "alpha\n"}, "exit 0",
+		{"a file left after the snapshot is not covered by the candidate", map[string]string{"alpha/file.txt": "alpha\n"}, "exit 1",
+			map[string]string{"byproduct.txt": "x\n"},
+			outcome{unpreserved: true, candidate: true, changes: []string{"alpha/file.txt", "byproduct.txt"}, paths: []string{"byproduct.txt"}}},
+		{"an integrated Phase is preserved by its candidate", map[string]string{"alpha/file.txt": "alpha\n"}, "exit 0", nil,
 			outcome{candidate: true, changes: []string{"alpha/file.txt"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -406,6 +426,7 @@ func TestInspectReportsWhichChangesOfAWorktreeAreUnpreserved(t *testing.T) {
 			run := p.create(planBytes(t, independentPlan(phase1)))
 			s := execute(t, run)
 			a := implementerOf(t, s, phase1)
+			writeTree(t, p.worktreeRound(run, domain.PhaseWorktree(1, phase1), 1), tc.after)
 
 			in, err := p.engine().Inspect(testCtx(t), run.ID())
 			if err != nil {
@@ -424,6 +445,9 @@ func TestInspectReportsWhichChangesOfAWorktreeAreUnpreserved(t *testing.T) {
 			}
 			if w.Path == "" || w.AttemptID != a.ID || w.Unpreserved != tc.want.unpreserved || (w.Candidate != "") != tc.want.candidate || !slices.Equal(paths, tc.want.changes) {
 				t.Errorf("the worktree is %+v, want attempt %s, unpreserved %v, candidate %v and the changes %v", w, a.ID, tc.want.unpreserved, tc.want.candidate, tc.want.changes)
+			}
+			if !slices.Equal(w.UnpreservedPaths, tc.want.paths) || !w.HeadPreserved {
+				t.Errorf("the worktree has the unpreserved paths %v and HeadPreserved %v, want %v and true", w.UnpreservedPaths, w.HeadPreserved, tc.want.paths)
 			}
 			if tc.want.candidate {
 				if ref := gitrepo.Git(t, p.repo, "rev-parse", domain.CandidateRef(run.ID(), a.ID)); string(w.Candidate) != ref {

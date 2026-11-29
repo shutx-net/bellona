@@ -512,6 +512,12 @@ var (
 	// worktrees are never created inside the user's working tree. Create refuses
 	// before it writes anything.
 	ErrInvalidWorkspaceRoot = errors.New("engine: the workspace root lies inside the repository")
+	// ErrProjectRootMismatch: CreateParams.ProjectRoot, the directory that the caller
+	// read the project's configuration from, is not the top level of the repository
+	// that Git reports for the Run (or the Run has no repository). The configuration
+	// that the Run would freeze is then not the one of its repository. Create refuses
+	// before it writes anything.
+	ErrProjectRootMismatch = errors.New("engine: the project root is not the top level of the repository")
 )
 
 // Options configures an Engine.
