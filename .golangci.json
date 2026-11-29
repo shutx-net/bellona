@@ -448,7 +448,6 @@
               "github.com/shutx-net/bellona/internal/domain$",
               "github.com/shutx-net/bellona/internal/engine$",
               "github.com/shutx-net/bellona/internal/fsm$",
-              "github.com/shutx-net/bellona/internal/manifest$",
               "github.com/shutx-net/bellona/internal/projection$",
               "github.com/shutx-net/bellona/internal/runtime/claudecode$",
               "github.com/shutx-net/bellona/internal/runtime/planfile$",

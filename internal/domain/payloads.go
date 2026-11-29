@@ -753,7 +753,11 @@ func (p FinalEvaluationRetried) Validate() error {
 // records of the failed baseline, setup or final verification that caused the
 // suspension, each the evidence record of one run of a command
 // (IsCheckEvidencePath): that includes the setup of the verification worktree of
-// a candidate (CandidateSetupDir).
+// a candidate (CandidateSetupDir). It can also carry evidence that did not cause
+// the suspension: the setup evidence of a Phase worktree whose Attempt was not
+// launched after the setup ran (a limit refused the launch, the Run changed, the
+// driver stopped), which the next suspension that the driver commits refers to
+// as far as the event holds it, because no AttemptScheduled refers to it.
 type RunSuspended struct {
 	To          RunState      `json:"to"`
 	Reason      SuspendReason `json:"reason"`
