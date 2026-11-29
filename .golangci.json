@@ -158,6 +158,21 @@
               }
             ]
           },
+          "exec-only-in-process": {
+            "files": [
+              "$all",
+              "!$test",
+              "!${base-path}/internal/runtime/process/**",
+              "!${base-path}/internal/testutil/**",
+              "!${base-path}/cmd/**"
+            ],
+            "deny": [
+              {
+                "pkg": "os/exec$",
+                "desc": "only internal/runtime/process starts external commands; Git runs through internal/workspace and named commands through internal/verification"
+              }
+            ]
+          },
           "internal/strictjson": {
             "list-mode": "strict",
             "files": [
@@ -318,6 +333,17 @@
               "$gostd",
               "github.com/shutx-net/bellona/internal/agent$",
               "github.com/shutx-net/bellona/internal/domain$",
+              "github.com/shutx-net/bellona/internal/runtime/process$"
+            ]
+          },
+          "internal/workspace": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/workspace/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
               "github.com/shutx-net/bellona/internal/runtime/process$"
             ]
           },

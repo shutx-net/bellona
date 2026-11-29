@@ -71,12 +71,13 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `internal/runtime/fake` | A scripted fake runtime for tests |
 | `internal/runtime/process` | Supervision of one external command: process group, staged stop, reaping, output draining |
 | `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
+| `internal/workspace` | Git worktrees, Bellona-managed refs, change sets and candidate snapshots; the only package that runs Git |
 | `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
 | `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
-| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, the shape of every `depguard` rule and the presence of the rules outside the matrix, the `forbidigo` settings, that the lint configuration keeps the architecture linters in force and makes `golangci-lint` report what it finds, no line directive and no build-constrained file, purity, host option literals, adapter file writes, no `os/exec` in the adapter, deletion, English comments, no `//nolint` for `depguard` or `forbidigo`) |
+| `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, the shape of every `depguard` rule and the presence of the rules outside the matrix, the `forbidigo` settings, that the lint configuration keeps the architecture linters in force and makes `golangci-lint` report what it finds, no line directive and no build-constrained file, purity, host option literals, adapter file writes, no `os/exec` in the adapter, deletion, English comments, no `//nolint` for `depguard` or `forbidigo`); host option literals are allowed in the adapter of the first host, the test utilities and `internal/workspace` (`hostOptionExempt`: Git's long options are not an agent host's, which R-RUN-01 keeps out of the core) |
 | `cmd/bellona` | The command line; `version` only until M1b adds `run` |
 
 Packages import only what is listed here (each also imports the standard library):
@@ -90,16 +91,20 @@ Packages import only what is listed here (each also imports the standard library
 - `manifest` imports `config`, `domain`, `fsm`, `strictjson` and `version`
 - `runtime/fake` imports `agent` and `domain`
 - `runtime/claudecode` imports `agent`, `domain` and `runtime/process`
+- `workspace` imports `runtime/process`
 - `engine` imports `agent`, `artifact`, `config`, `domain`, `fsm`, `manifest`, `projection`, `storage`,
   `strictjson`, `roles` and `version`
 - `cmd/bellona` imports `domain`, `fsm` and `version`
 
-Besides the matrix, six `depguard` rules of `.golangci.json` belong to no single package. Two are the standard-library
-rules of the whole module, `stdlib-or-module` and `no-json-v1` (Rules, below). Four more: only `internal/engine`
+Besides the matrix, seven `depguard` rules of `.golangci.json` belong to no single package. Two are the standard-library
+rules of the whole module, `stdlib-or-module` and `no-json-v1` (Rules, below). Five more: only `internal/engine`
 imports `internal/storage`, anywhere in the module (`storage-importers`); only `_test.go` files import
 `internal/testutil/...` and `internal/runtime/fake`, anywhere in the module (`test-only`); `internal/agent` and
-`internal/runtime/fake`, and only those two packages, import neither `os/exec` nor `syscall` (`starts-no-process`); and
-`no-cli-io` keeps `flag` and `log` out of the non-test files under `internal/` (R-CLI-04, below).
+`internal/runtime/fake`, and only those two packages, import neither `os/exec` nor `syscall` (`starts-no-process`); no
+non-test file outside `internal/runtime/process`, `internal/testutil` and `cmd` imports `os/exec`, so that
+`internal/runtime/process` is the one place that starts an external command and Git runs only through `internal/workspace`
+(`exec-only-in-process`); and `no-cli-io` keeps `flag` and `log` out of the non-test files under `internal/` (R-CLI-04,
+below).
 
 The `depguard` rules of `.golangci.json` hold the authoritative matrix: one rule per package, named after its
 directory, in the fixed shape
@@ -111,10 +116,10 @@ engine, a matrix rule that allows a test-only package (the packages that the den
 package that depends on an impure one. It also checks every `depguard` rule, the matrix ones and the others: each
 `files` entry is `$all`, `$test`, `!$test` or starts with `${base-path}/` or `!${base-path}/`, each `allow` entry and
 each deny `pkg` other than `$gostd` ends in `$` or `/`, no rule has `list-mode` `lax` in any case (there an `allow`
-entry overrides a `deny` entry, so one entry would undo a ban), and the six rules outside the matrix (the two
-standard-library rules and the four above: `no-json-v1`, `stdlib-or-module`, `storage-importers`, `test-only`,
-`starts-no-process` and `no-cli-io`) exist and ban or allow something, because `depguard` cannot report a rule that was
-deleted. What those rules ban stays in `.golangci.json` alone.
+entry overrides a `deny` entry, so one entry would undo a ban), and the seven rules outside the matrix (the two
+standard-library rules and the five above: `no-json-v1`, `stdlib-or-module`, `storage-importers`, `test-only`,
+`starts-no-process`, `exec-only-in-process` and `no-cli-io`) exist and ban or allow something, because `depguard` cannot
+report a rule that was deleted. What those rules ban stays in `.golangci.json` alone.
 
 ## Rules
 
@@ -146,6 +151,19 @@ deleted. What those rules ban stays in `.golangci.json` alone.
   `internal/runtime/claudecode`: `exec.LookPath` and `exec.Command` with a name that holds no slash both search `PATH`,
   and `internal/runtime/process` starts the command. The check that `claudecode.New` makes at run time, that
   `Options.Executable` is an absolute path (`filepath.IsAbs`), holds as well.
+- Git hygiene (R-INT-01, R-INT-04): every Git process starts in `internal/workspace`, through `internal/runtime/process`
+  (`exec-only-in-process` keeps `os/exec` out of every other non-test file but `cmd` and the test utilities), as
+  `git -C <dir> -c core.hooksPath=/dev/null -c commit.gpgSign=false -c tag.gpgSign=false -c core.fsmonitor=false
+  -c gc.auto=0 -c maintenance.auto=false`, followed by `-c hook.<event>.enabled=false` for each event of `hookEvents`: a
+  Git with configuration-based hooks (`hook.<name>.event` and `hook.<name>.command`) ignores `core.hooksPath` for them (seen
+  on Git 2.56; an older Git ignores the keys; the tests ran on 2.43 and 2.56). `commit-tree` also gets `--no-gpg-sign`
+  and `update-ref` gets `--no-deref`, so that a symbolic ref below `refs/bellona/` cannot move a user branch. The
+  environment is `Options.Env` without every `GIT_*` variable except `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+  `GIT_CONFIG_NOSYSTEM` and `GIT_EXEC_PATH`, with `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C` and the identity
+  `Bellona <bellona@localhost>`. Bellona creates and moves only refs below `refs/bellona/` and never deletes one, so a
+  user branch never moves, and a ref update is a compare-and-swap. Tests build the package's `Options.Env` from
+  `gitrepo.Env`; `TestNoHookRunsAndNoSigningIsNeeded` registers a hook for every event of githooks(5), traditional and
+  configuration-based, and is the authority on `hookEvents`: when it fails after a new Git subcommand, add the event.
 - Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in (R-CLI-04). `forbidigo` rejects, in
   the non-test files under `internal/`, `os.Stdin`, `os.Stdout`, `os.Stderr`, `os.Args` and `os.Exit`, `fmt.Print`,
   `fmt.Printf`, `fmt.Println`, `fmt.Scan`, `fmt.Scanf` and `fmt.Scanln`, and the global functions of `log/slog`
