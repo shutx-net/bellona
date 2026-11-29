@@ -38,6 +38,7 @@ const (
 	reqStart
 	reqAwait
 	reqCancel
+	reqExecute
 	reqClose
 )
 
@@ -85,19 +86,30 @@ type loop struct {
 
 	requests chan request
 	results  chan workerResult
-	force    chan struct{} // closed to stop at once, without waiting for workers
-	done     chan struct{} // closed when the loop has stopped
+	jobs     chan jobResult // the results of the job on the command lane
+	force    chan struct{}  // closed to stop at once, without waiting for workers
+	done     chan struct{}  // closed when the loop has stopped
 	exit     *exitInfo
 
 	workCtx    context.Context // parent of every worker context; lives as long as the loop
 	cancelWork context.CancelFunc
 
-	active  int   // workers that have not delivered their last result
-	closing bool  // Close was requested: no new work, wait for the workers
+	active  int   // workers and jobs that have not delivered their last result
+	closing bool  // Close was requested: no new work, wait for the workers and the job
 	failed  error // a storage failure stopped the Run handle (fail-stop)
 	waiters []waiter
-	desc    agent.Description // what the runtime reported about itself
-	hasDesc bool              // desc is set
+
+	// job is the job on the command lane, nil when the lane is free; it counts in
+	// active. driving is set by the first Execute and stays set: from then on the
+	// workflow driver follows every change of the Run (see driver.go). executing
+	// holds the Execute calls that wait for the Run to settle, and driveErr is why
+	// the driver stopped on a commit that was rejected.
+	job       *laneJob
+	driving   bool
+	executing []chan reply
+	driveErr  error
+	desc      agent.Description // what the runtime reported about itself
+	hasDesc   bool              // desc is set
 	// plan is the Planner-only runtime of a Run with a hand-written plan. Create
 	// hands it over; after Open the loop builds it at the first launch of the
 	// Planner. nil until then, and for a Run without a plan.
@@ -162,6 +174,7 @@ func (e *Engine) startRunWithPlan(id domain.RunID, store *storage.Store, state p
 		roleDefs:   make(map[domain.Role][]byte),
 		requests:   make(chan request),
 		results:    make(chan workerResult),
+		jobs:       make(chan jobResult),
 		force:      make(chan struct{}),
 		done:       make(chan struct{}),
 		exit:       &exitInfo{},
@@ -176,8 +189,10 @@ func (e *Engine) startRunWithPlan(id domain.RunID, store *storage.Store, state p
 	return newRun(l)
 }
 
-// run is the loop. It serves requests and worker results one at a time until a
-// Close finds no worker left (or the Run failed), or a forced stop arrives.
+// run is the loop. It serves requests, worker results and job results one at a
+// time until a Close finds no worker and no job left (or the Run failed), or a
+// forced stop arrives. After each of them, when Execute has started the workflow
+// driver, the driver takes what steps the change allows (advance).
 func (l *loop) run() {
 	for {
 		select {
@@ -185,9 +200,14 @@ func (l *loop) run() {
 			l.handle(req)
 		case res := <-l.results:
 			l.handleResult(res)
+		case res := <-l.jobs:
+			l.handleJob(res)
 		case <-l.force:
 			l.finish()
 			return
+		}
+		if l.driving {
+			l.advance()
 		}
 		if l.closing && (l.active == 0 || l.failed != nil) {
 			l.finish()
@@ -196,8 +216,8 @@ func (l *loop) run() {
 	}
 }
 
-// finish stops the loop: it cancels the workers, releases the Run lock, which
-// writes nothing, and answers everyone who still waits.
+// finish stops the loop: it cancels the workers and the job, releases the Run
+// lock, which writes nothing, and answers everyone who still waits.
 func (l *loop) finish() {
 	l.cancelWork()
 	err := l.store.Close()
@@ -212,6 +232,10 @@ func (l *loop) finish() {
 		w.reply <- reply{err: waitErr}
 	}
 	l.waiters = nil
+	for _, w := range l.executing {
+		w <- reply{err: waitErr}
+	}
+	l.executing = nil
 	l.exit.err = err
 	close(l.done)
 }
@@ -232,6 +256,10 @@ func (l *loop) fail(what string, cause error) error {
 			w.reply <- reply{err: l.failedErr()}
 		}
 		l.waiters = nil
+		for _, w := range l.executing {
+			w <- reply{err: l.failedErr()}
+		}
+		l.executing = nil
 	}
 	return l.failedErr()
 }
@@ -240,6 +268,9 @@ func (l *loop) fail(what string, cause error) error {
 func (l *loop) handle(req request) {
 	if req.kind == reqClose {
 		l.closing = true
+		// A job that is running is stopped in stages and its result commits nothing
+		// (handleJob); the Attempts that run are given the time to end.
+		l.cancelJob()
 		return
 	}
 	if err := req.ctx.Err(); err != nil {
@@ -266,6 +297,8 @@ func (l *loop) handle(req request) {
 		l.await(req)
 	case reqCancel:
 		req.reply <- reply{err: l.cancelAttempt(req.attempt)}
+	case reqExecute:
+		l.execute(req)
 	}
 }
 
@@ -285,7 +318,8 @@ func (l *loop) handle(req request) {
 //  7. append and sync the event;
 //  8. adopt the new state;
 //  9. replace the snapshot;
-//  10. answer the waiters.
+//  10. log the event at Info level with the Run ID, the sequence number and the
+//     type, and answer the waiters.
 //
 // A storage error in steps 6 to 9 stops the Run handle.
 func (l *loop) commit(payload domain.Payload, files []newFile) (domain.Event, error) {
@@ -341,6 +375,7 @@ func (l *loop) commit(payload domain.Payload, files []newFile) (domain.Event, er
 	if err := l.store.WriteSnapshot(snapshot); err != nil {
 		return applied, l.fail(fmt.Sprintf("update the snapshot after %s (seq %d)", ev.Type, ev.Seq), err)
 	}
+	l.eng.logger.Info("event committed", "run", l.id, "seq", ev.Seq, "type", string(ev.Type))
 	l.resolveWaiters()
 	return applied, nil
 }
@@ -835,13 +870,7 @@ type turnLogs struct {
 func (l *loop) createLogs(id domain.AttemptID) (turnLogs, error) {
 	var created []*storage.LogFile
 	create := func(name domain.LogName) (*storage.LogFile, error) {
-		rel := domain.TurnLogPath(id, turnNumber, name)
-		if hook := l.eng.createLogErr; hook != nil {
-			if err := hook(rel); err != nil {
-				return nil, fmt.Errorf("create %s: %w", rel, err)
-			}
-		}
-		f, err := l.store.CreateLog(rel, l.eng.maxLog)
+		f, err := l.createLog(domain.TurnLogPath(id, turnNumber, name))
 		if err != nil {
 			return nil, err
 		}

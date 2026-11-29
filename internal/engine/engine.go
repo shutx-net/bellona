@@ -22,7 +22,8 @@
 //
 // That is the order of R-PER-04. The event that is applied in memory is the
 // event as it was encoded and decoded, so the live state and a replay of the
-// journal cannot differ. A storage failure in steps 2 to 4 stops the Run
+// journal cannot differ. A committed event is logged at Info level with the Run
+// ID, the sequence number and the type. A storage failure in steps 2 to 4 stops the Run
 // handle (ErrRunFailed): the files are left as the failure left them and the
 // next Open recovers.
 //
@@ -185,16 +186,53 @@
 // when no Phase can make progress, and checks the replan limit; the projection
 // already counts replans.
 //
+// # Workflow driver
+//
+// Run.Execute starts the workflow driver, a part of the control loop (driver.go).
+// The driver is the code that decides which event comes next: it follows every
+// request, worker result and job result of the loop and takes the step that the
+// state of the Run calls for, until the Run is settled (terminal, suspended, or
+// idle with no Attempt and no job running); Execute waits for that and returns the
+// state. It commits only through the one commit path above, and only the control
+// loop runs it, so the single-writer rule holds.
+//
+// External commands run on the command lane. A job is a goroutine that the loop
+// starts with everything it needs (paths, the commands of the frozen policy, the
+// log writers that the loop created through the store); it runs Git through
+// internal/workspace and the commands through internal/verification, fills the
+// logs, and reports one result through a channel. It never touches the store, the
+// projected state or the files of the Run, and a job that Close cancelled commits
+// nothing. M1b has one lane: at most one job runs at a time across the Run, because
+// the coordination of resources arrives in M4 and SPEC §10 says to fall back to
+// serial execution when safety cannot be established. Commands are named, from the
+// frozen policy, and run with Options.CommandEnv, the Turn timeout and the grace
+// period of the policy; the engine never builds a shell string (R-VER-02).
+//
+// Every run of a command has a directory with a four-digit run number (the
+// smallest that is free), two logs, stdout.log and stderr.log, which the loop
+// creates, and an evidence record, evidence.json, which the loop finalizes in the
+// commit of the event that refers to it. A command that did not exit with code 0,
+// including one that timed out, was cut or never started, is a failed command.
+//
+// A Run in Created is prepared (R-VER-04, R-WS-03, R-INT-01): the integration ref
+// at the base commit, the integration worktree, the workspace.setup commands, and
+// then every required check on the base commit. The preparation commits RunPrepared
+// with the evidence, or blocks the Run before any agent is launched: RunSuspended
+// to Blocked with missing_environment for a Git failure or a failing setup command,
+// and with baseline_failed for a failing check, in both cases with the resume state
+// Created. StrategySelection passes without a Coordinator, because M1b delegates no
+// decision. The later steps of the workflow (planning, scheduling, verification,
+// integration) are added by the following phases of M1b.
+//
 // # Scope
 //
-// The engine decides no transition on its own, except the suspension on an
-// exhausted Run time above. It commits what a caller proposes in package tests
-// and the outcome of the Attempts that it started. It launches an Attempt in a
-// caller-given workspace (AttemptSpec.Workspace), a stand-in until M1b gives
-// every role a Bellona-managed worktree. The Turn and startup timeouts and the
-// grace period reach the runtime in the request, from the frozen policy. The
-// workflow driver, condition guards, verification, worktrees, reconciliation and
-// the continuation of a Turn belong to M1b and later.
+// The engine commits what the workflow driver decides, what a caller proposes in
+// package tests and the outcome of the Attempts that it started. StartAttempt
+// launches an Attempt in a caller-given workspace (AttemptSpec.Workspace), a
+// stand-in until the driver gives every role a Bellona-managed worktree. The Turn
+// and startup timeouts and the grace period reach the runtime in the request, from
+// the frozen policy. Condition guards for the later states, reconciliation and the
+// continuation of a Turn belong to the following phases and milestones.
 package engine
 
 import (
@@ -204,6 +242,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -316,15 +355,16 @@ type Options struct {
 	Runtime agent.Runtime
 	// Clock gives the time of events and the time that the limits are measured
 	// at. The default is time.Now. It is called from the control loop of each
-	// open Run, so it must be safe for concurrent use when several Runs are open.
+	// open Run, and from the goroutines of the jobs that supervise a command or a
+	// Git process, so it must be safe for concurrent use.
 	Clock func() time.Time
 	// After starts the deadline timers of the Phase and Run time limits: it
 	// returns a channel that receives once, d after the call. The default is
 	// time.After. With Clock it is the whole notion of time of the engine, and
 	// nothing else in it reads a clock or waits, so a test passes the Now and
 	// After of one fake clock and no test sleeps. It is called from the control
-	// loop of each open Run with a positive d, so it must be safe for concurrent
-	// use when several Runs are open.
+	// loop of each open Run, and from the goroutines of its jobs, with a positive
+	// d, so it must be safe for concurrent use.
 	After func(d time.Duration) <-chan time.Time
 	// Rand is the source of Run, Attempt and session IDs. The default is
 	// crypto/rand.Reader. The engine serializes the reads, so a source that is
@@ -363,6 +403,15 @@ type Options struct {
 	// no Run has a plan; Create refuses a plan then (ErrNoRuntime), and an
 	// opened Run that froze a plan cannot launch its Planner (ErrRuntimeMismatch).
 	PlannerRuntime func(plan []byte) (agent.Runtime, error)
+	// CommandEnv is the whole environment of the workspace setup commands and of the
+	// checks, as NAME=value entries (SPEC §9, §13). It is never inherited from the
+	// process: the command line passes Bellona's own environment (decision OQ7b),
+	// and internal/verification removes from it the variables that tell Git which
+	// repository to use (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and the others), so
+	// that a command finds its repository through the worktree it runs in. It is
+	// independent of GitEnv, which is the environment of Git itself. Empty gives the
+	// commands an empty environment.
+	CommandEnv []string
 
 	// createLogErr, when set, is asked before the control loop creates a Turn
 	// log, with the Run-relative path of the log; a non-nil error stands for a
@@ -391,6 +440,8 @@ type Engine struct {
 	git *workspace.Git
 	// plannerRuntime is Options.PlannerRuntime.
 	plannerRuntime func(plan []byte) (agent.Runtime, error)
+	// commandEnv is a copy of Options.CommandEnv.
+	commandEnv []string
 
 	createLogErr      func(rel string) error
 	recordVersions    *manifest.Versions
@@ -412,6 +463,7 @@ func New(opts Options) (*Engine, error) {
 		faults:            opts.Faults,
 		maxLog:            opts.MaxLogBytes,
 		plannerRuntime:    opts.PlannerRuntime,
+		commandEnv:        slices.Clone(opts.CommandEnv),
 		createLogErr:      opts.createLogErr,
 		recordVersions:    opts.recordVersions,
 		supportedVersions: opts.supportedVersions,

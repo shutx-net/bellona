@@ -163,6 +163,30 @@ func (r *Run) AwaitAttempt(ctx context.Context, id domain.AttemptID) (projection
 	return rep.attempt, nil
 }
 
+// Execute starts the workflow driver of the Run, or continues it, and waits until
+// the Run is settled: terminal, suspended, or idle, which means that no Attempt
+// and no job runs and the driver has nothing to do. It then returns a copy of the
+// projected state (SPEC §6, §10; see driver.go). For a Run with a repository in
+// Created, it prepares the Run (the integration ref and worktree, workspace setup
+// and the baseline checks) and returns with the Run in Planning, or Blocked when
+// the preparation failed, in neither case with an Attempt scheduled.
+//
+// The driver is part of the control loop and goes on after Execute returns: it
+// follows every change of the Run until the handle is closed, so a Run that
+// resumes to Created is prepared again without a second call. ctx bounds only the
+// caller's wait: when it ends, Execute returns ctx.Err() and the loop goes on
+// driving until Close. Cancelling the Run is a separate operation.
+//
+// It refuses a Run without a repository, or an engine without Git, with
+// ErrNoRepository; a frozen policy that M1b cannot honour with ErrNotAvailable
+// (checkAvailable); a closed handle with ErrClosed and a failed one with an error
+// that wraps ErrRunFailed. An error of the driver itself, a commit that the
+// reducer refused, is returned with the state, and a later call tries again.
+func (r *Run) Execute(ctx context.Context) (projection.State, error) {
+	rep, err := r.call(ctx, request{kind: reqExecute})
+	return rep.state, err
+}
+
 // cancelAttempt asks the worker of a running Attempt to cancel its execution
 // and returns once the loop has passed the request on; the cancellation itself
 // goes on in the worker, so a caller waits with AwaitAttempt. The worker calls
@@ -194,10 +218,15 @@ func (r *Run) propose(ctx context.Context, payload domain.Payload, files ...newF
 }
 
 // Close stops the Run handle and releases the Run lock. It is idempotent. It
-// stops accepting StartAttempt and propose (ErrClosed), keeps committing the
-// results of running Attempts until none is left or ctx is done, then stops the
-// control loop, cancels the workers, and releases the lock. It writes nothing
+// stops accepting StartAttempt, Execute and propose (ErrClosed), keeps committing
+// the results of running Attempts until none is left or ctx is done, then stops
+// the control loop, cancels the workers, and releases the lock. It writes nothing
 // else, not even after a storage failure.
+//
+// A job that runs a command (Run preparation) is cancelled at once: its command is
+// stopped in stages, Close waits for the job to report, and the result commits
+// nothing, so the next Open and Execute do the work again. The Execute calls that
+// wait return ErrClosed.
 //
 // When ctx ends first, Close stops the loop at once and returns ctx.Err(); the
 // Attempts that had not finished stay Scheduled or Running in the journal and

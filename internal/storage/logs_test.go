@@ -349,3 +349,104 @@ func TestLogSurvivesTheStoreAndIsNeverAnArtifact(t *testing.T) {
 		t.Errorf("VerifyArtifacts of a Turn log: %v, want ErrReservedPath", err)
 	}
 }
+
+// The logs of a run of a setup command or a check are created like the logs of
+// a Turn: exclusively, in a directory that the store makes, and never as
+// artifacts. The evidence record beside them is an artifact.
+func TestLogCreateForSetupAndBaselineCheckLogs(t *testing.T) {
+	const attempt = testAttempt
+	t.Run("the log paths of every kind of run are accepted", func(t *testing.T) {
+		s := newStore(t, Options{})
+		dirs := []string{
+			domain.SetupDir(domain.IntegrationWorktree, 1, "install"),
+			domain.SetupDir(domain.PhaseWorktree(1, "phase-01"), 2, "install"),
+			domain.BaselineCheckDir(1, "unit-tests"),
+			domain.FinalCheckDir(3, "lint"),
+			domain.CandidateCheckDir(attempt, 1, "unit-tests"),
+		}
+		for _, dir := range dirs {
+			for _, name := range []domain.LogName{domain.LogStdout, domain.LogStderr} {
+				rel := domain.CheckLogPath(dir, name)
+				f, err := s.CreateLog(rel, 0)
+				if err != nil {
+					t.Fatalf("CreateLog(%q): %v", rel, err)
+				}
+				if _, err := f.Write([]byte("out of " + rel)); err != nil {
+					t.Fatal(err)
+				}
+				if err := f.Close(); err != nil {
+					t.Fatal(err)
+				}
+				p := filepath.Join(s.Dir(), filepath.FromSlash(rel))
+				if got := mustRead(t, p); string(got) != "out of "+rel {
+					t.Errorf("%s holds %q", rel, got)
+				}
+				wantMode(t, p, 0o600)
+			}
+		}
+	})
+
+	t.Run("a path that is not a log is still refused", func(t *testing.T) {
+		s := newStore(t, Options{})
+		dir := domain.BaselineCheckDir(1, "unit-tests")
+		for _, rel := range []string{
+			domain.CheckEvidencePath(dir),                          // the evidence record is an artifact
+			dir + "/other.log",                                     // not one of the two logs
+			dir + "/events.jsonl",                                  // a command has no events log
+			domain.VerificationDir + "/stdout.log",                 // no directory of a run
+			domain.ScopeReportPath(attempt, 1),                     // the scope report is an artifact
+			"attempts/" + string(attempt) + "/evidence/stdout.log", // not below checks/
+			dir + "/stdout.log/more",
+		} {
+			_, err := s.CreateLog(rel, 0)
+			if !errors.Is(err, ErrNotLogPath) {
+				t.Errorf("CreateLog(%q): %v, want ErrNotLogPath", rel, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(s.Dir(), domain.VerificationDir)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("a refused CreateLog left a directory behind: %v", err)
+		}
+	})
+
+	t.Run("an existing log is refused and kept", func(t *testing.T) {
+		s := newStore(t, Options{})
+		rel := domain.CheckLogPath(domain.SetupDir(domain.IntegrationWorktree, 1, "install"), domain.LogStdout)
+		f, err := s.CreateLog(rel, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("kept")); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.CreateLog(rel, 0); !errors.Is(err, fs.ErrExist) {
+			t.Fatalf("a second CreateLog: %v, want an error that matches fs.ErrExist", err)
+		}
+		if got := mustRead(t, filepath.Join(s.Dir(), filepath.FromSlash(rel))); string(got) != "kept" {
+			t.Errorf("the refused CreateLog changed the log to %q", got)
+		}
+		// The next run number is free.
+		next := domain.CheckLogPath(domain.SetupDir(domain.IntegrationWorktree, 2, "install"), domain.LogStdout)
+		g, err := s.CreateLog(next, 0)
+		if err != nil {
+			t.Fatalf("CreateLog of the next run: %v", err)
+		}
+		if err := g.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("a check log stays reserved and its evidence record does not", func(t *testing.T) {
+		s := newStore(t, Options{})
+		dir := domain.BaselineCheckDir(1, "unit-tests")
+		logRel := domain.CheckLogPath(dir, domain.LogStdout)
+		if _, err := s.WriteArtifact(logRel, []byte("x")); !errors.Is(err, ErrReservedPath) {
+			t.Errorf("WriteArtifact at a check log path: %v, want ErrReservedPath", err)
+		}
+		if _, err := s.WriteArtifact(domain.CheckEvidencePath(dir), []byte("{}\n")); err != nil {
+			t.Errorf("WriteArtifact of the evidence record: %v", err)
+		}
+	})
+}

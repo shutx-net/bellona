@@ -429,6 +429,7 @@
               "github.com/shutx-net/bellona/internal/projection$",
               "github.com/shutx-net/bellona/internal/storage$",
               "github.com/shutx-net/bellona/internal/strictjson$",
+              "github.com/shutx-net/bellona/internal/verification$",
               "github.com/shutx-net/bellona/internal/version$",
               "github.com/shutx-net/bellona/internal/workspace$",
               "github.com/shutx-net/bellona/roles$"

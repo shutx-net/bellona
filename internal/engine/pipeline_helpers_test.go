@@ -15,6 +15,7 @@ import (
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/config"
 	"github.com/shutx-net/bellona/internal/domain"
+	"github.com/shutx-net/bellona/internal/projection"
 	"github.com/shutx-net/bellona/internal/runtime/fake"
 	"github.com/shutx-net/bellona/internal/runtime/planfile"
 	"github.com/shutx-net/bellona/internal/strictjson"
@@ -115,6 +116,10 @@ type pipeline struct {
 	fc      *fakeclock.Clock
 	repo    string // the user's repository, a directory under t.TempDir()
 	planner *plannerHook
+	// base are the options that every engine of the pipeline gets: the fake clock,
+	// Git with its isolated environment, the command environment and the plan
+	// runtime hook.
+	base func(*Options)
 }
 
 // newPipeline makes a pipeline whose engine has rt as its runtime (nil means
@@ -125,14 +130,89 @@ func newPipeline(t *testing.T, rt *fake.Runtime, mods ...func(*Options)) *pipeli
 	t.Helper()
 	fc := fakeclock.New(pipelineStart)
 	hook := &plannerHook{}
-	opts := []func(*Options){func(o *Options) {
+	gitEnv := gitrepo.Env(t)
+	commandEnv := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + t.TempDir()}
+	base := func(o *Options) {
 		o.Clock, o.After = fc.Now, fc.After
-		o.GitPath, o.GitEnv = "git", gitrepo.Env(t)
+		o.GitPath, o.GitEnv = "git", gitEnv
+		o.CommandEnv = commandEnv
 		o.PlannerRuntime = hook.build
-	}}
-	v := newEnv(t, rt, append(opts, mods...)...)
+	}
+	v := newEnv(t, rt, append([]func(*Options){base}, mods...)...)
 	v.cfg = pipelineConfig(t)
-	return &pipeline{env: v, fc: fc, repo: gitrepo.New(t), planner: hook}
+	return &pipeline{env: v, fc: fc, repo: gitrepo.New(t), planner: hook, base: base}
+}
+
+// engine returns another engine on the state root of the pipeline, for a test that
+// opens a Run again. It has the options of the pipeline, which the engine of
+// env.another lacks (Git, the command environment, the fake clock and the plan
+// runtime hook), and mods change them last.
+func (p *pipeline) engine(mods ...func(*Options)) *Engine {
+	p.t.Helper()
+	return p.another(append([]func(*Options){p.base}, mods...)...)
+}
+
+// shell is a command that runs the script with sh -c: test data, since the
+// commands of a configuration are trusted definitions.
+func shell(script string) config.Command {
+	return config.Command{Argv: []string{"sh", "-c", script}}
+}
+
+// withCommands returns a modification of the configuration that defines the
+// commands, replacing a command of the same name, and sets the workspace.setup
+// commands and the required checks.
+func withCommands(setup, checks []string, commands map[string]config.Command) func(*config.Config) {
+	return func(c *config.Config) {
+		for name, cmd := range commands {
+			c.Commands[name] = cmd
+		}
+		c.Workspace.Setup = setup
+		c.Verification.RequiredChecks = checks
+	}
+}
+
+// execute drives the Run to the point where it is settled and fails the test on an
+// error.
+func execute(t testing.TB, run *Run) projection.State {
+	t.Helper()
+	s, err := run.Execute(testCtx(t))
+	if err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+	return s
+}
+
+// readEvidence decodes the evidence record that lies in the Run-relative
+// directory of one run of a command. It reads the file directly and uses no
+// storage code.
+func readEvidence(t testing.TB, runDir, dir string) artifact.CheckEvidence {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(domain.CheckEvidencePath(dir))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := artifact.DecodeCheckEvidence(data)
+	if err != nil {
+		t.Fatalf("the evidence in %s does not decode: %v\n%s", dir, err, data)
+	}
+	return ev
+}
+
+// readCheckLog returns the bytes of one log of a run of a command, from the
+// Run-relative directory of the run.
+func readCheckLog(t testing.TB, runDir, dir string, name domain.LogName) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(runDir, filepath.FromSlash(domain.CheckLogPath(dir, name))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// evidenceDir returns the Run-relative directory of the run that an evidence
+// reference names.
+func evidenceDir(ref domain.ArtifactRef) string {
+	return strings.TrimSuffix(ref.Path, "/"+domain.CheckEvidenceName)
 }
 
 // params returns the parameters of a Create with the repository of the pipeline
@@ -293,6 +373,50 @@ func (m repoMark) requireUnchanged(t testing.TB, dir string) {
 		t.Errorf("the refs changed:\n%s\nwere:\n%s", now.refs, m.refs)
 	}
 	sameFiles(t, "the user's repository", m.files, now.files)
+}
+
+// requireCheckoutUntouched fails the test unless the user's checkout at dir is as
+// the mark recorded it, apart from what Bellona may write into the repository's
+// Git directory: refs below refs/bellona/, the administrative files of its linked
+// worktrees (.git/worktrees) and objects. HEAD, the branch, every ref outside
+// refs/bellona/, the index, the hooks, the configuration and every working file
+// are compared byte for byte, and Git reports no change in the working tree.
+func requireCheckoutUntouched(t testing.TB, dir string, m repoMark) {
+	t.Helper()
+	now := markRepo(t, dir)
+	if now.head != m.head || now.branch != m.branch {
+		t.Errorf("HEAD moved: %s on %s, was %s on %s", now.head, now.branch, m.head, m.branch)
+	}
+	outside := func(refs string) []string {
+		var kept []string
+		for _, line := range strings.Split(refs, "\n") {
+			if !strings.Contains(line, "\trefs/bellona/") {
+				kept = append(kept, line)
+			}
+		}
+		return kept
+	}
+	if !slices.Equal(outside(now.refs), outside(m.refs)) {
+		t.Errorf("the refs outside refs/bellona/ changed:\n%s\nwere:\n%s", now.refs, m.refs)
+	}
+	bellonaOnly := func(files map[string][]byte) map[string][]byte {
+		kept := make(map[string][]byte, len(files))
+		for name, data := range files {
+			switch {
+			case name == ".git/worktrees/" || strings.HasPrefix(name, ".git/worktrees/"),
+				name == ".git/refs/bellona/" || strings.HasPrefix(name, ".git/refs/bellona/"),
+				name == ".git/logs/refs/bellona/" || strings.HasPrefix(name, ".git/logs/refs/bellona/"),
+				name == ".git/objects/" || strings.HasPrefix(name, ".git/objects/"):
+			default:
+				kept[name] = data
+			}
+		}
+		return kept
+	}
+	sameFiles(t, "the user's checkout", bellonaOnly(m.files), bellonaOnly(now.files))
+	if status := gitrepo.Git(t, dir, "status", "--porcelain"); status != "" {
+		t.Errorf("the user's working tree has changes:\n%s", status)
+	}
 }
 
 // requireNoBellonaRef fails the test when the repository holds a ref below
