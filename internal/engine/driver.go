@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/shutx-net/bellona/internal/artifact"
+	"github.com/shutx-net/bellona/internal/config"
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/fsm"
 	"github.com/shutx-net/bellona/internal/manifest"
@@ -36,8 +38,9 @@ import (
 //   - Planning: run the Planner Attempt and commit its plan candidate (below);
 //   - PlanValidation: validate the plan candidate and commit PlanAccepted, or
 //     block the Run (below);
-//   - every other state: nothing yet; the Phases and the verification arrive in
-//     the next phases of M1b.
+//   - Executing: schedule the Phases of the accepted plan (below);
+//   - every other state: nothing yet; the verification, the integration and the
+//     final verification arrive in the next phases of M1b.
 //
 // A step never calls advance, and it commits events only through the one commit
 // path of the loop. A commit that the reducer or the contract refuses is a bug of
@@ -145,6 +148,68 @@ import (
 // blocked again with the same detail. The Planner contract already refuses a plan
 // that does not decode or validate, so a plan that the engine's Planner returned
 // reaches this step only with a verificationRef that the policy does not define.
+//
+// # Scheduling
+//
+// In Executing the driver dispatches the Phases of the accepted plan (SPEC §6, §10;
+// R-SCH-03, R-SCH-06, R-INT-02, R-WS-03, R-CTX-02). Each step does the first of these
+// that applies and starts again, so every event is one decision on the state that the
+// events before it produced:
+//
+//  1. An Implementer Attempt of a Running Phase has ended (it is no longer Scheduled or
+//     Running): a Finished one whose status is implemented and whose Attempt binding
+//     describes the Attempt (checkBinding) moves the Phase to Verifying
+//     (PhaseVerificationStarted, row phase-03); another status moves it to Recovering
+//     with the cause status_reported, a binding that does not match or an output that
+//     cannot be read or decoded with output_invalid, a Failed Attempt with the error
+//     class InvalidAgentOutput with output_invalid, any other Failed, TimedOut or
+//     Cancelled Attempt with attempt_failed (rows phase-04); an Unknown one moves the
+//     Phase to RecoveryRequired (phase-19). No retry is ever authorized: a Phase in
+//     Recovering waits.
+//  2. A Pending Phase whose dependencies are all Accepted becomes Ready (phase-01), one
+//     Phase for each step, in plan order.
+//  3. The first Ready Phase in plan order that no limit refuses is dispatched, when the
+//     command lane is free, a slot is free and dispatch is not stopped. The slot is
+//     reserved when the Phase is dispatched: the agent workers that run plus the Phase
+//     being prepared never exceed execution.maxConcurrency, so a worker never waits for a
+//     slot, and a slot is free again when the worker's final result has been committed
+//     after Wait (the process reaped). With a maxConcurrency of 1 the Scheduler also keeps
+//     one Phase in flight (SPEC §10, R-SCH-04, pulled forward from M4): no Phase of the
+//     revision is Running, Verifying, Evaluating, IntegrationPending or Integrating, so
+//     that every sequential plan integrates by fast-forward. A dispatch picks a fresh
+//     round worktree <workspace root>/rev-0001/<phase-id>/<round> at Run.IntegrationHead
+//     (freshWorktree), and one job on the command lane adds the worktree and runs the
+//     workspace.setup commands in it. The loop chose the path, the commit, the fixed
+//     input (artifact.ImplementerInput, R-CTX-02) and the logs before the job started, and
+//     they travel with it; the job's result never decides them again.
+//  4. When the job has ended, and the Run is still Executing, the Phase still Ready, the
+//     integration head still the commit of the worktree and dispatch not stopped, the
+//     Implementer Attempt is launched in the worktree through loop.startAttempt, with the
+//     evidence of the setup finalized in the commit of AttemptScheduled. A Git failure or a
+//     setup command that did not pass stops dispatch (below), and a launch that a limit
+//     refuses leaves the Phase Ready.
+//  5. When nothing runs, the driver takes the first of these that applies: unknown outcome,
+//     missing environment, the Run time limit, no progress (below).
+//
+// Dispatch stops, for the Phases that are not dispatched yet and for as long as the cause
+// lasts, when an Attempt or a Phase is in an unknown state or a crash left an Attempt
+// without a worker (the state says so, so a replay agrees) and when a setup command in a
+// Phase worktree did not pass or the Phase's launch cannot happen (the loop remembers
+// that in memory only: a resumed Run tries again in a new round). The Phases that run are not interrupted, and a suspension is committed
+// only when no worker and no job runs (a suspended Run has no agent process, SPEC §6.3).
+// The precedence when the driver goes idle is: unknown_outcome (RecoveryRequired),
+// missing_environment (Blocked, resume Executing, with the evidence of the setup), the
+// Run time limit (limit_reached, the existing checkRunTime), and no_progress (Blocked, row
+// run-13) when nothing runs, no Phase can be made Ready, dispatched, verified or
+// integrated, and not every Phase is Accepted. A Phase that is Verifying, Evaluating,
+// IntegrationPending or Integrating, and a Running Phase that has no worker (a crash left
+// it), keep the driver idle instead: the next phases of M1b verify and integrate them,
+// and a crash is reconciled by Open and Execute, not decided here. A launch that the Phase
+// time limit or the retry limit refuses leaves the Phase Ready and counts as no progress.
+//
+// The bookkeeping that the projected state does not hold (the Phase being prepared, the
+// Phases that a limit refused until the next event, and a pending missing environment)
+// lives in loop.sched, and a replay never depends on it.
 
 // jobKind says what a job on the command lane does.
 type jobKind int
@@ -152,6 +217,8 @@ type jobKind int
 const (
 	// jobPrepare prepares the Run (prepareJob).
 	jobPrepare jobKind = iota + 1
+	// jobDispatch prepares the worktree of a Phase for its Implementer (dispatchJob).
+	jobDispatch
 )
 
 // laneJob is the job on the command lane, as the loop knows it.
@@ -163,8 +230,9 @@ type laneJob struct {
 // jobResult is what a job sends to the control loop. A job reports facts; the
 // loop decides which events they become.
 type jobResult struct {
-	kind    jobKind
-	prepare prepareOutcome // jobPrepare
+	kind     jobKind
+	prepare  prepareOutcome  // jobPrepare
+	dispatch dispatchOutcome // jobDispatch
 }
 
 // startJob starts fn as the job of the command lane. The lane must be free. fn
@@ -204,6 +272,10 @@ func (l *loop) handleJob(res jobResult) {
 		l.job.cancel() // releases the context
 		l.job = nil
 	}
+	prep := l.sched.prep
+	if res.kind == jobDispatch {
+		l.sched.prep = nil // the slot of the Phase is free again, whatever the result says
+	}
 	switch {
 	case l.failed != nil:
 		return
@@ -212,8 +284,11 @@ func (l *loop) handleJob(res jobResult) {
 			"run", l.id)
 		return
 	}
-	if res.kind == jobPrepare {
+	switch res.kind {
+	case jobPrepare:
 		l.finishPrepare(res.prepare)
+	case jobDispatch:
+		l.finishDispatch(prep, res.dispatch)
 	}
 }
 
@@ -304,6 +379,8 @@ func (l *loop) step() bool {
 		return l.stepPlanning()
 	case s == domain.RunStatePlanValidation:
 		return l.stepPlanValidation()
+	case s == domain.RunStateExecuting:
+		return l.stepExecuting()
 	}
 	return false
 }
@@ -424,14 +501,11 @@ func (l *loop) prepare() bool {
 	job := prepareJob{
 		git: l.eng.git, repo: repo.Root, ref: repo.IntegrationRef, base: string(repo.BaseCommit), worktree: worktree,
 	}
-	command := func(c namedCommand, logs checkLogs) jobCommand {
-		return jobCommand{name: c.name, argv: c.argv, timeout: tl.Turn, spec: l.checkSpec(tl, c, worktree, logs, nil), logs: logs}
-	}
 	for i, c := range setup {
-		job.setup = append(job.setup, command(c, logs[i]))
+		job.setup = append(job.setup, l.newJobCommand(tl, c, worktree, logs[i]))
 	}
 	for i, c := range checks {
-		job.checks = append(job.checks, command(c, logs[len(setup)+i]))
+		job.checks = append(job.checks, l.newJobCommand(tl, c, worktree, logs[len(setup)+i]))
 	}
 	l.startJob(jobPrepare, func(ctx context.Context) jobResult {
 		return jobResult{prepare: runPrepare(ctx, job)}
@@ -467,22 +541,34 @@ func runPrepare(ctx context.Context, p prepareJob) prepareOutcome {
 		return out
 	}
 	out.tree = tree
-	run := func(c jobCommand) commandRun {
-		res := verification.Run(ctx, c.spec)
-		stdout, stderr := c.logs.close()
-		return commandRun{name: c.name, argv: c.argv, dir: c.logs.dir, timeout: c.timeout, result: res, stdout: stdout, stderr: stderr}
-	}
 	for _, c := range p.setup {
-		r := run(c)
+		r := runCommand(ctx, c)
 		out.setup = append(out.setup, r)
 		if !r.result.Passed() {
 			return out
 		}
 	}
 	for _, c := range p.checks {
-		out.checks = append(out.checks, run(c))
+		out.checks = append(out.checks, runCommand(ctx, c))
 	}
 	return out
+}
+
+// newJobCommand builds the command that a job runs: the spec for the command with
+// no deadline (the commands of a preparation and of a workspace setup are not
+// charged to the active time and are bounded by the Turn timeout only), the logs the
+// loop created for it and the timeout that applies.
+func (l *loop) newJobCommand(tl config.TimeLimits, c namedCommand, workspace string, logs checkLogs) jobCommand {
+	return jobCommand{name: c.name, argv: c.argv, timeout: tl.Turn, spec: l.checkSpec(tl, c, workspace, logs, nil), logs: logs}
+}
+
+// runCommand runs one command of a job through internal/verification and closes its
+// logs, and reports how it ended and what the logs hold. It runs on the goroutine of
+// the job.
+func runCommand(ctx context.Context, c jobCommand) commandRun {
+	res := verification.Run(ctx, c.spec)
+	stdout, stderr := c.logs.close()
+	return commandRun{name: c.name, argv: c.argv, dir: c.logs.dir, timeout: c.timeout, result: res, stdout: stdout, stderr: stderr}
 }
 
 // finishPrepare commits the end of the preparation: exactly one of RunPrepared,
@@ -566,6 +652,13 @@ func oneLineText(s string) string { return strings.Join(strings.Fields(s), " ") 
 // agent process, SPEC §6.3) and reports whether it committed. The detail is cut to
 // what an event holds.
 func (l *loop) suspendRun(reason domain.SuspendReason, detail string) bool {
+	return l.suspendRunWith(reason, detail, nil, nil)
+}
+
+// suspendRunWith is suspendRun for a suspension that has evidence: the references go
+// into the event and the files, which hold the records they name, are finalized in the
+// same commit.
+func (l *loop) suspendRunWith(reason domain.SuspendReason, detail string, evidence []domain.ArtifactRef, files []newFile) bool {
 	if l.active > 0 {
 		return false
 	}
@@ -574,7 +667,8 @@ func (l *loop) suspendRun(reason domain.SuspendReason, detail string) bool {
 		Reason:      reason,
 		ResumeState: l.state.Run.State,
 		Detail:      shorten(detail, domain.MaxTextBytes),
-	})
+		Evidence:    evidence,
+	}, files...)
 }
 
 // latestPlanner returns the latest Planner Attempt of the Run, in commit order.
@@ -612,12 +706,17 @@ func (l *loop) stepPlanning() bool {
 
 // describePlanner says in one sentence how the Planner Attempt ended, for the
 // detail of a suspension.
-func describePlanner(a projection.Attempt) string {
+func describePlanner(a projection.Attempt) string { return describeAttempt("Planner", a) }
+
+// describeAttempt says in one sentence how the Attempt of the role (its name as it
+// reads in a sentence, "Planner" or "Implementer") ended, for the detail of a
+// suspension or of the recovery of a Phase.
+func describeAttempt(role string, a projection.Attempt) string {
 	switch a.State {
 	case domain.AttemptStateTimedOut:
-		return fmt.Sprintf("the Planner Attempt %s timed out", a.ID)
+		return fmt.Sprintf("the %s Attempt %s timed out", role, a.ID)
 	case domain.AttemptStateCancelled:
-		return fmt.Sprintf("the Planner Attempt %s was cancelled", a.ID)
+		return fmt.Sprintf("the %s Attempt %s was cancelled", role, a.ID)
 	}
 	var how []string
 	if a.Outcome != "" {
@@ -626,7 +725,7 @@ func describePlanner(a projection.Attempt) string {
 	if a.ErrorClass != "" {
 		how = append(how, "error class "+string(a.ErrorClass))
 	}
-	text := fmt.Sprintf("the Planner Attempt %s failed", a.ID)
+	text := fmt.Sprintf("the %s Attempt %s failed", role, a.ID)
 	if len(how) > 0 {
 		text += " (" + strings.Join(how, ", ") + ")"
 	}
@@ -747,4 +846,703 @@ func (l *loop) checkPlan(data []byte) (artifact.Plan, []byte, error) {
 		return artifact.Plan{}, nil, err
 	}
 	return plan, canonical, nil
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------------
+
+// scheduling is what the scheduler keeps in memory besides the projected state. A
+// replay of the journal never depends on it, and none of it survives Close: a Run that
+// is opened again decides from its state, and tries what failed again.
+type scheduling struct {
+	// prep is the Phase that the job on the command lane prepares, which holds a
+	// slot; nil when the lane runs no dispatch.
+	prep *dispatching
+	// refused holds the Phases whose launch a limit refused, with the reason, as long
+	// as no event has been committed since: it is valid while refusedAt is the
+	// sequence number of the last event, and discarded when the state moved on.
+	refused   map[domain.PhaseID]string
+	refusedAt uint64
+	// environment is the missing environment that stops the dispatch, until the Run
+	// is suspended for it.
+	environment *environmentStop
+}
+
+// dispatching is the Phase that the dispatch job prepares and everything that the
+// loop decided before the job started: the worktree of the round, the commit that it
+// is created at, the fixed input of the Implementer and the instructions rendered
+// from it. They travel with the job; its result never decides them again.
+type dispatching struct {
+	revision     int
+	phase        domain.PhaseID
+	worktree     string
+	base         domain.CommitID
+	input        []byte
+	instructions string
+}
+
+// environmentStop is a missing environment that was found while dispatching: what
+// happened, and the evidence of the setup commands that ran, with the files that
+// hold the records. The Run is suspended with it (missing_environment) once nothing
+// runs.
+type environmentStop struct {
+	detail   string
+	evidence []domain.ArtifactRef
+	files    []newFile
+}
+
+// dispatchJob is everything that the dispatch job needs. The loop builds it and
+// never changes it after the job started.
+type dispatchJob struct {
+	git *workspace.Git
+	// repo is the top level of the user's repository, base the commit that the
+	// worktree is created at and worktree the absolute path of the round, which the
+	// loop chose (freshWorktree) and which does not exist yet.
+	repo, base, worktree string
+	setup                []jobCommand
+}
+
+// dispatchOutcome is what the dispatch job reports: the Git failure that ended it
+// before any command ran, if there was one, and the setup commands that ran, in
+// order. The setup stops at the first command that does not pass.
+type dispatchOutcome struct {
+	gitErr error
+	setup  []commandRun
+}
+
+// maxConcurrency returns execution.maxConcurrency of the frozen policy. A policy
+// that does not set it, or sets it below 1, is not one that a Run can have been
+// created with (ErrInconsistentRun).
+func (l *loop) maxConcurrency() (int, error) {
+	v := l.policy.Execution.MaxConcurrency
+	if v == nil || *v < 1 {
+		return 0, fmt.Errorf("%w: %s sets no execution.maxConcurrency of 1 or more", ErrInconsistentRun, domain.PolicyPath)
+	}
+	return *v, nil
+}
+
+// slotsUsed returns the number of slots in use: the agent workers that have not
+// delivered their final result, and the Phase that the command lane prepares. A slot
+// is reserved when the Phase is dispatched and released when the final result of the
+// worker has been committed (SPEC §10, R-SCH-06).
+func (l *loop) slotsUsed() int {
+	n := len(l.workers)
+	if l.sched.prep != nil {
+		n++
+	}
+	return n
+}
+
+// phaseInFlight reports whether a Phase of the revision is being worked on beyond
+// the agent that runs it: Running, Verifying, Evaluating, IntegrationPending or
+// Integrating, or being prepared. With a maxConcurrency of 1 no other Phase is
+// dispatched then (R-SCH-04).
+func (l *loop) phaseInFlight(rev projection.Revision) bool {
+	if l.sched.prep != nil {
+		return true
+	}
+	return slices.ContainsFunc(rev.Phases, func(ph projection.Phase) bool { return inFlight(ph.State) })
+}
+
+// inFlight reports whether a Phase in the state is in flight (see phaseInFlight).
+func inFlight(s domain.PhaseState) bool {
+	switch s {
+	case domain.PhaseStateRunning, domain.PhaseStateVerifying, domain.PhaseStateEvaluating,
+		domain.PhaseStateIntegrationPending, domain.PhaseStateIntegrating:
+		return true
+	}
+	return false
+}
+
+// uncertainOutcome reports whether the projected state holds an Attempt whose outcome
+// is Unknown or a Phase of the current revision that is RecoveryRequired. Nothing is
+// launched while one exists, and when nothing runs the Run is suspended as
+// RecoveryRequired (invariant 11).
+func (l *loop) uncertainOutcome(rev projection.Revision) bool {
+	return slices.ContainsFunc(l.state.Attempts, func(a projection.Attempt) bool { return a.State == domain.AttemptStateUnknown }) ||
+		slices.ContainsFunc(rev.Phases, func(ph projection.Phase) bool { return ph.State == domain.PhaseStateRecoveryRequired })
+}
+
+// driverSettles reports whether the driver takes a step after the event that is being
+// handled for a Run in Executing, so that it settles the Phases first and checks the Run
+// time limit when it is idle (stepIdle), instead of the handler of a worker result
+// blocking the Run before the Phase of the Attempt that ended has its event. It is false
+// for a handle that is not driven, that closes or has failed, and while a test holds the
+// driver in Executing: nothing steps then, so the handler keeps the check of the limit.
+func (l *loop) driverSettles() bool {
+	return l.driving && !l.closing && l.failed == nil &&
+		l.state.Run.State == domain.RunStateExecuting && l.holdAt != domain.RunStateExecuting
+}
+
+// leftWithoutWorker reports whether the projected state holds an Attempt that is
+// Scheduled or Running and that no worker of this handle runs: a crash left it. Its
+// process may still be alive, so nothing new is dispatched, but the driver neither
+// launches it again nor decides its outcome (invariant 11): Open and Execute reconcile
+// it, which is not a step of the driver.
+func (l *loop) leftWithoutWorker() bool {
+	return slices.ContainsFunc(l.state.Attempts, func(a projection.Attempt) bool {
+		_, running := l.workers[a.ID]
+		return pending(a) && !running
+	})
+}
+
+// dispatchStopped reports whether no new Phase is dispatched: an outcome is
+// uncertain, an Attempt was left without a worker by a crash, or a missing
+// environment is waiting to be reported.
+func (l *loop) dispatchStopped(rev projection.Revision) bool {
+	return l.sched.environment != nil || l.uncertainOutcome(rev) || l.leftWithoutWorker()
+}
+
+// refusePhase remembers that a limit refuses the launch of the Phase until the next
+// event is committed.
+func (l *loop) refusePhase(id domain.PhaseID, why error) {
+	if l.sched.refused == nil || l.sched.refusedAt != l.state.LastSeq {
+		l.sched.refused, l.sched.refusedAt = make(map[domain.PhaseID]string), l.state.LastSeq
+	}
+	l.sched.refused[id] = oneLine(why)
+}
+
+// refusal returns why a limit refuses the launch of the Phase, or "" when none does
+// as far as the loop knows since the last event.
+func (l *loop) refusal(id domain.PhaseID) string {
+	if l.sched.refusedAt != l.state.LastSeq {
+		return ""
+	}
+	return l.sched.refused[id]
+}
+
+// stopForEnvironment stops the dispatch: the Run is suspended with
+// missing_environment, with the detail and the evidence, once nothing runs. The first
+// cause is kept.
+func (l *loop) stopForEnvironment(detail string, evidence []domain.ArtifactRef, files []newFile) {
+	if l.sched.environment != nil {
+		return
+	}
+	l.eng.logger.Warn("dispatch stopped by a missing environment", "run", l.id, "detail", detail)
+	l.sched.environment = &environmentStop{detail: detail, evidence: slices.Clone(evidence), files: slices.Clone(files)}
+}
+
+// stepExecuting takes the step of a Run in Executing (see Scheduling in the comment
+// on the driver). It reports whether it committed an event; starting the job of a
+// dispatch is no progress by itself.
+func (l *loop) stepExecuting() bool {
+	rev, ok := l.state.CurrentRevision()
+	if !ok {
+		return l.driverFailed(fmt.Errorf("%w: the Run is Executing and has no Plan Revision", ErrInconsistentRun))
+	}
+	if l.stepEnded(rev) || l.stepReady(rev) || l.stepDispatch(rev) {
+		return true
+	}
+	return l.stepIdle(rev)
+}
+
+// latestImplementer returns the latest Implementer Attempt of the Phase, in commit
+// order.
+func (l *loop) latestImplementer(ph projection.Phase) (projection.Attempt, bool) {
+	for i := len(ph.Attempts) - 1; i >= 0; i-- {
+		if a, ok := l.state.Attempt(ph.Attempts[i]); ok && a.Role == domain.RoleImplementer {
+			return a, true
+		}
+	}
+	return projection.Attempt{}, false
+}
+
+// stepEnded settles the first Running Phase, in plan order, whose latest Implementer
+// Attempt has ended. It reports whether it committed an event.
+func (l *loop) stepEnded(rev projection.Revision) bool {
+	for _, ph := range rev.Phases {
+		if ph.State != domain.PhaseStateRunning {
+			continue
+		}
+		if a, ok := l.latestImplementer(ph); ok && l.settleImplementer(rev.Number, ph, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// settleImplementer commits the event that the end of the Implementer Attempt a calls
+// for, and reports whether it committed one. An Attempt that is still Scheduled or
+// Running, or one that no row of the Phase table takes in M1b (a reconciled
+// Abandoned one), changes nothing.
+func (l *loop) settleImplementer(revision int, ph projection.Phase, a projection.Attempt) bool {
+	recovering := func(cause domain.PhaseRecoveryCause, detail string) bool {
+		return l.driverCommit(domain.PhaseRecovering{
+			Revision: revision, PhaseID: ph.ID, Cause: cause, Detail: shorten(detail, domain.MaxTextBytes),
+		})
+	}
+	switch a.State {
+	case domain.AttemptStateFinished:
+		return l.settleFinished(revision, ph, a)
+	case domain.AttemptStateFailed:
+		cause := domain.PhaseRecoveryCauseAttemptFailed
+		if a.ErrorClass == domain.ErrorClassInvalidAgentOutput {
+			cause = domain.PhaseRecoveryCauseOutputInvalid
+		}
+		return recovering(cause, describeAttempt("Implementer", a))
+	case domain.AttemptStateTimedOut, domain.AttemptStateCancelled:
+		return recovering(domain.PhaseRecoveryCauseAttemptFailed, describeAttempt("Implementer", a))
+	case domain.AttemptStateUnknown:
+		return l.driverCommit(domain.PhaseSuspended{
+			Revision: revision, PhaseID: ph.ID, To: domain.PhaseStateRecoveryRequired, ResumeState: domain.PhaseStateRunning,
+		})
+	}
+	return false
+}
+
+// settleFinished judges the Implementer Attempt that Finished: its output is read
+// through the store and decoded, and its binding must describe the Attempt
+// (checkBinding), or the Phase is Recovering with the cause output_invalid; a status
+// other than implemented is Recovering with status_reported; implemented moves the
+// Phase to Verifying. The agent's report decides nothing about acceptance: the
+// verification that follows looks at the worktree (invariant 3).
+func (l *loop) settleFinished(revision int, ph projection.Phase, a projection.Attempt) bool {
+	invalid := func(why string) bool {
+		return l.driverCommit(domain.PhaseRecovering{
+			Revision: revision, PhaseID: ph.ID, Cause: domain.PhaseRecoveryCauseOutputInvalid,
+			Detail: shorten(fmt.Sprintf("the result of the Implementer Attempt %s cannot be accepted: %s", a.ID, why), domain.MaxTextBytes),
+		})
+	}
+	raw, err := l.store.ReadArtifact(a.Output)
+	if err != nil {
+		return invalid("its output cannot be read: " + oneLine(err))
+	}
+	result, err := artifact.DecodeImplementationResult(raw)
+	if err != nil {
+		return invalid("its output does not decode: " + oneLine(err))
+	}
+	if err := l.checkAttemptBinding(revision, ph, a); err != nil {
+		return invalid(oneLine(err))
+	}
+	if result.Status != artifact.StatusImplemented {
+		text := fmt.Sprintf("the Implementer Attempt %s reported %s: %s", a.ID, result.Status, oneLineText(result.Summary))
+		if len(result.Issues) > 0 {
+			text += " (issues: " + oneLineText(strings.Join(result.Issues, "; ")) + ")"
+		}
+		return l.driverCommit(domain.PhaseRecovering{
+			Revision: revision, PhaseID: ph.ID, Cause: domain.PhaseRecoveryCauseStatusReported, Detail: shorten(text, domain.MaxTextBytes),
+		})
+	}
+	return l.driverCommit(domain.PhaseVerificationStarted{Revision: revision, PhaseID: ph.ID, AttemptID: a.ID})
+}
+
+// checkAttemptBinding reads the Attempt binding and the fixed input of the Attempt
+// through the store and checks that they describe the Attempt. The workspace that
+// the binding must name is the one in the input, which the engine finalized in the
+// same commit but from another value than the binding, and which must be a round of
+// the worktree of this Phase below the workspace root; the base commit is the one
+// that the projected Attempt has.
+func (l *loop) checkAttemptBinding(revision int, ph projection.Phase, a projection.Attempt) error {
+	raw, err := l.store.ReadArtifact(a.Binding)
+	if err != nil {
+		return fmt.Errorf("its binding cannot be read: %w", err)
+	}
+	binding, err := artifact.DecodeAttemptBinding(raw)
+	if err != nil {
+		return fmt.Errorf("its binding does not decode: %w", err)
+	}
+	if a.Input.IsZero() {
+		return fmt.Errorf("%w: the Attempt has no input, so the worktree that it was launched in is not known", errBindingMismatch)
+	}
+	if raw, err = l.store.ReadArtifact(a.Input); err != nil {
+		return fmt.Errorf("its input cannot be read: %w", err)
+	}
+	in, err := artifact.DecodeImplementerInput(raw)
+	if err != nil {
+		return fmt.Errorf("its input does not decode: %w", err)
+	}
+	if in.Revision != revision || in.Phase.ID != ph.ID {
+		return fmt.Errorf("%w: its input is for the phase %s of revision %d, not for %s of revision %d",
+			errBindingMismatch, in.Phase.ID, in.Revision, ph.ID, revision)
+	}
+	root, err := l.workspaceRoot()
+	if err != nil {
+		return err
+	}
+	if rel, err := filepath.Rel(root, in.Workspace); err != nil || !isRound(domain.PhaseWorktree(revision, ph.ID), filepath.ToSlash(rel)) {
+		return fmt.Errorf("%w: its input names the workspace %s, which is not a round of the worktree of %s below %s",
+			errBindingMismatch, in.Workspace, ph.ID, root)
+	}
+	return checkBinding(binding, a, ph, in.Workspace, in.BaseCommit, revision)
+}
+
+// stepReady commits PhaseReady for the first Pending Phase, in plan order, whose
+// dependencies are all Accepted (row phase-01, invariant 2). It reports whether it
+// committed an event.
+func (l *loop) stepReady(rev projection.Revision) bool {
+	states := make(map[domain.PhaseID]domain.PhaseState, len(rev.Phases))
+	for _, ph := range rev.Phases {
+		states[ph.ID] = ph.State
+	}
+	for _, ph := range rev.Phases {
+		if ph.State != domain.PhaseStatePending {
+			continue
+		}
+		if !slices.ContainsFunc(ph.DependsOn, func(dep domain.PhaseID) bool { return states[dep] != domain.PhaseStateAccepted }) {
+			return l.driverCommit(domain.PhaseReady{Revision: rev.Number, PhaseID: ph.ID})
+		}
+	}
+	return false
+}
+
+// stepDispatch starts the dispatch of the first Ready Phase, in plan order, that no
+// limit refuses, when the command lane is free, a slot is free, dispatch is not
+// stopped and, with a maxConcurrency of 1, no Phase is in flight. A Phase whose launch
+// the Phase time limit or the retry limit refuses is remembered as refused until the
+// next event (it stays Ready), and the refusal for the Run time may block the Run
+// (checkRunTime). It reports whether it committed an event.
+func (l *loop) stepDispatch(rev projection.Revision) bool {
+	if l.job != nil || l.dispatchStopped(rev) {
+		return false
+	}
+	limit, err := l.maxConcurrency()
+	if err != nil {
+		return l.driverFailed(err)
+	}
+	if l.slotsUsed() >= limit || (limit == 1 && l.phaseInFlight(rev)) {
+		return false
+	}
+	tl, err := l.policy.TimeLimits()
+	if err != nil {
+		return l.driverFailed(fmt.Errorf("%w: %s: %w", ErrInconsistentRun, domain.PolicyPath, err))
+	}
+	now := l.eng.clock()
+	for _, ph := range rev.Phases {
+		if ph.State != domain.PhaseStateReady || l.refusal(ph.ID) != "" {
+			continue
+		}
+		_, err := l.limitsFor(AttemptSpec{Role: domain.RoleImplementer, PhaseID: ph.ID}, tl, now)
+		switch {
+		case err == nil:
+			return l.startDispatch(rev, ph, tl)
+		case !errors.Is(err, ErrLimitReached):
+			return l.driverFailed(err)
+		}
+		l.refusePhase(ph.ID, err)
+		if r, ok := errors.AsType[*limitRefusal](err); ok && r.runTime {
+			before := l.state.LastSeq
+			l.checkRunTime(now)
+			if l.state.LastSeq != before {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// startDispatch starts the job that prepares the worktree of the Phase and reserves
+// its slot. The loop decides everything first: the commands of the workspace setup,
+// the round of the worktree (freshWorktree), the commit that it is created at (the
+// integration head), the fixed input of the Implementer and the logs of the setup
+// commands, under one run number. What cannot be done ends in a missing environment:
+// the Phase stays Ready, nothing is created and the Run is suspended once nothing
+// runs. It reports false, because starting a job commits nothing.
+func (l *loop) startDispatch(rev projection.Revision, ph projection.Phase, tl config.TimeLimits) bool {
+	setup, err := l.commandsFor(l.policy.Workspace.Setup)
+	if err != nil {
+		l.stopForEnvironment("the commands of the workspace setup cannot be run: "+oneLine(err), nil, nil)
+		return false
+	}
+	name := domain.PhaseWorktree(rev.Number, ph.ID)
+	worktree, _, err := l.freshWorktree(name)
+	if err != nil {
+		l.stopForEnvironment(fmt.Sprintf("choosing the worktree of phase %s failed: %s", ph.ID, oneLine(err)), nil, nil)
+		return false
+	}
+	base := l.state.Run.IntegrationHead
+	in, data, err := l.implementerInput(rev, ph, worktree, base)
+	if err != nil {
+		l.stopForEnvironment(fmt.Sprintf("the input of the Implementer of phase %s cannot be built: %s", ph.ID, oneLine(err)), nil, nil)
+		return false
+	}
+	dirs := make([]func(run int) string, len(setup))
+	for i, c := range setup {
+		dirs[i] = func(run int) string { return domain.SetupDir(name, run, c.name) }
+	}
+	_, logs, err := l.createCheckLogs(dirs)
+	if err != nil {
+		// The loop creates the logs; a failure stops the handle, like a Turn log, and
+		// fail answers the Execute calls that wait.
+		_ = l.fail("create the logs of the workspace setup of phase "+string(ph.ID), err)
+		return false
+	}
+	job := dispatchJob{git: l.eng.git, repo: l.manifest.Repository.Root, base: string(base), worktree: worktree}
+	for i, c := range setup {
+		job.setup = append(job.setup, l.newJobCommand(tl, c, worktree, logs[i]))
+	}
+	l.sched.prep = &dispatching{
+		revision: rev.Number, phase: ph.ID, worktree: worktree, base: base, input: data, instructions: in.Instructions(),
+	}
+	l.eng.logger.Info("dispatching a Phase", "run", l.id, "phase", string(ph.ID), "worktree", worktree, "base", string(base))
+	l.startJob(jobDispatch, func(ctx context.Context) jobResult {
+		return jobResult{dispatch: runDispatch(ctx, job)}
+	})
+	return false
+}
+
+// implementerInput builds the fixed input of the Implementer of the Phase (R-CTX-02):
+// the Phase from the accepted plan of the revision, which it reads through the store,
+// the results of the Phases that it depends on (the summary that the earlier
+// Implementer reported, and the commit that integrated the Phase), the worktree and
+// the commit that the worktree starts from. It validates the input, because the
+// rendering of the instructions does not, and encodes it canonically, which is what
+// the engine stores.
+func (l *loop) implementerInput(rev projection.Revision, ph projection.Phase, worktree string, base domain.CommitID) (artifact.ImplementerInput, []byte, error) {
+	raw, err := l.store.ReadArtifact(rev.Plan)
+	if err != nil {
+		return artifact.ImplementerInput{}, nil, fmt.Errorf("read the plan: %w", err)
+	}
+	plan, err := artifact.DecodePlan(raw)
+	if err != nil {
+		return artifact.ImplementerInput{}, nil, fmt.Errorf("decode the plan: %w", err)
+	}
+	planned, ok := plan.Phase(ph.ID)
+	if !ok {
+		return artifact.ImplementerInput{}, nil, fmt.Errorf("the plan of revision %d has no phase %s", rev.Number, ph.ID)
+	}
+	deps := make([]artifact.DependencyResult, 0, len(planned.DependsOn))
+	for _, id := range planned.DependsOn {
+		dep, err := l.dependencyResult(rev.Number, id)
+		if err != nil {
+			return artifact.ImplementerInput{}, nil, err
+		}
+		deps = append(deps, dep)
+	}
+	in := artifact.ImplementerInput{
+		SchemaVersion: artifact.RoleInputSchemaVersion,
+		Revision:      rev.Number,
+		Phase:         planned,
+		Dependencies:  deps,
+		Workspace:     worktree,
+		BaseCommit:    base,
+	}
+	if err := in.Validate(); err != nil {
+		return artifact.ImplementerInput{}, nil, err
+	}
+	data, err := strictjson.EncodeIndent(in)
+	if err != nil {
+		return artifact.ImplementerInput{}, nil, fmt.Errorf("encode the input: %w", err)
+	}
+	return in, data, nil
+}
+
+// dependencyResult returns what an Implementer receives about the Accepted Phase id:
+// the summary of the result of the Implementer Attempt whose candidate was
+// integrated, and the integration commit.
+func (l *loop) dependencyResult(revision int, id domain.PhaseID) (artifact.DependencyResult, error) {
+	dep, ok := l.state.Phase(revision, id)
+	if !ok || dep.State != domain.PhaseStateAccepted {
+		return artifact.DependencyResult{}, fmt.Errorf("the dependency %s is not Accepted", id)
+	}
+	a, ok := l.state.Attempt(dep.Candidate.AttemptID)
+	if !ok || a.Output.IsZero() {
+		return artifact.DependencyResult{}, fmt.Errorf("the dependency %s has no Implementer result to hand on", id)
+	}
+	raw, err := l.store.ReadArtifact(a.Output)
+	if err != nil {
+		return artifact.DependencyResult{}, fmt.Errorf("read the result of the dependency %s: %w", id, err)
+	}
+	result, err := artifact.DecodeImplementationResult(raw)
+	if err != nil {
+		return artifact.DependencyResult{}, fmt.Errorf("decode the result of the dependency %s: %w", id, err)
+	}
+	return artifact.DependencyResult{PhaseID: id, Summary: result.Summary, IntegrationCommit: dep.IntegrationCommit}, nil
+}
+
+// runDispatch is the body of the dispatch job. It runs on its own goroutine and
+// touches nothing of the loop: it adds the worktree of the round, which the loop
+// chose because no entry exists at its path, at the commit, and runs the setup
+// commands in it in order, stopping at the first that does not pass. It closes every
+// log it was given before it returns, also those of commands that never ran.
+func runDispatch(ctx context.Context, p dispatchJob) dispatchOutcome {
+	var out dispatchOutcome
+	defer func() {
+		for _, c := range p.setup {
+			c.logs.close()
+		}
+	}()
+	if err := p.git.AddWorktree(ctx, p.repo, p.worktree, p.base); err != nil {
+		out.gitErr = fmt.Errorf("add the worktree %s: %w", p.worktree, err)
+		return out
+	}
+	for _, c := range p.setup {
+		r := runCommand(ctx, c)
+		out.setup = append(out.setup, r)
+		if !r.result.Passed() {
+			return out
+		}
+	}
+	return out
+}
+
+// finishDispatch turns the result of the dispatch job into the launch of the
+// Implementer Attempt or into a missing environment. The Phase must still be Ready,
+// the Run still Executing and the integration head still the commit that the
+// worktree was created at: otherwise the worktree stays behind, as a round that was
+// never used, and the driver dispatches again from the state as it is now. A setup
+// command that did not pass, or a Git failure, stops the dispatch with the evidence of
+// what ran; it is reported once nothing runs.
+func (l *loop) finishDispatch(prep *dispatching, out dispatchOutcome) {
+	if prep == nil {
+		l.eng.logger.Error("a dispatch job ended without a Phase to prepare", "run", l.id)
+		return
+	}
+	rev, _ := l.state.CurrentRevision()
+	ph, ok := l.state.Phase(prep.revision, prep.phase)
+	if !ok || ph.State != domain.PhaseStateReady || l.state.Run.State != domain.RunStateExecuting ||
+		l.state.Run.IntegrationHead != prep.base {
+		l.eng.logger.Info("the Run changed while a Phase was prepared; the worktree is not used", "run", l.id,
+			"phase", string(prep.phase), "worktree", prep.worktree)
+		return
+	}
+
+	var files []newFile
+	var refs []domain.ArtifactRef
+	var unrecorded, failed []string
+	for _, r := range out.setup {
+		f, err := evidenceFile(evidenceInput{
+			kind: artifact.CheckKindSetup, workspace: prep.worktree, run: r,
+			target: artifact.CheckTarget{Commit: prep.base, Revision: prep.revision, PhaseID: prep.phase},
+		})
+		if err != nil {
+			unrecorded = append(unrecorded, err.Error())
+			continue
+		}
+		files = append(files, f)
+		refs = append(refs, refOfFile(f))
+		if !r.result.Passed() {
+			failed = append(failed, fmt.Sprintf("%s %s", r.name, describeRun(r)))
+		}
+	}
+	switch {
+	case out.gitErr != nil:
+		l.stopForEnvironment(fmt.Sprintf("preparing the worktree of phase %s failed: %s", prep.phase, oneLine(out.gitErr)), refs, files)
+	case len(unrecorded) > 0:
+		l.stopForEnvironment(fmt.Sprintf("the evidence of the workspace setup of phase %s cannot be recorded: %s",
+			prep.phase, strings.Join(unrecorded, "; ")), refs, files)
+	case len(failed) > 0:
+		l.stopForEnvironment(fmt.Sprintf("workspace setup failed in the worktree of phase %s: %s",
+			prep.phase, strings.Join(failed, "; ")), refs, files)
+	case l.dispatchStopped(rev):
+		l.eng.logger.Info("dispatch stopped while a Phase was prepared; the worktree is not used", "run", l.id,
+			"phase", string(prep.phase), "worktree", prep.worktree)
+	default:
+		l.launchImplementer(prep, files)
+	}
+}
+
+// launchImplementer launches the Implementer Attempt of the Phase in its prepared
+// worktree, through the one path that launches Attempts (loop.startAttempt). The
+// evidence of the setup is finalized in the commit of AttemptScheduled. A limit that
+// refuses the launch leaves the Phase Ready, and the Phase is not dispatched again
+// until an event has been committed. Anything else that refuses it is a missing
+// environment, except a proposal that the reducer rejects, which is a bug of the
+// driver.
+func (l *loop) launchImplementer(prep *dispatching, evidence []newFile) {
+	rep := l.startAttempt(request{kind: reqStart, ctx: l.workCtx, files: evidence, spec: AttemptSpec{
+		Role:         domain.RoleImplementer,
+		PhaseID:      prep.phase,
+		Instructions: prep.instructions,
+		Workspace:    prep.worktree,
+		BaseCommit:   prep.base,
+		Input:        prep.input,
+	}})
+	switch {
+	case rep.err == nil, l.failed != nil:
+		// AttemptScheduled is committed and the Attempt runs, or a storage failure
+		// stopped the handle and fail answered the waiters.
+	case errors.Is(rep.err, ErrLimitReached):
+		l.refusePhase(prep.phase, rep.err)
+	case errors.Is(rep.err, projection.ErrInvalidEvent), errors.Is(rep.err, fsm.ErrIllegalTransition):
+		l.driverFailed(fmt.Errorf("engine: the workflow driver could not launch the Implementer of phase %s: %w", prep.phase, rep.err))
+	default:
+		l.stopForEnvironment(fmt.Sprintf("the Implementer of phase %s cannot be launched: %s", prep.phase, oneLine(rep.err)), nil, nil)
+	}
+}
+
+// stepIdle takes the step of a Run in Executing when nothing was done: when no worker
+// and no job runs, the first of these that applies, in this order (see Scheduling in
+// the comment on the driver): an unknown outcome suspends the Run as RecoveryRequired,
+// a missing environment suspends it as Blocked with the evidence, the Run time limit
+// blocks it (checkRunTime), and a Run in which nothing can progress is blocked with
+// no_progress. It reports whether it committed an event.
+func (l *loop) stepIdle(rev projection.Revision) bool {
+	if l.active > 0 {
+		return false
+	}
+	if l.uncertainOutcome(rev) {
+		return l.suspendRun(domain.SuspendReasonUnknownOutcome, l.describeUncertain(rev))
+	}
+	if stop := l.sched.environment; stop != nil {
+		if !l.suspendRunWith(domain.SuspendReasonMissingEnvironment, stop.detail, stop.evidence, stop.files) {
+			return false
+		}
+		l.sched.environment = nil // a resumed Run tries again, in a new round
+		return true
+	}
+	before := l.state.LastSeq
+	l.checkRunTime(l.eng.clock())
+	if l.state.LastSeq != before {
+		return true
+	}
+	if detail, stuck := l.noProgress(rev); stuck {
+		return l.suspendRun(domain.SuspendReasonNoProgress, detail)
+	}
+	return false
+}
+
+// describeUncertain says in one sentence which Attempts and Phases have an unknown
+// outcome, for the detail of the suspension.
+func (l *loop) describeUncertain(rev projection.Revision) string {
+	var parts []string
+	for _, a := range l.state.Attempts {
+		if a.State == domain.AttemptStateUnknown {
+			parts = append(parts, fmt.Sprintf("the %s Attempt %s", a.Role, a.ID))
+		}
+	}
+	for _, ph := range rev.Phases {
+		if ph.State == domain.PhaseStateRecoveryRequired {
+			parts = append(parts, "the phase "+string(ph.ID))
+		}
+	}
+	return "the outcome of an external execution is not known (" + strings.Join(parts, ", ") +
+		"), and nothing is launched again before it is reconciled"
+}
+
+// noProgress reports whether nothing can make progress in a Run in Executing in which
+// no worker and no job runs, and why. A Phase that is in flight (Running, Verifying,
+// Evaluating, IntegrationPending or Integrating) keeps the driver idle: a Running
+// Phase here has no worker, which only a crash leaves, and the others are for the
+// verification and the integration of the next phases of M1b. A Run whose Phases are
+// all Accepted is not stuck either: it is ready for the final verification. Otherwise
+// no Phase can be made Ready, dispatched, verified or integrated, and the detail names
+// every Phase that is not Accepted with its state, and for a Ready Phase the limit
+// that refused its launch.
+func (l *loop) noProgress(rev projection.Revision) (string, bool) {
+	var waiting []string
+	for _, ph := range rev.Phases {
+		switch {
+		case ph.State == domain.PhaseStateAccepted:
+			continue
+		case inFlight(ph.State):
+			return "", false
+		}
+		text := fmt.Sprintf("%s %s", ph.ID, ph.State)
+		switch ph.State {
+		case domain.PhaseStateRecovering:
+			if ph.RecoveryCause != "" {
+				text += " (" + string(ph.RecoveryCause) + ")"
+			}
+		case domain.PhaseStateReady:
+			if why := l.refusal(ph.ID); why != "" {
+				text += " (not dispatched: " + why + ")"
+			}
+		}
+		waiting = append(waiting, text)
+	}
+	if len(waiting) == 0 {
+		return "", false
+	}
+	return "no Phase can make progress and M1b neither retries nor replans: " + strings.Join(waiting, "; "), true
 }

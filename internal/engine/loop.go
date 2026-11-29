@@ -50,7 +50,7 @@ type request struct {
 	ctx     context.Context
 	reply   chan reply
 	payload domain.Payload   // reqPropose
-	files   []newFile        // reqPropose
+	files   []newFile        // reqPropose; reqStart: files that the commit of the launch intent also finalizes
 	spec    AttemptSpec      // reqStart
 	attempt domain.AttemptID // reqAwait, reqCancel
 	hold    domain.RunState  // reqHold
@@ -115,6 +115,11 @@ type loop struct {
 	// the tests of this package, which pin the driver to the part of the workflow
 	// that they examine; nothing in the engine sets it.
 	holdAt domain.RunState
+	// sched is what the scheduler keeps that the projected state does not hold: the
+	// Phase that the job on the command lane prepares, the Phases whose launch a
+	// limit refused, and a missing environment that stops the dispatch (driver.go).
+	// None of it is needed to replay the journal.
+	sched scheduling
 
 	desc    agent.Description // what the runtime reported about itself
 	hasDesc bool              // desc is set
@@ -500,8 +505,10 @@ const maxWorkspaceBytes = 4096
 //  5. the frozen role definition is read and verified by its hash;
 //  6. the Attempt ID and, where the runtime assigns it, the session ID are drawn;
 //  7. the Attempt binding and the request are built from frozen sources only;
-//  8. AttemptScheduled, the binding file and the input file, when the spec has an
-//     input, are committed: nothing is launched before the intent is durable;
+//  8. AttemptScheduled, the binding file, the input file, when the spec has an
+//     input, and the files of the request (the driver's evidence of the workspace
+//     setup that ran before the launch) are committed: nothing is launched before
+//     the intent is durable;
 //  9. the three Turn logs are created, and a failure stops the Run handle;
 //  10. the data of the worker is registered and the deadline timer is started;
 //  11. the worker starts.
@@ -620,7 +627,7 @@ func (l *loop) startAttempt(req request) reply {
 		return reply{err: err}
 	}
 	scheduled.Binding = binding.ref
-	intent := []newFile{binding.file}
+	intent := append([]newFile{binding.file}, req.files...)
 	if len(spec.Input) > 0 {
 		// The fixed input of the Attempt (R-CTX-02) is finalized in the same commit as
 		// the launch intent, and AttemptScheduled refers to it.
@@ -1157,8 +1164,11 @@ func (l *loop) handleResult(res workerResult) {
 		l.finishAttempt(res, work)
 	}
 	// A final result may have used up the Run time. The Run is blocked when this
-	// was its last execution.
-	if res.final() {
+	// was its last execution, unless the driver follows this result: it settles the
+	// Phases of a Run in Executing first (the event that the end of an Attempt calls
+	// for) and then decides on the limit itself, after a missing environment that it
+	// has to report, which outranks the limit (stepIdle).
+	if res.final() && l.sched.environment == nil && !l.driverSettles() {
 		l.checkRunTime(l.eng.clock())
 	}
 }

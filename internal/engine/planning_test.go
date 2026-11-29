@@ -516,7 +516,7 @@ func TestPlanningAfterOpenServesThePlannerFromTheFrozenPlan(t *testing.T) {
 }
 
 // The test seam: holdDriverAt pins the driver to a state, Execute returns there with
-// nothing launched, and lifting the hold lets the driver go on at once.
+// nothing launched, and moving the hold on lets the driver go on at once.
 func TestPlanningHoldDriverAt(t *testing.T) {
 	rt := plannerReturns(planBytes(t, samplePlan()))
 	p := plannedByTheEngine(t, rt)
@@ -532,7 +532,10 @@ func TestPlanningHoldDriverAt(t *testing.T) {
 	if s := execute(t, run); s.Run.State != domain.RunStatePlanning || rt.Starts() != 0 {
 		t.Errorf("a refused hold changed the Run: %s after %d starts", s.Run.State, rt.Starts())
 	}
-	if err := run.holdDriverAt(testCtx(t), ""); err != nil {
+	// Moving the hold on lets the driver go through the planning at once. It holds at
+	// Executing, where the planning ends, because the driver dispatches the Phases from
+	// there and the runtime of this test fails every role but the Planner.
+	if err := run.holdDriverAt(testCtx(t), domain.RunStateExecuting); err != nil {
 		t.Fatal(err)
 	}
 	s := execute(t, run)
