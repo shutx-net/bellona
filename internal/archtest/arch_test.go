@@ -71,7 +71,8 @@ var managedTrees = []string{"internal", "cmd", "roles"}
 // file of the module, exec-only-in-process every non-test file outside
 // internal/runtime/process, internal/testutil and cmd (so that
 // internal/runtime/process is the one place that starts an external command),
-// starts-no-process two packages and no-cli-io the packages under internal/.
+// starts-no-process three packages (internal/agent, internal/runtime/fake and
+// internal/runtime/planfile) and no-cli-io the packages under internal/.
 // Each must exist: a deleted rule would drop its import ban without any other
 // error, and no linter reports a rule that is missing. What a rule bans stays in
 // .golangci.json, its only source.
@@ -81,7 +82,10 @@ var moduleWideDepguardRules = []string{
 }
 
 // purePackages are the packages that state reconstruction depends on. They do
-// no I/O, read no clock and draw no randomness (R-PER-06).
+// no I/O, read no clock and draw no randomness (R-PER-06). internal/runtime/planfile
+// and internal/runtime/fake start no process (starts-no-process) but are not in
+// the list: they import internal/agent, which is not pure, and replay never
+// reaches them.
 var purePackages = []string{
 	"internal/strictjson", "internal/domain", "internal/artifact", "internal/fsm", "internal/projection",
 }

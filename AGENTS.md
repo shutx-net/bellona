@@ -69,6 +69,7 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `roles` | Embedded role definitions (placeholders in M0) |
 | `internal/agent` | The `AgentRuntime` contract, frozen in M1a |
 | `internal/runtime/fake` | A scripted fake runtime for tests |
+| `internal/runtime/planfile` | The runtime that serves a hand-written plan as the Planner's output (SPEC §18); it starts no process and writes no file |
 | `internal/runtime/process` | Supervision of one external command: process group, staged stop, reaping, output draining |
 | `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
 | `internal/workspace` | Git worktrees, Bellona-managed refs, change sets and candidate snapshots; the only package that runs Git |
@@ -90,7 +91,7 @@ Packages import only what is listed here (each also imports the standard library
 - `fsm`, `roles`, `agent` import `domain`
 - `projection` imports `domain`, `fsm` and `strictjson`
 - `manifest` imports `config`, `domain`, `fsm`, `strictjson` and `version`
-- `runtime/fake` imports `agent` and `domain`
+- `runtime/fake` and `runtime/planfile` import `agent` and `domain`
 - `runtime/claudecode` imports `agent`, `domain` and `runtime/process`
 - `workspace` imports `runtime/process`
 - `verification` imports `runtime/process`
@@ -101,8 +102,9 @@ Packages import only what is listed here (each also imports the standard library
 Besides the matrix, seven `depguard` rules of `.golangci.json` belong to no single package. Two are the standard-library
 rules of the whole module, `stdlib-or-module` and `no-json-v1` (Rules, below). Five more: only `internal/engine`
 imports `internal/storage`, anywhere in the module (`storage-importers`); only `_test.go` files import
-`internal/testutil/...` and `internal/runtime/fake`, anywhere in the module (`test-only`); `internal/agent` and
-`internal/runtime/fake`, and only those two packages, import neither `os/exec` nor `syscall` (`starts-no-process`); no
+`internal/testutil/...` and `internal/runtime/fake`, anywhere in the module (`test-only`); `internal/agent`,
+`internal/runtime/fake` and `internal/runtime/planfile`, and only those three packages, import neither `os/exec` nor
+`syscall` (`starts-no-process`); no
 non-test file outside `internal/runtime/process`, `internal/testutil` and `cmd` imports `os/exec`, so that
 `internal/runtime/process` is the one place that starts an external command and Git runs only through `internal/workspace`
 (`exec-only-in-process`); and `no-cli-io` keeps `flag` and `log` out of the non-test files under `internal/` (R-CLI-04,

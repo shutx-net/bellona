@@ -145,16 +145,17 @@
             "files": [
               "${base-path}/internal/agent/**",
               "${base-path}/internal/runtime/fake/**",
+              "${base-path}/internal/runtime/planfile/**",
               "!$test"
             ],
             "deny": [
               {
                 "pkg": "os/exec$",
-                "desc": "internal/agent and internal/runtime/fake start no process"
+                "desc": "internal/agent, internal/runtime/fake and internal/runtime/planfile start no process"
               },
               {
                 "pkg": "syscall$",
-                "desc": "internal/agent and internal/runtime/fake start no process"
+                "desc": "internal/agent, internal/runtime/fake and internal/runtime/planfile start no process"
               }
             ]
           },
@@ -305,6 +306,18 @@
             "list-mode": "strict",
             "files": [
               "${base-path}/internal/runtime/fake/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/agent$",
+              "github.com/shutx-net/bellona/internal/domain$"
+            ]
+          },
+          "internal/runtime/planfile": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/runtime/planfile/*.go",
               "!$test"
             ],
             "allow": [
