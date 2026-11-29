@@ -1616,8 +1616,10 @@ func TestVerifyRoundThatCrashedAfterTheScopeReportLeavesItsNumberTaken(t *testin
 }
 
 // An event holds at most 256 references to evidence, the scope report included: a Phase with
-// more mandatory checks than that cannot be verified, which stops the dispatch with
-// missing_environment before anything is created for it (no check logs, no candidate).
+// more mandatory checks than that cannot be verified. PlanValidation refuses such a plan before
+// anything is created for it (no Implementer, no check logs, no candidate); startVerify keeps the
+// same bound for a plan that another engine accepted, and stops the dispatch with
+// missing_environment (TestSuspensionNamesThePhasesWhoseVerificationStopped).
 func TestVerifyTooManyMandatoryChecksBlocksTheRun(t *testing.T) {
 	cmds := map[string]config.Command{}
 	var names []string
@@ -1633,16 +1635,23 @@ func TestVerifyTooManyMandatoryChecksBlocksTheRun(t *testing.T) {
 	s := execute(t, run)
 
 	sus := suspension(t, s)
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateVerifying || s.Run.State != domain.RunStateBlocked ||
-		sus.Reason != domain.SuspendReasonMissingEnvironment || !strings.Contains(sus.Detail, "mandatory checks") {
-		t.Fatalf("the Phase is %s and the Run %s with %+v, want Verifying and Blocked with missing_environment naming the checks", got, s.Run.State, sus)
+	if s.Run.State != domain.RunStateBlocked || sus.Reason != domain.SuspendReasonNeedsUser || sus.ResumeState != domain.RunStatePlanValidation ||
+		!strings.Contains(sus.Detail, "mandatory checks") {
+		t.Fatalf("the Run is %s with %+v, want Blocked with needs_user at PlanValidation naming the checks", s.Run.State, sus)
 	}
-	a := implementerOf(t, s, phase1)
-	if _, err := os.Stat(filepath.Join(runDir, filepath.FromSlash(domain.AttemptDir(a.ID)), "evidence")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the evidence directory of the Attempt exists (%v), want nothing created", err)
+	if n := len(attemptsOfRole(s, domain.RoleImplementer)); n != 0 {
+		t.Errorf("%d Implementer Attempts, want none: the plan is refused before the Phase is dispatched", n)
 	}
 	if refs := candidateRefs(t, p.repo, run.ID()); refs != nil {
 		t.Errorf("the candidate refs are %v, want none", refs)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "attempts")); err == nil {
+		entries, _ := os.ReadDir(filepath.Join(runDir, "attempts"))
+		for _, e := range entries {
+			if _, err := os.Stat(filepath.Join(runDir, "attempts", e.Name(), "evidence")); err == nil {
+				t.Errorf("the evidence directory of the Attempt %s exists, want nothing created", e.Name())
+			}
+		}
 	}
 }
 

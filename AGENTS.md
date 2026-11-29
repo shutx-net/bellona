@@ -92,7 +92,7 @@ checkout of this project. The tests never do: the tests of `cmd/bellona` run the
 | `internal/runtime/planfile` | The runtime that serves a hand-written plan as the Planner's output (SPEC §18); it starts no process and writes no file |
 | `internal/runtime/process` | Supervision of one external command: process group, staged stop, reaping, output draining |
 | `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
-| `internal/workspace` | Git worktrees, Bellona-managed refs, change sets, the changes of each commit of a range, candidate snapshots and the read-only check of what a worktree holds that no ref keeps (`Preservation`); the only package that runs Git |
+| `internal/workspace` | Git worktrees, Bellona-managed refs, change sets, the changes of each commit of a range, candidate snapshots and the read-only check of what a worktree holds that no ref keeps (`Preservation`), and the refusal of a repository with a grafts file (`CheckGrafts`); it reads no replace ref; the only package that runs Git |
 | `internal/verification` | Runs one trusted named command (a `workspace.setup` command or a check) in a worktree through `runtime/process`: argv from configuration only, timeout, deadline, staged stop, and a result for the evidence |
 | `internal/engine` | Single-writer control loop, Run creation (also for a Git repository and a hand-written plan, which a Planner-only plan runtime serves), the workflow driver (`Run.Execute`), Run preparation (integration ref and worktree, workspace setup, baseline checks) and the command lane that runs them, cancellation (`Run.Cancel`, and the request file that another process writes), read-only access to a Run that another process holds (`Engine.Read`, and `Engine.Inspect`, which judges every worktree by its content), Git's top level for the command line (`Engine.RepositoryRoot`, and `CreateParams.ProjectRoot`, which `Create` compares with it), resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
@@ -206,7 +206,26 @@ report a rule that was deleted. What those rules ban stays in `.golangci.json` a
     standing settings but without the event switches) and runs the command with each of them disabled by name. The
     per-name settings travel in `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, not in `-c`
     arguments, because a `-c` argument splits at the first `=` and a hook name may hold one; the user's own
-    `GIT_CONFIG_*` variables stay removed. Every Git call is therefore two processes.
+    `GIT_CONFIG_*` variables stay removed. Every Git call is therefore two processes. One gap is known on Git 2.54 only
+    (re-review N-4): the read runs in the directory of the command, with that repository's Git directory, but the
+    processes that `git worktree add` starts for the new worktree read the configuration with the new worktree's Git
+    directory, so a hook that only a conditional include defines (`includeIf "gitdir:**/worktrees/**"`) is not in the list
+    and can still run during `worktree add` (`ChangeSet` and `Snapshot` are not affected). Git 2.55 and later switch it
+    off with the event switch, and a Git before 2.54 has no such hooks: use Git 2.55 or later. It is documented, not
+    refused, and CI has no job for it.
+  - Replace refs and grafts cannot change what Bellona judges (N-1). The Implementer can write to the shared Git
+    directory, so it can add replace refs (`git replace`) and a grafts file (`.git/info/grafts`), and both make Git report
+    other parents than the real ones. Every Git command has `GIT_NO_REPLACE_OBJECTS=1` in its fixed environment, which
+    beats `core.useReplaceRefs` in any configuration file and the caller's own value (checked on Git 2.43, 2.54, 2.55 and
+    2.56), so replace refs are never read. That variable does not reach a grafts file, which Git reads whatever the
+    replace settings are (2.56 still does, with a deprecation hint), so a repository that has one is refused:
+    `Git.CheckGrafts` fails with `ErrGrafts` when the file that `rev-parse --git-path info/grafts` gives, in the common
+    Git directory, exists, whatever it holds. `ChangeSet`, `CommitChanges`, `IsAncestor`, `Snapshot` and `UpdateRef` call
+    it first, so a file that appears later is noticed, and the engine turns the error into a Git failure
+    (`missing_environment`) without snapshotting or integrating; `engine.Create` and so `bellona run` refuse such a
+    repository before anything is written. Bellona never deletes the file. `replace_test.go` of `internal/workspace` and
+    `review2_git_test.go` of `internal/engine` hold the controls: each test first shows that plain Git is fooled by the
+    same fixture.
   - Worktrees are full checkouts, whatever the user's checkout looks like: `worktree add` and the commands of
     `ChangeSet` that read or fill the private index run with `core.sparseCheckout=false` and
     `core.sparseCheckoutCone=false` (`Status` and `Inspect` do not, because they describe a worktree as it is). Every
@@ -218,8 +237,8 @@ report a rule that was deleted. What those rules ban stays in `.golangci.json` a
     `add -A` and `hash-object`, because the checkout and the snapshot would otherwise differ from what the user's own
     Git records, and a filter is the user's or the repository's own configuration, as the ignore rules are.
   - The environment is `Options.Env` without every `GIT_*` variable except `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
-    `GIT_CONFIG_NOSYSTEM` and `GIT_EXEC_PATH`, with `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C` and the identity
-    `Bellona <bellona@localhost>`, besides the per-name hook settings. Tests build the package's `Options.Env` from
+    `GIT_CONFIG_NOSYSTEM` and `GIT_EXEC_PATH`, with `GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS=1`, `LC_ALL=C` and the
+    identity `Bellona <bellona@localhost>`, besides the per-name hook settings. Tests build the package's `Options.Env` from
     `gitrepo.Env`.
   - `TestNoHookRunsAndNoSigningIsNeeded` registers a hook for every event of githooks(5), traditional and
     configuration-based, and one configuration-based hook whose name no `-c` argument can carry, and is the authority
@@ -255,10 +274,16 @@ report a rule that was deleted. What those rules ban stays in `.golangci.json` a
   of a candidate never run in the Phase worktree, which the agent may change after the snapshot: they run in a fresh
   verification worktree at the candidate commit, after the `workspace.setup` commands. A verification or final worktree
   must keep the commit it checks, so a setup or a check that changes a tracked file or moves HEAD ends the round (a
-  setup that rewrites a tracked file of the commit cannot pass verification). `bellona inspect` lists every round and
-  judges each by content, with `HeadPreserved` (a ref of Bellona reaches its HEAD) and `UnpreservedPaths` (changed
-  paths that no candidate holds), so that it marks a worktree whose removal loses a commit or content; the user
-  removes a round by hand like any other.
+  setup that rewrites a tracked file of the commit cannot pass verification). The integration worktree is held to a
+  stricter rule at preparation (N-3): after the `workspace.setup` commands passed and before the baseline checks, the
+  job reads its status, and a tracked change, a moved HEAD or a file that Git does not ignore blocks the Run with
+  `missing_environment` (resume `Created`, the setup evidence referred to, the first paths named) before any check and
+  any agent. So a setup must leave only ignored byproducts in a fresh worktree (README says so); the tests whose setup
+  leaves a file ignore it through `.git/info/exclude` (`ignoreInRepo`), the one thing that a `resume` can fix, since
+  the base commit and the setup are frozen. `bellona inspect` lists every round and judges each by content, with
+  `HeadPreserved` (a ref of Bellona reaches its HEAD) and `UnpreservedPaths` (changed paths that no candidate holds),
+  so that it marks a worktree whose removal loses a commit or content; the user removes a round by hand like any
+  other.
 - The command lane: the preparation of the Run, the creation and setup of a Phase worktree, the verification of a
   candidate (scope inspection, snapshot and checks) and the final verification, that is the Git work around a worktree,
   the `workspace.setup` commands and the checks, run as jobs on one lane, at most one at a time across the Run, while

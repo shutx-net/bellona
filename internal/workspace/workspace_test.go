@@ -185,6 +185,7 @@ func TestEnvironmentFilter(t *testing.T) {
 		"GIT_AUTHOR_NAME=Someone", "GIT_COMMITTER_EMAIL=someone@example.invalid", "GIT_AUTHOR_DATE=2000-01-01T00:00:00Z",
 		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=/hooks", "GIT_CONFIG_PARAMETERS='core.hooksPath=/hooks'",
 		"GIT_TERMINAL_PROMPT=1", "GIT_OPTIONAL_LOCKS=1", "GIT_SSH=/bin/ssh",
+		"GIT_NO_REPLACE_OBJECTS=0", "GIT_GRAFT_FILE=/elsewhere/grafts", "GIT_REPLACE_REF_BASE=refs/elsewhere/",
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_EXEC_PATH=/exec",
 		"NOEQUALS", "=novalue", "GITX=1", "git_dir=lower",
 	}})
@@ -214,7 +215,7 @@ func TestEnvironmentFilter(t *testing.T) {
 		}
 	}
 	for _, kv := range []string{
-		"GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_AUTHOR_NAME=Bellona", "GIT_AUTHOR_EMAIL=bellona@localhost",
+		"GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "LC_ALL=C", "GIT_AUTHOR_NAME=Bellona", "GIT_AUTHOR_EMAIL=bellona@localhost",
 		"GIT_COMMITTER_NAME=Bellona", "GIT_COMMITTER_EMAIL=bellona@localhost", "GIT_INDEX_FILE=/idx", "PATH=/other",
 	} {
 		if !slices.Contains(env, kv) {
@@ -330,6 +331,7 @@ func TestEveryInvocationIsNeutralisedAndIsolated(t *testing.T) {
 		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=/nonexistent/hooks",
 		"GIT_CONFIG_PARAMETERS='core.hooksPath=/nonexistent/hooks'",
 		"GIT_OPTIONAL_LOCKS=1", "GIT_TERMINAL_PROMPT=1", "LC_ALL=de_DE.UTF-8",
+		"GIT_NO_REPLACE_OBJECTS=0", "GIT_GRAFT_FILE=/nonexistent/grafts", "GIT_REPLACE_REF_BASE=refs/hostile/",
 	}
 	g, readLog := recordingGit(t, hostile)
 	ctx := t.Context()
@@ -400,7 +402,7 @@ func TestEveryInvocationIsNeutralisedAndIsolated(t *testing.T) {
 		"status": {"GIT_OPTIONAL_LOCKS": "0"},
 	}
 	fixedVars := map[string]string{
-		"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+		"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_NO_REPLACE_OBJECTS": "1", // replace refs are never read (replace_test.go)
 		"GIT_AUTHOR_NAME": "Bellona", "GIT_AUTHOR_EMAIL": "bellona@localhost",
 		"GIT_COMMITTER_NAME": "Bellona", "GIT_COMMITTER_EMAIL": "bellona@localhost",
 		"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",

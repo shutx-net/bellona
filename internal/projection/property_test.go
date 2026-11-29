@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/fsm"
@@ -35,7 +36,7 @@ func TestPropertyRandomEvents(t *testing.T) {
 	totalSteps, totalAccepted, episodes := 0, 0, 0
 	acceptedTypes := make(map[domain.EventType]int)
 	edgesSeen := make(map[oracleKey]bool)
-	withEvidence := 0
+	withEvidence, withStops, refusedStops := 0, 0, 0
 	for seed := uint64(1); seed <= propertySeeds; seed++ {
 		w := &walker{
 			t: t,
@@ -64,6 +65,8 @@ func TestPropertyRandomEvents(t *testing.T) {
 		}
 		t.Logf("seed %d: %d events, %d accepted, %d rejected", seed, w.steps, w.accepted, w.steps-w.accepted)
 		withEvidence += w.scheduledWithEvidence
+		withStops += w.suspendedWithStops
+		refusedStops += w.refusedWithStops
 		totalSteps += w.steps
 		totalAccepted += w.accepted
 	}
@@ -87,7 +90,11 @@ func TestPropertyRandomEvents(t *testing.T) {
 	if withEvidence == 0 {
 		t.Errorf("no AttemptScheduled event with setup evidence was accepted in %d steps", totalSteps)
 	}
-	t.Logf("accepted per event type: %v; %d AttemptScheduled events carried setup evidence", acceptedTypes, withEvidence)
+	if withStops == 0 || refusedStops == 0 {
+		t.Errorf("%d RunSuspended events with verificationStopped were accepted and %d were refused in %d steps, want both", withStops, refusedStops, totalSteps)
+	}
+	t.Logf("accepted per event type: %v; %d AttemptScheduled events carried setup evidence; %d RunSuspended events ended verifications early (%d refused)",
+		acceptedTypes, withEvidence, withStops, refusedStops)
 	walked := 0
 	var unwalked []oracleKey
 	for k := range o.fixed {
@@ -124,8 +131,11 @@ type walker struct {
 
 	steps, episodeSteps, accepted int
 	scheduledWithEvidence         int
-	acceptedTypes                 map[domain.EventType]int
-	edgesSeen                     map[oracleKey]bool
+	// suspendedWithStops and refusedWithStops count the RunSuspended events with a
+	// verificationStopped member that the reducer accepted and refused.
+	suspendedWithStops, refusedWithStops int
+	acceptedTypes                        map[domain.EventType]int
+	edgesSeen                            map[oracleKey]bool
 }
 
 // episodeStarts are the states that an episode starts in. Most episodes start
@@ -177,6 +187,9 @@ func (w *walker) step() {
 		if !reflect.DeepEqual(before, got) || (w.steps%16 == 0 && !Equal(before, got)) {
 			t.Fatalf("step %d: a rejected %s returned a different state", w.steps, e.Type)
 		}
+		if p, ok := e.Payload.(domain.RunSuspended); ok && len(p.VerificationStopped) > 0 {
+			w.refusedWithStops++
+		}
 		return
 	}
 
@@ -185,6 +198,9 @@ func (w *walker) step() {
 	w.acceptedTypes[e.Type]++
 	if p, ok := e.Payload.(domain.AttemptScheduled); ok && len(p.Evidence) > 0 {
 		w.scheduledWithEvidence++
+	}
+	if p, ok := e.Payload.(domain.RunSuspended); ok && len(p.VerificationStopped) > 0 {
+		w.suspendedWithStops++
 	}
 	w.events = append(w.events, e)
 	w.state = got
@@ -256,7 +272,8 @@ func (w *walker) checkAccepted(before, after State, e domain.Event) {
 	}
 	typ := e.Type
 
-	// Sequence and time. Nothing but the event time enters the state.
+	// Sequence and time. Nothing but the event time enters the state, and the times that
+	// RunSuspended.VerificationStopped gives (the intervals below).
 	if after.LastSeq != before.LastSeq+1 || after.LastSeq != e.Seq || after.RunID != before.RunID {
 		fail("LastSeq %d (was %d), RunID %s", after.LastSeq, before.LastSeq, after.RunID)
 	}
@@ -571,7 +588,9 @@ func checkPipeline(fail func(string, ...any), before, after State, e domain.Even
 	// The verification intervals: one open interval for each Phase in Verifying and
 	// one for the Run in FinalVerification, except that a Phase is not charged while
 	// the Run is suspended or after it was cancelled; the old intervals change only
-	// by being closed at the event time, and the new ones start at it.
+	// by being closed at the event time, or, for a Phase that RunSuspended names in
+	// verificationStopped, at the time of its entry, and the new ones start at the
+	// event time.
 	charged := !after.Run.State.Suspended() && after.Run.State != domain.RunStateCancelled
 	open, want := 0, 0
 	for _, v := range after.Verifications {
@@ -620,10 +639,50 @@ func checkPipeline(fail func(string, ...any), before, after State, e domain.Even
 		}
 		old := before.Verifications[i]
 		if v.Revision != old.Revision || v.PhaseID != old.PhaseID || !v.Start.Equal(old.Start) ||
-			(!v.End.Equal(old.End) && !(old.End.IsZero() && v.End.Equal(e.Time))) {
+			(!v.End.Equal(old.End) && !(old.End.IsZero() && closedByEvent(e, old, v.End))) {
 			fail("the interval %+v became %+v", old, v)
 		}
 	}
+	// A Phase that a suspension names in verificationStopped is Verifying with an open
+	// interval, and the interval ends at the time of its entry, whatever the time of the event.
+	if p, ok := e.Payload.(domain.RunSuspended); ok {
+		for _, stop := range p.VerificationStopped {
+			var was *VerificationInterval
+			for i := range before.Verifications {
+				if v := &before.Verifications[i]; v.Revision == stop.Revision && v.PhaseID == stop.PhaseID && v.End.IsZero() {
+					was = v
+				}
+			}
+			if ph, found := before.Phase(stop.Revision, stop.PhaseID); !found || ph.State != domain.PhaseStateVerifying || was == nil ||
+				stop.At.Before(was.Start) || stop.At.After(e.Time) {
+				fail("the suspension stopped the verification of phase %s of revision %d, which was not Verifying with an open interval that began by then", stop.PhaseID, stop.Revision)
+			}
+			for _, v := range after.Verifications {
+				if v.Revision == stop.Revision && v.PhaseID == stop.PhaseID && v.Start.Equal(was.Start) && !v.End.Equal(stop.At) {
+					fail("the interval %+v of phase %s ends at %s, want the time %s of its entry in verificationStopped", v, stop.PhaseID, v.End, stop.At)
+				}
+			}
+		}
+	}
+}
+
+// closedByEvent reports whether e may close the open interval old at end: at the time of
+// the event, or, when e is a RunSuspended that names the Phase of the interval in
+// verificationStopped, at the time of that entry.
+func closedByEvent(e domain.Event, old VerificationInterval, end time.Time) bool {
+	if end.Equal(e.Time) {
+		return true
+	}
+	p, ok := e.Payload.(domain.RunSuspended)
+	if !ok {
+		return false
+	}
+	for _, stop := range p.VerificationStopped {
+		if stop.Revision == old.Revision && stop.PhaseID == old.PhaseID && stop.At.Equal(end) && !end.Before(old.Start) && !end.After(e.Time) {
+			return true
+		}
+	}
+	return false
 }
 
 // show returns the canonical encoding of a state for a failure message.
@@ -878,7 +937,8 @@ func (g *gen) followUp() (domain.EventType, bool) {
 			case ph.State == domain.PhaseStateRunning && last.Role == domain.RoleImplementer && last.State == domain.AttemptStateRunning:
 				out = append(out, domain.EventAttemptFinished)
 			case ph.State == domain.PhaseStateVerifying:
-				out = append(out, domain.EventPhaseIntegrationQueued, domain.EventPhaseIntegrationQueued, domain.EventPhaseEvaluationStarted)
+				// A suspension while a Phase is Verifying, which may end its verification early.
+				out = append(out, domain.EventPhaseIntegrationQueued, domain.EventPhaseIntegrationQueued, domain.EventPhaseEvaluationStarted, domain.EventRunSuspended)
 			case ph.State == domain.PhaseStateIntegrationPending:
 				out = append(out, domain.EventPhaseIntegrationStarted)
 			case ph.State == domain.PhaseStateIntegrating:
@@ -1232,7 +1292,50 @@ func (g *gen) runSuspended() domain.Payload {
 	if g.p(0.2) {
 		p.Evidence = g.verificationEvidence()
 	}
+	p.VerificationStopped = g.verificationStopped()
 	return p
+}
+
+// verificationStopped proposes the verificationStopped member of a RunSuspended: for the
+// Phases whose interval is open, with a time between the start of the interval and the time
+// of the event, now and then none and, with probability chaos, an entry that the reducer must
+// refuse (a time before the start or after the event, a Phase that is not Verifying, a Phase
+// twice, an unknown Phase, a time that is zero or not in UTC).
+func (g *gen) verificationStopped() []domain.VerificationStop {
+	st := g.st
+	eventTime := timeAt(st.LastSeq + 1)
+	var stops []domain.VerificationStop
+	for _, v := range st.Verifications {
+		if v.PhaseID == "" || !v.End.IsZero() || !g.p(0.6) {
+			continue
+		}
+		span := eventTime.Sub(v.Start)
+		at := v.Start
+		if span > 0 {
+			at = v.Start.Add(time.Duration(g.rng.Int64N(int64(span) + 1)))
+		}
+		stops = append(stops, domain.VerificationStop{Revision: v.Revision, PhaseID: v.PhaseID, At: at})
+	}
+	if !g.p(g.chaos) {
+		return stops
+	}
+	switch g.n(6) {
+	case 0:
+		stops = append(stops, domain.VerificationStop{Revision: 1, PhaseID: "phase-01", At: eventTime.Add(time.Nanosecond)})
+	case 1:
+		stops = append(stops, domain.VerificationStop{Revision: 1, PhaseID: "phase-02", At: baseTime.Add(-time.Hour)})
+	case 2:
+		if len(stops) > 0 {
+			stops = append(stops, stops[0])
+		}
+	case 3:
+		stops = append(stops, domain.VerificationStop{Revision: 1, PhaseID: "phase-77", At: eventTime})
+	case 4:
+		stops = append(stops, domain.VerificationStop{Revision: 1, PhaseID: "phase-01"})
+	case 5:
+		stops = append(stops, domain.VerificationStop{Revision: 1, PhaseID: "phase-02", At: eventTime.In(time.FixedZone("JST", 9*3600))})
+	}
+	return stops
 }
 
 func (g *gen) runResumed() domain.Payload {

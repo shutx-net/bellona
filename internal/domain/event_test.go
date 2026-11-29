@@ -113,7 +113,8 @@ func samplePayloads(t testing.TB) []payloadSample {
 		{FinalEvaluationStarted{}, nil},
 		{RunCompleted{IntegrationCommit: sampleHead, Evidence: []ArtifactRef{finalEvidence}}, []ArtifactRef{finalEvidence}},
 		{FinalEvaluationRetried{FailedAttemptID: sampleAttempt}, nil},
-		{RunSuspended{To: RunStateWaitingForUser, Reason: SuspendReasonUserInput, ResumeState: RunStatePlanning, Detail: "one question", RequestID: sampleRequest, Evidence: []ArtifactRef{baselineEvidence}}, []ArtifactRef{baselineEvidence}},
+		{RunSuspended{To: RunStateWaitingForUser, Reason: SuspendReasonUserInput, ResumeState: RunStatePlanning, Detail: "one question", RequestID: sampleRequest, Evidence: []ArtifactRef{baselineEvidence},
+			VerificationStopped: []VerificationStop{{Revision: 1, PhaseID: samplePhase, At: time.Date(2026, 11, 28, 1, 2, 3, 123456789, time.UTC)}}}, []ArtifactRef{baselineEvidence}},
 		{RunResumed{To: RunStatePlanning, RequestID: sampleRequest}, nil},
 		{RunCancelled{Reason: CancelReasonUserRequest}, nil},
 
@@ -695,6 +696,18 @@ func TestPayloadRules(t *testing.T) {
 	queued := func(evidence ...ArtifactRef) PhaseIntegrationQueued {
 		return PhaseIntegrationQueued{Revision: 1, PhaseID: samplePhase, AttemptID: sampleAttempt, Candidate: sampleCandidate, Tree: sampleTree, Evidence: evidence}
 	}
+	// A suspension that ends the verification of the Phases in stops earlier.
+	stopTime := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	stopped := func(stops ...VerificationStop) RunSuspended {
+		return RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting, VerificationStopped: stops}
+	}
+	manyStops := func(n int) []VerificationStop {
+		out := make([]VerificationStop, n)
+		for i := range out {
+			out[i] = VerificationStop{Revision: 1, PhaseID: PhaseID("q" + strconv.Itoa(i)), At: stopTime}
+		}
+		return out
+	}
 
 	tests := []struct {
 		name    string
@@ -812,6 +825,16 @@ func TestPayloadRules(t *testing.T) {
 		{"RunSuspended with a log as evidence", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonBaselineFailed, ResumeState: RunStateCreated, Evidence: []ArtifactRef{ref("verification/baseline/0001/unit-tests/stderr.log")}}, "/evidence/0/path"},
 		{"RunSuspended with a reference listed twice", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonBaselineFailed, ResumeState: RunStateCreated, Evidence: []ArtifactRef{baseline("a"), baseline("a")}}, "/evidence/1/path"},
 		{"RunSuspended with 257 references", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonBaselineFailed, ResumeState: RunStateCreated, Evidence: manyRefs(257, baseline)}, "/evidence"},
+		{"RunSuspended with a stop without a time", stopped(VerificationStop{Revision: 1, PhaseID: samplePhase}), "/verificationStopped/0/at"},
+		{"RunSuspended with a stop that is not in UTC", stopped(VerificationStop{Revision: 1, PhaseID: samplePhase, At: time.Date(2026, 11, 28, 1, 0, 0, 0, time.FixedZone("JST", 9*3600))}), "/verificationStopped/0/at"},
+		{"RunSuspended with a stop of revision 0", stopped(VerificationStop{Revision: 0, PhaseID: samplePhase, At: stopTime}), "/verificationStopped/0/revision"},
+		{"RunSuspended with a stop of a negative revision", stopped(VerificationStop{Revision: -1, PhaseID: samplePhase, At: stopTime}), "/verificationStopped/0/revision"},
+		{"RunSuspended with a stop without a Phase", stopped(VerificationStop{Revision: 1, At: stopTime}), "/verificationStopped/0/phaseId"},
+		{"RunSuspended with a stop of an invalid Phase ID", stopped(VerificationStop{Revision: 1, PhaseID: "phase 1", At: stopTime}), "/verificationStopped/0/phaseId"},
+		{"RunSuspended with a Phase stopped twice", stopped(
+			VerificationStop{Revision: 1, PhaseID: samplePhase, At: stopTime}, VerificationStop{Revision: 1, PhaseID: samplePhase2, At: stopTime},
+			VerificationStop{Revision: 1, PhaseID: samplePhase, At: stopTime.Add(time.Second)}), "/verificationStopped/2/phaseId"},
+		{"RunSuspended with 257 stops", stopped(manyStops(257)...), "/verificationStopped"},
 
 		{"AttemptScheduled without a base commit", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, Binding: sampleBinding(t)}, "/baseCommit"},
 		{"AttemptScheduled with an invalid base commit", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: "0123", Binding: sampleBinding(t)}, "/baseCommit"},
@@ -906,6 +929,54 @@ func TestPayloadRules(t *testing.T) {
 	}
 }
 
+// The verificationStopped member of RunSuspended is encoded in the order of its struct, with the time
+// in UTC and its nanoseconds, round-trips, and a time with an offset or a repeated Phase is refused on
+// decode with the pointer of the entry.
+func TestRunSuspendedVerificationStoppedEncoding(t *testing.T) {
+	at := time.Date(2026, 11, 28, 1, 2, 3, 123456789, time.UTC)
+	payload := RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting,
+		VerificationStopped: []VerificationStop{{Revision: 2, PhaseID: samplePhase, At: at}, {Revision: 2, PhaseID: samplePhase2, At: at.Add(time.Second)}}}
+	rec := mustEncode(t, sampleEvent(payload))
+	const want = `"verificationStopped":[{"revision":2,"phaseId":"phase-01","at":"2026-11-28T01:02:03.123456789Z"},{"revision":2,"phaseId":"phase-02","at":"2026-11-28T01:02:04.123456789Z"}]`
+	if !strings.Contains(rec, want) {
+		t.Errorf("the record does not hold %s:\n%s", want, rec)
+	}
+	got, err := DecodeEvent([]byte(rec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Payload, payload) {
+		t.Errorf("payload %#v, want %#v", got.Payload, payload)
+	}
+	for _, c := range []struct{ name, from, to, ptr string }{
+		{"a time with an offset", "2026-11-28T01:02:03.123456789Z", "2026-11-28T10:02:03.123456789+09:00", "/payload/verificationStopped/0/at"},
+		{"a Phase listed twice", `"phaseId":"phase-02"`, `"phaseId":"phase-01"`, "/payload/verificationStopped/1/phaseId"},
+		{"a revision of 0", `"revision":2,"phaseId":"phase-01"`, `"revision":0,"phaseId":"phase-01"`, "/payload/verificationStopped/0/revision"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			bad := strings.Replace(rec, c.from, c.to, 1)
+			if bad == rec {
+				t.Fatalf("the record has no %q", c.from)
+			}
+			_, err := DecodeEvent([]byte(bad))
+			wantIs(t, err, ErrInvalidEvent)
+			if p, ok := pointerOf(err); !ok || p != c.ptr {
+				t.Errorf("JSON Pointer %q (found %v), want %s; error: %v", p, ok, c.ptr, err)
+			}
+		})
+	}
+	t.Run("a null member", func(t *testing.T) {
+		plain := mustEncode(t, sampleEvent(RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting}))
+		bad := strings.Replace(plain, "}}", `,"verificationStopped":null}}`, 1)
+		if bad == plain {
+			t.Fatal("the record does not end with the payload")
+		}
+		if _, err := DecodeEvent([]byte(bad)); err == nil {
+			t.Error("a null verificationStopped was accepted")
+		}
+	})
+}
+
 func TestPayloadRulesAcceptEdgeCases(t *testing.T) {
 	ref := sampleRef(t, PlanPath(1))
 	diamond := []PhaseDefinition{
@@ -942,6 +1013,14 @@ func TestPayloadRulesAcceptEdgeCases(t *testing.T) {
 		return sampleRef(t, CheckEvidencePath(SetupDir(worktree, 1, name)))
 	}
 	sha256Commit := CommitID(strings.Repeat("ab", 32))
+	stopTime := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+	manyStops := func(n int) []VerificationStop {
+		out := make([]VerificationStop, n)
+		for i := range out {
+			out[i] = VerificationStop{Revision: 1, PhaseID: PhaseID("q" + strconv.Itoa(i)), At: stopTime}
+		}
+		return out
+	}
 	valid := []Payload{
 		// The M1b members at their limits and in their other legal forms.
 		RunPrepared{BaseCommit: sampleBase, Evidence: []ArtifactRef{}},
@@ -961,6 +1040,14 @@ func TestPayloadRulesAcceptEdgeCases(t *testing.T) {
 			Evidence: []ArtifactRef{sampleRef(t, ScopeReportPath(sampleAttempt, 1)), candidateSetup("deps"), candidate("unit-tests")}},
 		PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseChecksFailed, Evidence: []ArtifactRef{candidateSetup("deps")}},
 		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting, Evidence: []ArtifactRef{candidateSetup("deps")}},
+		// A suspension that ends the verification of Phases earlier: one entry for each Phase,
+		// the same Phase in two revisions, up to 256 entries, and an empty list is the same as none.
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonMissingEnvironment, ResumeState: RunStateExecuting,
+			VerificationStopped: []VerificationStop{{Revision: 1, PhaseID: samplePhase, At: stopTime}}},
+		RunSuspended{To: RunStateRecoveryRequired, Reason: SuspendReasonUnknownOutcome, ResumeState: RunStateExecuting, Evidence: []ArtifactRef{candidateSetup("deps")},
+			VerificationStopped: []VerificationStop{{Revision: 1, PhaseID: samplePhase, At: stopTime}, {Revision: 2, PhaseID: samplePhase, At: stopTime}, {Revision: 1, PhaseID: samplePhase2, At: stopTime}}},
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonNoProgress, ResumeState: RunStateExecuting, VerificationStopped: manyStops(256)},
+		RunSuspended{To: RunStateBlocked, Reason: SuspendReasonNoProgress, ResumeState: RunStateExecuting, VerificationStopped: []VerificationStop{}},
 		// An Attempt refers to the setup evidence of its worktree: up to 256 records, in
 		// any worktree, and an empty list is the same as none.
 		AttemptScheduled{AttemptID: sampleAttempt, Role: RoleImplementer, Revision: 1, PhaseID: samplePhase, BaseCommit: sampleBase, Binding: sampleBinding(t),
@@ -1057,7 +1144,7 @@ func TestM1bPayloadMembers(t *testing.T) {
 		payload Payload
 		absent  []string
 	}{
-		{"RunSuspended", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonLimitReached, ResumeState: RunStateExecuting}, []string{"evidence", "detail", "requestId"}},
+		{"RunSuspended", RunSuspended{To: RunStateBlocked, Reason: SuspendReasonLimitReached, ResumeState: RunStateExecuting}, []string{"evidence", "detail", "requestId", "verificationStopped"}},
 		{"PhaseRecovering", PhaseRecovering{Revision: 1, PhaseID: samplePhase, Cause: PhaseRecoveryCauseAttemptFailed}, []string{"evidence", "detail"}},
 		{"AttemptScheduled", AttemptScheduled{AttemptID: sampleAttempt, Role: RolePlanner, BaseCommit: sampleBase, Binding: sampleBinding(t)}, []string{"input", "sessionId", "evidence"}},
 	} {

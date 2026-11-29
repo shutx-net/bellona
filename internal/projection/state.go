@@ -127,8 +127,10 @@ type IntegrationIntent struct {
 
 // VerificationInterval is a stretch of time in which the Run verified a Phase
 // (from PhaseVerificationStarted to the event that moves the Phase out of
-// Verifying, or to the RunSuspended or RunCancelled event that ends the charge:
-// RunResumed opens a new interval for a Phase that is still Verifying) or the
+// Verifying, or to the RunSuspended or RunCancelled event that ends the charge, or
+// to the earlier time that RunSuspended.VerificationStopped gives for a Phase whose
+// verification job ended without a verdict: RunResumed opens a new interval for a
+// Phase that is still Verifying) or the
 // whole Run (from FinalVerificationStarted to the event that leaves
 // FinalVerification). An interval without a Phase is the final verification. An
 // interval that is not closed has no End.

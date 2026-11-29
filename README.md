@@ -266,7 +266,15 @@ run `git worktree prune` in the repository. Claude Code keeps its own session da
   processes do run concurrently when the limit allows it; that is what the acceptance test of M1b shows.
 - **Untracked files that setup creates must be ignored.** A file that a `workspace.setup` command creates in a Phase
   worktree and that Git does not ignore enters the change set of the Phase, and is outside its change scope unless the
-  scope allows it. Put such files in `.gitignore`.
+  scope allows it. Put such files in `.gitignore`. Bellona checks this when it prepares the Run: after the setup commands
+  ran in the fresh integration worktree, and before the baseline checks and any agent, it reads the status of that
+  worktree, and a setup that leaves a tracked file changed, moves HEAD or leaves a file that Git does not ignore blocks
+  the Run with `missing_environment`. The detail names the first paths. So `workspace.setup` must leave no tracked
+  change and only ignored untracked files in a fresh worktree. The base commit and the setup are frozen in the Run, so
+  what you can fix and `resume` is the environment: ignore what the setup writes in `.git/info/exclude` or in your
+  global ignore file, and the preparation runs again in a new worktree. A `.gitignore` that you commit, or a changed
+  `workspace.setup`, needs a new Run (`cancel` this one). A setup that appends to a file that the change scope covers is
+  blocked the same way, instead of failing every Phase one by one.
 - **A setup or a check must not change a tracked file.** The checks of a candidate and the final checks run in
   worktrees that must keep the commit they check. Bellona reads the status of such a worktree after the
   `workspace.setup` commands and after each check, and a tracked file that differs from the commit, or a HEAD that
@@ -293,7 +301,16 @@ run `git worktree prune` in the repository. Claude Code keeps its own session da
   hooks that the Git configuration defines (Git 2.54 and later) included, and with commit signing switched off, so no
   hook of your repository runs for its internal commits and ref updates. Clean and smudge filters, such as Git LFS,
   still run when a worktree is checked out and when a change set is snapshotted, because the checkout and the snapshot
-  would differ from what your own Git records without them.
+  would differ from what your own Git records without them. One gap remains on Git 2.54 only: a configuration-based
+  hook that only a conditional include defines (`includeIf "gitdir:..."`, for the Git directory of a linked worktree)
+  can still run while `git worktree add` creates a worktree. Use Git 2.55 or later, which switches hooks off by event.
+- **Replace refs are ignored and a repository with a grafts file is refused.** An agent works in a worktree of your
+  repository and can write to its shared Git directory, so it can add replace refs (`git replace`) and a grafts file
+  (`.git/info/grafts`), which make Git report other parents than the real ones. Bellona never reads replace refs
+  (`GIT_NO_REPLACE_OBJECTS=1` for every Git command), so the scope check sees the commits as they are. Git reads a grafts
+  file whatever the replace settings are, so `run` refuses a repository that has one, naming the file, and a grafts
+  file that appears while a Run is working blocks the Run with `missing_environment` before anything is snapshotted or
+  integrated. Remove the file (Bellona never deletes it) and `resume`.
 
 ## Development
 

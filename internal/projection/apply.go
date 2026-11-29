@@ -95,7 +95,10 @@ func invalid(format string, args ...any) error {
 // RunResumed opens a new one for every Phase that is still Verifying when the Run
 // is no longer suspended. RunCancelled closes them too. So a Phase has an open
 // interval if and only if it is Verifying and the Run is neither suspended nor
-// cancelled.
+// cancelled. A RunSuspended can end the interval of a Phase before its own time: its
+// verificationStopped member names the Phases whose verification job ended earlier
+// without a verdict, and the interval of each closes at the time that the member gives,
+// which lies between the start of the interval and the time of the event.
 //
 // Apply reads no clock: every timestamp of the new state is e.Time.
 func Apply(s State, e domain.Event) (State, error) {
@@ -575,6 +578,9 @@ func (s *State) runSuspended(e domain.Event, p domain.RunSuspended) error {
 	if p.ResumeState != from {
 		return invalid("the resume state %s is not the state %s that the Run leaves", p.ResumeState, from)
 	}
+	if err := s.stopVerifications(p.VerificationStopped, e.Time); err != nil {
+		return err
+	}
 	s.closePhaseVerifications(e.Time)
 	s.Run.Suspensions = append(s.Run.Suspensions, Suspension{
 		State:       p.To,
@@ -695,6 +701,49 @@ func (s *State) openVerification(revision int, id domain.PhaseID, at time.Time) 
 	s.Verifications = append(s.Verifications, VerificationInterval{Revision: revision, PhaseID: id, Start: at})
 }
 
+// stopVerifications ends the verification intervals that RunSuspended.VerificationStopped
+// names, each at the time that its entry gives instead of the time of the event: the job that
+// verified the Phase ended then, and the suspension had to wait for other Attempts. Every
+// entry must name a Phase of the current Plan Revision that is Verifying and has an open
+// interval, and its time must not lie before the start of that interval or after the time of
+// the event; an entry that breaks the rule makes the event invalid, since a journal that says
+// so describes no verification that happened. The other intervals are closed by
+// closePhaseVerifications.
+func (s *State) stopVerifications(stops []domain.VerificationStop, eventTime time.Time) error {
+	for _, stop := range stops {
+		ph, err := s.lookupPhase(stop.Revision, stop.PhaseID, true)
+		if err != nil {
+			return err
+		}
+		if ph.State != domain.PhaseStateVerifying {
+			return invalid("the verification of phase %s was stopped, but the Phase is %s", ph.ID, ph.State)
+		}
+		v := s.openInterval(stop.Revision, stop.PhaseID)
+		switch {
+		case v == nil:
+			return invalid("the verification of phase %s was stopped, but it has no open interval", ph.ID)
+		case stop.At.Before(v.Start):
+			return invalid("the verification of phase %s stopped at %s, before its interval started at %s",
+				ph.ID, stop.At.Format(time.RFC3339Nano), v.Start.Format(time.RFC3339Nano))
+		case stop.At.After(eventTime):
+			return invalid("the verification of phase %s stopped at %s, after the event at %s",
+				ph.ID, stop.At.Format(time.RFC3339Nano), eventTime.Format(time.RFC3339Nano))
+		}
+		v.End = stop.At
+	}
+	return nil
+}
+
+// openInterval returns the open verification interval of the Phase, or nil.
+func (s *State) openInterval(revision int, id domain.PhaseID) *VerificationInterval {
+	for i := len(s.Verifications) - 1; i >= 0; i-- {
+		if v := &s.Verifications[i]; v.Revision == revision && v.PhaseID == id && v.End.IsZero() {
+			return v
+		}
+	}
+	return nil
+}
+
 // closePhaseVerifications ends the open verification interval of every Phase, at
 // the time of the event that suspends or cancels the Run: a Phase that is still
 // Verifying is not charged while no process runs for it (SPEC §11.2). The
@@ -724,12 +773,8 @@ func (s *State) reopenPhaseVerifications(at time.Time) {
 // Run when the Phase is empty. A Phase or Run can leave the state only after it
 // entered it, so an open interval exists; one that is missing is ignored.
 func (s *State) closeVerification(revision int, id domain.PhaseID, at time.Time) {
-	for i := len(s.Verifications) - 1; i >= 0; i-- {
-		v := &s.Verifications[i]
-		if v.Revision == revision && v.PhaseID == id && v.End.IsZero() {
-			v.End = at
-			return
-		}
+	if v := s.openInterval(revision, id); v != nil {
+		v.End = at
 	}
 }
 

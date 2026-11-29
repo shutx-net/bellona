@@ -105,10 +105,22 @@ import (
 // bound RunPrepared would be refused by its own validation, and the driver would prepare
 // again in a new round at every Execute.
 //
+// The integration worktree must be what a fresh worktree is after the setup (SPEC §13):
+// the base commit with ignored byproducts only. When the commands of workspace.setup have all
+// passed, and before the first baseline check, the job reads the status of the worktree. A
+// tracked file that the setup changed, a HEAD that it moved, or a file that it left and that Git
+// does not ignore (the job's Status reports it as added) ends the preparation: the Run is
+// blocked with missing_environment, which names the first paths, before any check runs and
+// before any agent exists. Such a setup would otherwise put its files into the change set of
+// every Phase worktree (where they count as the Implementer's own change and fail the scope
+// check, after an agent has run), or leave a tracked file other than the commit's, or, when it
+// is not idempotent, fail the verification worktree of every candidate in turn.
+//
 // It ends in exactly one event, and in none of the three suspensions has an Attempt
 // been scheduled: RunPrepared with the evidence of the setup and of the baseline;
-// RunSuspended to Blocked with the reason missing_environment for a Git failure or
-// a setup command that did not pass, whose resume state is Created; or
+// RunSuspended to Blocked with the reason missing_environment for a Git failure, a
+// setup command that did not pass or a setup that left the worktree other than as a
+// fresh one, whose resume state is Created; or
 // RunSuspended to Blocked with the reason baseline_failed, with the evidence of
 // every check. A Run that resumes to Created is prepared again, in a new round: the
 // ref is the same (creating it is idempotent), the worktree is the smallest round
@@ -170,7 +182,13 @@ import (
 // In PlanValidation the driver reads the plan candidate that PlanGenerated named,
 // through the store, decodes and validates it with the contract of the Planner, and
 // checks that every verificationRef names a command of the frozen policy
-// (resolveVerificationRefs). A valid plan is written, in its canonical form, at
+// (resolveVerificationRefs) and that the evidence of its verifications can be recorded
+// under that policy (checkEvidenceBounds): one event refers to the evidence of every
+// command of a verification, so a Phase whose candidate needs more than 256 references
+// (workspace.setup, the mandatory checks of the Phase and the scope report), or a final
+// verification that does (workspace.setup and the final checks of the whole plan), or
+// whose references do not fit in an event, is refused here, before an Implementer runs
+// and finds out. A valid plan is written, in its canonical form, at
 // plans/rev-0001/plan.json and committed with PlanAccepted, with the Phases in plan
 // order (row run-07; the row that asks for approval, run-06, is never taken because
 // M1b requires requirePlanApproval to be false, checkAvailable). An invalid plan, or
@@ -261,6 +279,9 @@ import (
 // Phase worktree did not pass or the Phase's launch cannot happen (the loop remembers
 // that in memory only: a resumed Run tries again in a new round). The Phases that run are not interrupted, and a suspension is committed
 // only when no worker and no job runs (a suspended Run has no agent process, SPEC §6.3).
+// A Phase whose verification job ended without a verdict stays Verifying until then, and
+// is not charged for the wait: the suspension names it and the time at which the job ended
+// (noteVerificationStopped, withVerificationStops).
 // The precedence when the driver goes idle is: unknown_outcome (RecoveryRequired),
 // missing_environment (Blocked, resume Executing, with the evidence of the setup), the
 // Run time limit (limit_reached, the existing checkRunTime), and no_progress (Blocked, row
@@ -551,12 +572,27 @@ type prepareJob struct {
 // evidence of the round names it as its workspace. gitErr is the Git failure that
 // ended the job before any command ran, if there was one. setup and checks hold the
 // commands that ran, in order: the setup stops at the first command that does not
-// pass, and no check runs unless every setup command passed.
+// pass, and no check runs unless every setup command passed. residue is set when the
+// setup, which passed, left the worktree other than as a fresh one (setupResidue); no check
+// runs then either.
 type prepareOutcome struct {
 	worktree      string
 	gitErr        error
 	tree          string
 	setup, checks []commandRun
+	residue       *setupResidue
+}
+
+// setupResidue says what the workspace setup left in the integration worktree that a fresh
+// worktree does not have: tracked paths that differ from the base commit (modified, deleted
+// or type-changed), new paths that Git does not ignore (untracked, or added to the index),
+// and a HEAD that is not the base commit. tracked and added are the first paths of each kind,
+// sorted, within the budget of maxNamedPaths for both; the totals count every path; moved is
+// the commit that HEAD names when it is not the base commit.
+type setupResidue struct {
+	tracked, added           []string
+	trackedTotal, addedTotal int
+	moved                    string
 }
 
 // prepare starts the preparation of a Run in Created, unless the lane is busy.
@@ -698,10 +734,81 @@ func runPrepare(ctx context.Context, p prepareJob) prepareOutcome {
 			return out
 		}
 	}
+	if len(p.setup) > 0 {
+		// A setup must leave the worktree as a fresh one: nothing but ignored byproducts.
+		if out.residue, out.gitErr = p.residue(ctx); out.gitErr != nil || out.residue != nil {
+			return out
+		}
+	}
 	for _, c := range p.checks {
 		out.checks = append(out.checks, runCommand(ctx, c))
 	}
 	return out
+}
+
+// residue says what the setup left in the integration worktree that a fresh worktree does not
+// have, nil when it holds the base commit with nothing but ignored files. It reads the status
+// of the worktree without changing it. A status that cannot be read is an error: the job
+// cannot say that the worktree is fresh.
+func (p prepareJob) residue(ctx context.Context) (*setupResidue, error) {
+	st, err := p.git.Status(ctx, p.worktree)
+	if err != nil {
+		return nil, fmt.Errorf("inspect the integration worktree %s after the workspace setup: %w", p.worktree, err)
+	}
+	var tracked, added []string
+	for _, c := range st.Changes {
+		if c.Status == workspace.Added {
+			added = append(added, c.Path)
+		} else {
+			tracked = append(tracked, c.Path)
+		}
+	}
+	if len(tracked) == 0 && len(added) == 0 && st.Head == p.base {
+		return nil, nil
+	}
+	r := &setupResidue{
+		trackedTotal: len(tracked), tracked: slices.Clone(tracked[:min(len(tracked), maxNamedPaths)]),
+		addedTotal: len(added),
+	}
+	r.added = slices.Clone(added[:min(len(added), maxNamedPaths-len(r.tracked))])
+	if st.Head != p.base {
+		r.moved = st.Head
+	}
+	return r, nil
+}
+
+// describe says what the setup left, for the detail of the suspension: what a fresh worktree
+// is, then the paths. The paths come last, so that a detail that is cut short loses paths and
+// not the rule.
+func (r setupResidue) describe(worktree string) string {
+	quote := func(paths []string, total int) string {
+		if len(paths) == 0 {
+			return "none named"
+		}
+		quoted := make([]string, len(paths))
+		for i, p := range paths {
+			quoted[i] = fmt.Sprintf("%q", p)
+		}
+		text := strings.Join(quoted, ", ")
+		if more := total - len(paths); more > 0 {
+			text += fmt.Sprintf(" and %d more", more)
+		}
+		return text
+	}
+	var what []string
+	if r.trackedTotal > 0 {
+		what = append(what, fmt.Sprintf("changed tracked files (%d): %s", r.trackedTotal, quote(r.tracked, r.trackedTotal)))
+	}
+	if r.addedTotal > 0 {
+		what = append(what, fmt.Sprintf("left new files that Git does not ignore (%d): %s", r.addedTotal, quote(r.added, r.addedTotal)))
+	}
+	if r.moved != "" {
+		what = append(what, "moved HEAD to "+r.moved)
+	}
+	return "the workspace setup must leave the integration worktree " + worktree + " as it found it, the base commit with ignored files only " +
+		"(the base commit and the setup are frozen: ignore what it writes in .git/info/exclude or the global ignore file and resume, " +
+		"or cancel the Run, fix the setup or .gitignore and start a new one); it " +
+		strings.Join(what, "; ")
 }
 
 // newJobCommand builds the command that a job runs: the spec for the command with
@@ -778,6 +885,8 @@ func (l *loop) finishPrepare(out prepareOutcome) {
 		suspend(domain.SuspendReasonMissingEnvironment, "the evidence of the preparation cannot be recorded: "+strings.Join(unrecorded, "; "))
 	case len(failedSetup) > 0:
 		suspend(domain.SuspendReasonMissingEnvironment, "workspace setup failed in the integration worktree: "+strings.Join(failedSetup, "; "))
+	case out.residue != nil:
+		suspend(domain.SuspendReasonMissingEnvironment, out.residue.describe(worktree))
 	case len(failedChecks) > 0:
 		suspend(domain.SuspendReasonBaselineFailed, "the baseline checks failed on the base commit: "+strings.Join(failedChecks, "; "))
 	default:
@@ -889,9 +998,88 @@ func (l *loop) keepEvidence(files []newFile) {
 	}
 }
 
-// pruneKept forgets the kept records that the state registers now: an event that refers
-// to them was committed. The loop calls it after every commit that adopts a state.
+// noteVerificationStopped remembers that the verification job of the Phase ended now
+// without a verdict: its setup failed or drifted, Git failed, or the job could not start.
+// The Phase stays Verifying, and the suspension that stops the dispatch waits for the
+// Attempts that run. The suspension names the Phase and this time (withVerificationStops),
+// so that the Phase is not charged for the wait. The first time of a Phase is kept. The
+// clock is read before anything else is logged or decided, so that nothing a test or
+// the loop does after the end of the job moves it.
+func (l *loop) noteVerificationStopped(revision int, id domain.PhaseID) {
+	at := l.eng.clock().UTC().Round(0)
+	if slices.ContainsFunc(l.sched.stopped, func(s stoppedVerification) bool { return s.revision == revision && s.phase == id }) {
+		return
+	}
+	l.sched.stopped = append(l.sched.stopped, stoppedVerification{revision: revision, phase: id, at: at})
+}
+
+// openVerificationStart returns the start of the open verification interval of the Phase,
+// and false when the Phase is not Verifying or has no open interval (the Run is suspended
+// or cancelled).
+func (l *loop) openVerificationStart(revision int, id domain.PhaseID) (time.Time, bool) {
+	if ph, ok := l.state.Phase(revision, id); !ok || ph.State != domain.PhaseStateVerifying {
+		return time.Time{}, false
+	}
+	for i := len(l.state.Verifications) - 1; i >= 0; i-- {
+		if v := l.state.Verifications[i]; v.Revision == revision && v.PhaseID == id && v.End.IsZero() {
+			return v.Start, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// withVerificationStops returns the suspension p with the verificationStopped member set
+// for the Phases whose verification job ended without a verdict and that are still
+// Verifying with an open interval. The time of an entry is the end of the job, moved into
+// the range that the reducer accepts: not before the start of the interval and not after
+// now, which the event time (read later by the commit) does not precede. A clock that
+// stepped back must never make the reducer refuse the suspension, so an entry whose range
+// is empty is left out, and so is the whole member if it does not fit in the event, with
+// a warning: the interval is then closed at the time of the event, as before.
+func (l *loop) withVerificationStops(p domain.RunSuspended) domain.RunSuspended {
+	if len(l.sched.stopped) == 0 {
+		return p
+	}
+	now := l.eng.clock().UTC().Round(0)
+	var stops []domain.VerificationStop
+	for _, s := range l.sched.stopped {
+		start, open := l.openVerificationStart(s.revision, s.phase)
+		if !open || now.Before(start) {
+			continue
+		}
+		at := s.at
+		if at.Before(start) {
+			at = start
+		}
+		if at.After(now) {
+			at = now
+		}
+		stops = append(stops, domain.VerificationStop{Revision: s.revision, PhaseID: s.phase, At: at})
+	}
+	if len(stops) == 0 {
+		return p
+	}
+	trial := p
+	trial.VerificationStopped = stops
+	if err := l.encodes(trial); err != nil {
+		l.eng.logger.Warn("the end of the verification of a Phase is not recorded in the suspension", "run", l.id, "error", oneLine(err))
+		return p
+	}
+	return trial
+}
+
+// pruneKept forgets what the state makes obsolete after a commit: the kept records that it
+// registers now (an event that refers to them was committed), and the Phases whose
+// verification job ended without a verdict and that have no open verification interval any
+// more (the suspension closed it, or the Phase moved on). The loop calls it after every
+// commit that adopts a state.
 func (l *loop) pruneKept() {
+	if len(l.sched.stopped) > 0 {
+		l.sched.stopped = slices.DeleteFunc(l.sched.stopped, func(s stoppedVerification) bool {
+			_, open := l.openVerificationStart(s.revision, s.phase)
+			return !open
+		})
+	}
 	if len(l.sched.kept) == 0 {
 		return
 	}
@@ -902,13 +1090,16 @@ func (l *loop) pruneKept() {
 	l.sched.kept = slices.DeleteFunc(l.sched.kept, func(f newFile) bool { return registered[f.Path] })
 }
 
-// attachKept returns the suspension p and its files with the kept evidence records added,
-// oldest first, as many as the event holds: at most maxEventEvidence references in all,
-// and a record that stays within domain.MaxEventSize, so that the evidence that was kept
-// never makes the commit of the suspension fail. What does not fit stays kept (and is
-// dropped when newer records push it out); its logs remain on disk. The commit of the
-// suspension removes what it registered (pruneKept).
+// attachKept returns the suspension p and its files with what the driver kept for the
+// suspension added: the Phases whose verification job ended without a verdict
+// (withVerificationStops), and the kept evidence records, oldest first, as many as the event
+// holds: at most maxEventEvidence references in all, and a record that stays within
+// domain.MaxEventSize, so that the evidence that was kept never makes the commit of the
+// suspension fail. What does not fit stays kept (and is dropped when newer records push it
+// out); its logs remain on disk. The commit of the suspension removes what it registered
+// (pruneKept).
 func (l *loop) attachKept(p domain.RunSuspended, files []newFile) (domain.RunSuspended, []newFile) {
+	p = l.withVerificationStops(p) // first, so that the size of the kept evidence is fitted around it
 	if len(l.sched.kept) == 0 {
 		return p, files
 	}
@@ -1169,7 +1360,65 @@ func (l *loop) checkPlan(data []byte) (artifact.Plan, []byte, error) {
 	if err := resolveVerificationRefs(plan, l.policy.Commands); err != nil {
 		return artifact.Plan{}, nil, err
 	}
+	if err := l.checkEvidenceBounds(plan); err != nil {
+		return artifact.Plan{}, nil, err
+	}
 	return plan, canonical, nil
+}
+
+// checkEvidenceBounds refuses a plan whose verification could never record its evidence under
+// the frozen policy: one event refers to the evidence of every command of a verification, and
+// holds at most maxEventEvidence references and domain.MaxEventSize bytes. A Phase whose candidate
+// verification needs more (workspace.setup, the mandatory checks of the Phase and the scope
+// report: checkCandidateEvidenceFits), or a final verification that does (workspace.setup and
+// the final checks of the whole plan: checkFinalEvidenceFits), would otherwise run its Implementer
+// and then stay in Verifying, blocked on every resume. The error names the Phase, or the final
+// verification, and the counts; the first that does not fit is reported. The policy and the plan
+// are the only inputs, so a resume without a change is refused again: only the user can change
+// either (resume state PlanValidation).
+func (l *loop) checkEvidenceBounds(plan artifact.Plan) error {
+	revision := l.state.Run.PlanRevision + 1
+	setup := l.policy.Workspace.Setup
+	for _, ph := range plan.Phases {
+		if err := l.checkCandidateEvidenceFits(revision, ph.ID, setup, mandatoryChecks(l.policy, ph)); err != nil {
+			return fmt.Errorf("the candidate verification of phase %s could not record its evidence: %w", ph.ID, err)
+		}
+	}
+	if err := l.checkFinalEvidenceFits(setup, finalChecks(l.policy, plan)); err != nil {
+		return fmt.Errorf("the final verification could not record its evidence: %w", err)
+	}
+	return nil
+}
+
+// checkFinalEvidenceFits says why the evidence of the final verification cannot be recorded,
+// or nil: the workspace setup commands and the final checks are referred to by RunCompleted or
+// by the RunSuspended that ends a failed verification, each of which holds at most
+// maxEventEvidence references and domain.MaxEventSize bytes (checkEvidenceFits, with the longest
+// names, the highest run number and the longest detail). startFinal keeps the count bound that
+// it has always had; this check adds the size and runs before the Run is Executing.
+func (l *loop) checkFinalEvidenceFits(setup, names []string) error {
+	if len(setup)+len(names) > maxEventEvidence {
+		return fmt.Errorf("it has %d final checks and %d workspace setup commands, and an event holds at most %d references to evidence",
+			len(names), len(setup), maxEventEvidence)
+	}
+	dirs := make([]string, 0, len(setup)+len(names))
+	for _, name := range setup {
+		dirs = append(dirs, domain.SetupDir(domain.FinalWorktree, maxCheckRun, name))
+	}
+	for _, name := range names {
+		dirs = append(dirs, domain.FinalCheckDir(maxCheckRun, name))
+	}
+	return l.checkEvidenceFits(dirs,
+		func(refs []domain.ArtifactRef) domain.Payload {
+			return domain.RunCompleted{IntegrationCommit: domain.CommitID(worstObject), Evidence: refs}
+		},
+		func(refs []domain.ArtifactRef) domain.Payload {
+			return domain.RunSuspended{
+				To: domain.RunStateBlocked, Reason: domain.SuspendReasonNeedsUser, ResumeState: domain.RunStateFinalVerification,
+				Detail: strings.Repeat("x", domain.MaxTextBytes), Evidence: refs,
+			}
+		},
+	)
 }
 
 // ---------------------------------------------------------------------------
@@ -1203,6 +1452,30 @@ type scheduling struct {
 	// then they are not written: a file that no event refers to is no artifact (SPEC
 	// §12.2). A commit that registers one removes it (pruneKept).
 	kept []newFile
+	// stopped holds the Phases whose verification job ended without a verdict, in the order
+	// in which they ended, with the time of the end (noteVerificationStopped). The Phase stays
+	// Verifying and the Run is suspended only when no Attempt runs, which can be long after
+	// the job ended; the next RunSuspended that the driver commits names these Phases in its
+	// verificationStopped member, so that the projection ends their verification intervals at
+	// the end of the job (withVerificationStops). A commit that leaves a Phase without an open
+	// interval removes its entry (pruneKept). A crash or a Close loses them: the interval of
+	// the Phase stays open and is charged at most the Turn timeout (SPEC §11.2).
+	stopped []stoppedVerification
+	// judged holds the Implementer Attempts whose finished result settleFinished has read
+	// and found acceptable for verification (the output decodes, the binding describes the
+	// Attempt, the status is implemented). A Phase whose verification cannot start yet waits
+	// in Running with such an Attempt, and the step that finds it there again does not read
+	// the output, the binding and the input again. An entry lives as long as the handle: a
+	// Run that is opened again judges the Attempt anew.
+	judged map[domain.AttemptID]bool
+}
+
+// stoppedVerification is a verification job that ended without a verdict: the Phase it
+// worked for and the time at which it ended.
+type stoppedVerification struct {
+	revision int
+	phase    domain.PhaseID
+	at       time.Time
 }
 
 // dispatching is the Phase that the dispatch job prepares and everything that the
@@ -1495,6 +1768,11 @@ func (l *loop) settleImplementer(revision int, ph projection.Phase, a projection
 // runs, not the wait for the command lane). The agent's report decides nothing about
 // acceptance: the verification that follows looks at the worktree (invariant 3).
 //
+// A Phase that waits is looked at again at every step, so the verdict "implemented, binding
+// matches" is remembered for the Attempt (scheduling.judged) and the files are not read again
+// until the handle is closed; the verification that starts reads them once more, through the
+// store (startVerify), so a file that changed meanwhile is found before it is used.
+//
 // The verification can start when the command lane is free, dispatch is not stopped, and
 // no other Phase of the revision is Verifying. The loop starts the job in the same advance
 // (stepVerify), so PhaseVerificationStarted, which opens the Phase's verification interval,
@@ -1506,35 +1784,44 @@ func (l *loop) settleFinished(revision int, ph projection.Phase, a projection.At
 			Detail: shorten(fmt.Sprintf("the result of the Implementer Attempt %s cannot be accepted: %s", a.ID, why), domain.MaxTextBytes),
 		})
 	}
-	raw, err := l.store.ReadArtifact(a.Output)
-	if err != nil {
-		_ = l.fail(fmt.Sprintf("read the output of the Implementer Attempt %s", a.ID), err)
-		return false
-	}
-	for _, ref := range []domain.ArtifactRef{a.Binding, a.Input} {
-		if ref.IsZero() {
-			continue // checkAttemptBinding says what a missing reference means
-		}
-		if _, err := l.store.ReadArtifact(ref); err != nil {
-			_ = l.fail(fmt.Sprintf("read %s of the Implementer Attempt %s", ref.Path, a.ID), err)
+	if !l.sched.judged[a.ID] {
+		raw, err := l.store.ReadArtifact(a.Output)
+		if err != nil {
+			_ = l.fail(fmt.Sprintf("read the output of the Implementer Attempt %s", a.ID), err)
 			return false
 		}
-	}
-	result, err := artifact.DecodeImplementationResult(raw)
-	if err != nil {
-		return invalid("its output does not decode: " + oneLine(err))
-	}
-	if _, err := l.checkAttemptBinding(revision, ph, a); err != nil {
-		return invalid(oneLine(err))
-	}
-	if result.Status != artifact.StatusImplemented {
-		text := fmt.Sprintf("the Implementer Attempt %s reported %s: %s", a.ID, result.Status, oneLineText(result.Summary))
-		if len(result.Issues) > 0 {
-			text += " (issues: " + oneLineText(strings.Join(result.Issues, "; ")) + ")"
+		for _, ref := range []domain.ArtifactRef{a.Binding, a.Input} {
+			if ref.IsZero() {
+				continue // checkAttemptBinding says what a missing reference means
+			}
+			if _, err := l.store.ReadArtifact(ref); err != nil {
+				_ = l.fail(fmt.Sprintf("read %s of the Implementer Attempt %s", ref.Path, a.ID), err)
+				return false
+			}
 		}
-		return l.driverCommit(domain.PhaseRecovering{
-			Revision: revision, PhaseID: ph.ID, Cause: domain.PhaseRecoveryCauseStatusReported, Detail: shorten(text, domain.MaxTextBytes),
-		})
+		result, err := artifact.DecodeImplementationResult(raw)
+		if err != nil {
+			return invalid("its output does not decode: " + oneLine(err))
+		}
+		if _, err := l.checkAttemptBinding(revision, ph, a); err != nil {
+			return invalid(oneLine(err))
+		}
+		if result.Status != artifact.StatusImplemented {
+			text := fmt.Sprintf("the Implementer Attempt %s reported %s: %s", a.ID, result.Status, oneLineText(result.Summary))
+			if len(result.Issues) > 0 {
+				text += " (issues: " + oneLineText(strings.Join(result.Issues, "; ")) + ")"
+			}
+			return l.driverCommit(domain.PhaseRecovering{
+				Revision: revision, PhaseID: ph.ID, Cause: domain.PhaseRecoveryCauseStatusReported, Detail: shorten(text, domain.MaxTextBytes),
+			})
+		}
+		// The verdict is implemented, with a binding that matches. A Phase that cannot start its
+		// verification yet waits in Running and is looked at again at every step: it is not read
+		// again until the handle is closed.
+		if l.sched.judged == nil {
+			l.sched.judged = make(map[domain.AttemptID]bool)
+		}
+		l.sched.judged[a.ID] = true
 	}
 	rev, ok := l.state.CurrentRevision()
 	if !ok || l.job != nil || l.dispatchStopped(rev) ||

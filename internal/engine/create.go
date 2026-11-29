@@ -80,9 +80,12 @@ type CreateParams struct {
 // written: that the engine has a workspace manager (ErrNoRepository); that the
 // configuration asks for nothing that M1b cannot honour (checkAvailable, one error
 // for all offending settings that matches ErrNotAvailable); that the directory is
-// inside a Git repository with a commit (workspace.Inspect, ErrNoRepository); and
-// that the working tree is clean when workspace.requireCleanRepository is true
-// (ErrDirtyRepository, R-WS-01: untracked files that Git ignores do not count).
+// inside a Git repository with a commit (workspace.Inspect, ErrNoRepository); that
+// the repository has no grafts file (workspace.CheckGrafts, an error that matches
+// workspace.ErrGrafts and names the file: Git lets .git/info/grafts rewrite the history that
+// the scope check and the integration judge); and that the working tree is clean when
+// workspace.requireCleanRepository is true (ErrDirtyRepository, R-WS-01: untracked files that
+// Git ignores do not count).
 // After the Run ID is drawn it resolves the workspace root, which is
 // <workspace.root>/<run-id> when the configuration sets a root and the worktrees/
 // directory of the Run otherwise, and refuses a root that is the repository's top
@@ -408,8 +411,10 @@ func (e *Engine) inspectDirectory(ctx context.Context, dir string) (workspace.Re
 // engine has a workspace manager; the configuration can be honoured
 // (checkAvailable); the directory is inside a Git repository that has a commit;
 // the project root that the caller claims is the top level of that repository;
-// the working tree is clean when the configuration requires it. It changes
-// nothing: the inspection runs Git without optional locks.
+// the repository has no grafts file (workspace.ErrGrafts, which the workspace
+// operations that judge history refuse too); the working tree is clean when the
+// configuration requires it. It changes nothing: the inspection runs Git without
+// optional locks.
 func (e *Engine) inspectRepository(ctx context.Context, p CreateParams) (workspace.Repository, error) {
 	if e.git == nil {
 		return workspace.Repository{}, fmt.Errorf("%w: the engine has no Git (Options.GitPath is empty), so it cannot work on %q", ErrNoRepository, p.Repository)
@@ -424,6 +429,12 @@ func (e *Engine) inspectRepository(ctx context.Context, p CreateParams) (workspa
 	if p.ProjectRoot != "" && filepath.Clean(p.ProjectRoot) != repo.Root {
 		return workspace.Repository{}, fmt.Errorf("%w: the configuration was read from %q, but Git reports %q as the top level of the repository that contains %q; use the top level that Git reports (RepositoryRoot), so that the Run is frozen under the configuration of its own repository",
 			ErrProjectRootMismatch, p.ProjectRoot, repo.Root, p.Repository)
+	}
+	if err := e.git.CheckGrafts(ctx, repo.Root); err != nil {
+		if errors.Is(err, workspace.ErrGrafts) {
+			return workspace.Repository{}, fmt.Errorf("engine: the repository %q cannot be used for a Run (remove the grafts file, or use a repository without one): %w", repo.Root, err)
+		}
+		return workspace.Repository{}, fmt.Errorf("engine: check the repository %q for a grafts file: %w", repo.Root, err)
 	}
 	if clean := p.Config.Workspace.RequireCleanRepository; repo.Dirty && (clean == nil || *clean) {
 		return workspace.Repository{}, fmt.Errorf("%w: %s has uncommitted changes or untracked files that Git does not ignore; commit, stash or remove them, or set workspace.requireCleanRepository to false (SPEC §13, R-WS-01)",

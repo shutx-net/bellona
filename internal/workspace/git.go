@@ -330,7 +330,9 @@ func (g *Git) CreateRef(ctx context.Context, repo, ref, commit string) error {
 // UpdateRef moves ref from oldCommit to newCommit as a compare-and-swap: it
 // fails with ErrRefMoved, and leaves the ref as it is, when the ref is not at
 // oldCommit. ref must be a Bellona ref. Whether the move is a fast-forward is
-// the caller's business (R-INT-10).
+// the caller's business (R-INT-10); it fails with ErrGrafts, before it touches
+// the ref, in a repository that has a grafts file, because the caller's answer
+// about the ancestry cannot be trusted there.
 func (g *Git) UpdateRef(ctx context.Context, repo, ref, newCommit, oldCommit string) error {
 	if err := checkBellonaRef(ref); err != nil {
 		return err
@@ -339,6 +341,9 @@ func (g *Git) UpdateRef(ctx context.Context, repo, ref, newCommit, oldCommit str
 		return err
 	}
 	if err := checkObject("old commit", oldCommit); err != nil {
+		return err
+	}
+	if err := g.CheckGrafts(ctx, repo); err != nil {
 		return err
 	}
 	if err := g.requireCommit(ctx, repo, newCommit); err != nil {
@@ -358,8 +363,43 @@ func (g *Git) UpdateRef(ctx context.Context, repo, ref, newCommit, oldCommit str
 	return err
 }
 
+// graftsPath is the file that Git reads grafts from, relative to the common Git
+// directory.
+const graftsPath = "info/grafts"
+
+// CheckGrafts fails with ErrGrafts when the repository that contains dir (the
+// top level of the repository or of one of its worktrees) has a grafts file: Git
+// reads it whatever the replace settings are (GIT_NO_REPLACE_OBJECTS does not
+// switch it off) and lets it give any commit other parents, so the ancestry and
+// the commits of a range would not be the ones that the repository holds. The
+// file is the one that rev-parse --git-path gives for info/grafts, in the common
+// Git directory that every worktree shares; any entry at that path counts, an
+// empty file included, so that the answer does not depend on what Git makes of
+// its content. Every operation that judges history calls it first; the engine
+// also calls it when it creates a Run. The check and the command that follows it
+// are two processes, so a file that appears between them is seen by the next
+// operation, as for the configured hooks.
+func (g *Git) CheckGrafts(ctx context.Context, dir string) error {
+	path, err := g.text(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-path", graftsPath)
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("workspace: git rev-parse printed %q for the grafts file, which is not an absolute path", path)
+	}
+	switch _, err := os.Lstat(path); {
+	case err == nil:
+		return fmt.Errorf("%w: %s; Git lets it rewrite the history that Bellona judges, so it must not exist", ErrGrafts, path)
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	default:
+		return fmt.Errorf("workspace: inspect %s: %w", path, err)
+	}
+}
+
 // IsAncestor reports whether ancestor is an ancestor of descendant, or the same
-// commit.
+// commit, by the real parents of the commits: replace refs are not read, and a
+// repository that has a grafts file is an error (ErrGrafts).
 func (g *Git) IsAncestor(ctx context.Context, repo, ancestor, descendant string) (bool, error) {
 	if err := checkObject("ancestor", ancestor); err != nil {
 		return false, err
@@ -367,6 +407,15 @@ func (g *Git) IsAncestor(ctx context.Context, repo, ancestor, descendant string)
 	if err := checkObject("descendant", descendant); err != nil {
 		return false, err
 	}
+	if err := g.CheckGrafts(ctx, repo); err != nil {
+		return false, err
+	}
+	return g.isAncestor(ctx, repo, ancestor, descendant)
+}
+
+// isAncestor is IsAncestor for arguments that are checked and a repository that
+// the caller has checked for a grafts file.
+func (g *Git) isAncestor(ctx context.Context, repo, ancestor, descendant string) (bool, error) {
 	_, err := g.run(ctx, repo, nil, "merge-base", "--is-ancestor", ancestor, descendant)
 	if err == nil {
 		return true, nil
@@ -545,9 +594,13 @@ func (g *Git) checkExistingWorktree(ctx context.Context, path, resolved, common,
 // untracked files that are not ignored. It works in a private index file in the
 // worktree's Git directory (bellona-index, left in place afterwards), so the
 // worktree's own index and files are unchanged. base must be a commit of the
-// repository.
+// repository. Descends is judged by the real parents of the commits (replace refs
+// are not read), and a repository that has a grafts file is an error (ErrGrafts).
 func (g *Git) ChangeSet(ctx context.Context, worktree, base string) (ChangeSet, error) {
 	if err := checkObject("base commit", base); err != nil {
+		return ChangeSet{}, err
+	}
+	if err := g.CheckGrafts(ctx, worktree); err != nil {
 		return ChangeSet{}, err
 	}
 	head, err := g.headCommit(ctx, worktree)
@@ -556,7 +609,7 @@ func (g *Git) ChangeSet(ctx context.Context, worktree, base string) (ChangeSet, 
 	}
 	descends := head == base
 	if !descends {
-		if descends, err = g.IsAncestor(ctx, worktree, base, head); err != nil {
+		if descends, err = g.isAncestor(ctx, worktree, base, head); err != nil {
 			return ChangeSet{}, err
 		}
 	}
@@ -653,8 +706,10 @@ func (g *Git) leftGitlinks(ctx context.Context, inv invocation) ([]Change, error
 // with ref, which must be a Bellona ref that does not exist yet or that already
 // names this very commit, so a repeated call with the same change set, message
 // and time returns the same commit. The change set's HEAD must descend from its
-// base (ErrNotDescendant). worktree is a directory of the repository; the
-// objects go to the shared object store.
+// base (ErrNotDescendant), and the repository must have no grafts file
+// (ErrGrafts, checked again here because the change set may be older than the
+// file). worktree is a directory of the repository; the objects go to the shared
+// object store.
 func (g *Git) Snapshot(ctx context.Context, worktree string, cs ChangeSet, ref, message string, when time.Time) (Candidate, error) {
 	if err := checkBellonaRef(ref); err != nil {
 		return Candidate{}, err
@@ -672,6 +727,9 @@ func (g *Git) Snapshot(ctx context.Context, worktree string, cs ChangeSet, ref, 
 		return Candidate{}, errors.New("workspace: the commit message holds a NUL byte")
 	case when.Unix() < 0:
 		return Candidate{}, fmt.Errorf("workspace: the commit time %s is before 1970", when.UTC().Format(time.RFC3339))
+	}
+	if err := g.CheckGrafts(ctx, worktree); err != nil {
+		return Candidate{}, err
 	}
 	date := fmt.Sprintf("@%d +0000", when.Unix())
 	env := []string{"GIT_AUTHOR_DATE=" + date, "GIT_COMMITTER_DATE=" + date}
@@ -706,7 +764,8 @@ func (g *Git) Status(ctx context.Context, worktree string) (WorktreeStatus, erro
 // An empty range gives an empty list. head must be base or a descendant of it
 // (ErrNotDescendant), and the range may hold at most limit commits
 // (ErrTooManyCommits; a limit of 0 allows none). Both commits must be commits of
-// the repository.
+// the repository. The range is the real one: replace refs are not read, and a
+// repository that has a grafts file is an error (ErrGrafts).
 func (g *Git) CommitChanges(ctx context.Context, repo, base, head string, limit int) ([]CommitChange, error) {
 	if err := checkObject("base commit", base); err != nil {
 		return nil, err
@@ -717,12 +776,15 @@ func (g *Git) CommitChanges(ctx context.Context, repo, base, head string, limit 
 	if limit < 0 {
 		return nil, fmt.Errorf("workspace: the commit limit %d is negative", limit)
 	}
+	if err := g.CheckGrafts(ctx, repo); err != nil {
+		return nil, err
+	}
 	for _, c := range []string{base, head} {
 		if err := g.requireCommit(ctx, repo, c); err != nil {
 			return nil, err
 		}
 	}
-	descends, err := g.IsAncestor(ctx, repo, base, head)
+	descends, err := g.isAncestor(ctx, repo, base, head)
 	if err != nil {
 		return nil, err
 	}

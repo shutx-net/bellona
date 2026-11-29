@@ -807,23 +807,24 @@ func TestPrepareAgainTakesTheNextWorktreeRound(t *testing.T) {
 	}
 }
 
-// byproductCheck is a check that passes only when the file byproduct.txt of its
-// working directory has exactly one line: the setup command of the tests below
-// appends one line to it, so a worktree that two rounds shared would hold two.
-const byproductCheck = `test "$(wc -l < byproduct.txt | tr -d ' ')" -eq 1`
+// byproductCheck is a check that appends one line to byproduct.txt, which Git does not ignore,
+// and passes only when that file and setup.cache of its working directory have exactly one line
+// each: a worktree that two rounds shared would hold two.
+var byproductCheck = "echo line >> byproduct.txt; " + oneLineIn("byproduct.txt") + " && " + oneLineIn("setup.cache")
 
-// The gap that a setup command or a check can leave a byproduct that Git does not
-// ignore in the worktree: a later round must be neither blocked by it nor run over
-// it. The first round blocks with baseline_failed; the second prepares in a fresh
-// worktree, where the setup command's line is the only one, and the byproduct of
-// the first round stays as it was.
+// The gap that a setup command or a check can leave a byproduct in the worktree, one that Git
+// ignores (the setup command's) and one that it does not (the check's): a later round must be
+// neither blocked by them nor run over them. The first round blocks with baseline_failed; the
+// second prepares in a fresh worktree, where the lines of its own commands are the only ones,
+// and the byproducts of the first round stay as they were.
 func TestPrepareByproductOfAFailedBaselineCannotBlockTheNextRound(t *testing.T) {
 	fixed := filepath.Join(t.TempDir(), "environment-fixed")
 	p := preparing(t, withCommands([]string{"install"}, []string{"environment", "byproduct"}, map[string]config.Command{
-		"install":     shell("echo line >> byproduct.txt"),
+		"install":     shell(setupCache),
 		"environment": shell(fmt.Sprintf("test -e '%s'", fixed)),
 		"byproduct":   shell(byproductCheck),
 	}))
+	ignoreSetupCache(t, p.repo)
 	run := p.create(nil)
 	runDir := p.runDir(run.ID())
 	round1 := p.worktreeRound(run, domain.IntegrationWorktree, 1)
@@ -834,13 +835,15 @@ func TestPrepareByproductOfAFailedBaselineCannotBlockTheNextRound(t *testing.T) 
 	if first.Run.State != domain.RunStateBlocked || suspension(t, first).Reason != domain.SuspendReasonBaselineFailed {
 		t.Fatalf("the first round: the Run is %s with %+v", first.Run.State, first.Run.Suspensions)
 	}
-	if got := readFileOf(t, filepath.Join(round1, "byproduct.txt")); got != "line\n" {
-		t.Fatalf("the setup command left %q in the first worktree", got)
+	for _, name := range []string{"setup.cache", "byproduct.txt"} {
+		if got := readFileOf(t, filepath.Join(round1, name)); got != "line\n" {
+			t.Fatalf("the first worktree holds %q in %s", got, name)
+		}
 	}
-	// The byproduct is exactly what used to block a later round: Git does not ignore
-	// it, so the worktree is not clean.
-	if status := gitrepo.Git(t, round1, "status", "--porcelain"); !strings.Contains(status, "byproduct.txt") {
-		t.Fatalf("the first worktree is clean (%q): the byproduct does not exercise the gap", status)
+	// The byproduct of the check is exactly what used to block a later round: Git does not
+	// ignore it, so the worktree is not clean. The one of the setup command is ignored.
+	if status := gitrepo.Git(t, round1, "status", "--porcelain"); status != "?? byproduct.txt" {
+		t.Fatalf("the status of the first worktree is %q: the byproducts do not exercise the gap", status)
 	}
 	before := fileSet(t, round1)
 	evidence1 := fileSet(t, filepath.Join(runDir, domain.VerificationDir))
@@ -867,8 +870,10 @@ func TestPrepareByproductOfAFailedBaselineCannotBlockTheNextRound(t *testing.T) 
 			t.Errorf("evidence %d: %s, passed %v, workspace %s; want %s, passed, %s", i, evidenceDir(prepared.Evidence[i]), ev.Passed(), ev.Workspace, dir, round2)
 		}
 	}
-	if got := readFileOf(t, filepath.Join(round2, "byproduct.txt")); got != "line\n" {
-		t.Errorf("the second worktree holds %q, want the one line of its own setup command", got)
+	for _, name := range []string{"setup.cache", "byproduct.txt"} {
+		if got := readFileOf(t, filepath.Join(round2, name)); got != "line\n" {
+			t.Errorf("the second worktree holds %q in %s, want the one line of its own command", got, name)
+		}
 	}
 	// Round 1 and its evidence and logs are byte for byte what they were.
 	sameFiles(t, "the worktree of the first round", before, fileSet(t, round1))
@@ -888,16 +893,17 @@ func TestPrepareByproductOfAFailedBaselineCannotBlockTheNextRound(t *testing.T) 
 
 // The same holds after Close: a setup command that was stopped by Close after it
 // wrote its line leaves a byproduct, and the next Open and Execute prepare in the
-// next round instead of finding a worktree that is not clean.
+// next round instead of finding a worktree that has one.
 func TestPrepareByproductOfAnInterruptedSetupCommandCannotBlockTheNextRound(t *testing.T) {
 	scratch := t.TempDir()
 	pidFile, ready := filepath.Join(scratch, "pid"), filepath.Join(scratch, "ready")
 	p := preparing(t, withCommands([]string{"install"}, []string{"byproduct"}, map[string]config.Command{
 		// The line is written first; the command then blocks until Close stops it, or, in
 		// the second round, ends.
-		"install":   shell(fmt.Sprintf("echo line >> byproduct.txt; if [ -e '%s' ]; then exit 0; fi; echo $$ > '%s'; exec sleep 3600", ready, pidFile)),
-		"byproduct": shell(byproductCheck),
+		"install":   shell(fmt.Sprintf("%s; if [ -e '%s' ]; then exit 0; fi; echo $$ > '%s'; exec sleep 3600", setupCache, ready, pidFile)),
+		"byproduct": shell(oneLineIn("setup.cache")),
 	}))
+	ignoreSetupCache(t, p.repo)
 	run := p.create(nil)
 	runDir := p.runDir(run.ID())
 	id := run.ID()
@@ -924,7 +930,7 @@ func TestPrepareByproductOfAnInterruptedSetupCommandCannotBlockTheNextRound(t *t
 	if err := <-done; !errors.Is(err, ErrClosed) {
 		t.Fatalf("the Execute that waited returned %v, want ErrClosed", err)
 	}
-	if got := readFileOf(t, filepath.Join(round1, "byproduct.txt")); got != "line\n" {
+	if got := readFileOf(t, filepath.Join(round1, "setup.cache")); got != "line\n" {
 		t.Fatalf("the interrupted setup command left %q", got)
 	}
 	before := fileSet(t, round1)

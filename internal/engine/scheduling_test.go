@@ -487,7 +487,11 @@ func TestDispatchCreatesTheWorktreeAtTheIntegrationHeadAndRunsTheSetup(t *testin
 	p := driven(t, rt, withCommands([]string{"install"}, []string{"unit-tests"}, map[string]config.Command{
 		"install": shell("echo $PWD > setup-pwd.txt"),
 	}))
-	plan := planBytes(t, samplePlan())
+	// The setup of every worktree may leave only ignored files (the preparation blocks the Run
+	// otherwise, see review2_git_test.go). The file is ignored, so the Phase has an empty candidate
+	// and the Run goes on to integrate it: this test looks at the one Phase.
+	ignoreInRepo(t, p.repo, "setup-pwd.txt")
+	plan := planBytes(t, independentPlan(phase1))
 	run := p.create(plan)
 	runDir := p.runDir(run.ID())
 	base := headOf(t, p.repo)
@@ -502,9 +506,9 @@ func TestDispatchCreatesTheWorktreeAtTheIntegrationHeadAndRunsTheSetup(t *testin
 	if rounds := p.worktreeRounds(run, domain.PhaseWorktree(1, phase1)); !slices.Equal(rounds, []int{1}) {
 		t.Errorf("the rounds of phase-01 are %v, want [1]", rounds)
 	}
-	// A detached worktree at the integration head, which is the base commit here.
-	if head := gitrepo.Git(t, worktree, "rev-parse", "HEAD"); head != string(base) || s.Run.IntegrationHead != base {
-		t.Errorf("the worktree is at %s and the integration head is %s, want %s", head, s.Run.IntegrationHead, base)
+	// A detached worktree at the integration head of its dispatch, which is the base commit here.
+	if head := gitrepo.Git(t, worktree, "rev-parse", "HEAD"); head != string(base) {
+		t.Errorf("the worktree is at %s, want the integration head of its dispatch, the base commit %s", head, base)
 	}
 	if branch := gitrepo.Git(t, worktree, "rev-parse", "--abbrev-ref", "HEAD"); branch != "HEAD" {
 		t.Errorf("the worktree is on %q, want a detached HEAD", branch)

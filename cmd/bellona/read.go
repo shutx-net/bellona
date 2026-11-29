@@ -309,7 +309,8 @@ func writeSummary(p *printer, v engine.View) {
 			p.kv("next", "fix the cause, then run: bellona resume "+id)
 		}
 	case domain.RunStateRecoveryRequired:
-		p.kv("next", "an Attempt has an uncertain outcome; this milestone cannot resume the Run (the reconciliation is M3), and bellona inspect "+string(v.RunID)+" shows it")
+		id := string(v.RunID)
+		p.kv("next", "the Run needs reconciliation (an Attempt or an integration has an uncertain outcome, or the integration ref moved); this milestone cannot resume it (the reconciliation is M3); bellona inspect "+id+" shows the cause, and bellona cancel "+id+" ends the Run when no Attempt has an uncertain outcome")
 	}
 }
 

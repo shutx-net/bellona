@@ -87,7 +87,11 @@ import (
 //     checks are not started and say why. Untracked byproducts of a check are tolerated,
 //     and the later checks of the round see them (a worktree for each check would multiply
 //     the setup runs). The setup is not cut by the deadline, like the setup of a Phase
-//     worktree; its time is charged, because the Phase is Verifying while the job runs.
+//     worktree; its time is charged, because the Phase is Verifying while the job runs. A
+//     limit that is used up before the job begins leaves no check to start: no verification
+//     worktree is added and no setup runs, and every setup command and every check is
+//     reported as not started, with the reason (limited); a Phase that has no check is not
+//     judged by the limit, and its setup runs.
 //
 // The loop then writes the scope report, the evidence of the setup and the evidence of
 // the checks, and commits one event with them, in that order (finishVerify):
@@ -98,7 +102,11 @@ import (
 // check. A Git failure, a setup command that did not pass in the verification worktree
 // and a setup that changed a tracked file leave the Phase in Verifying and stop dispatch
 // with missing_environment, like a failed setup of a Phase worktree, with the evidence of
-// what ran; a job that Close cancelled commits nothing.
+// what ran; a job that Close cancelled commits nothing. A Phase left in Verifying that way
+// is not charged from the end of the job on: the loop remembers when the job ended
+// (noteVerificationStopped), and the suspension, which has to wait for the Attempts that
+// run, names the Phase and that time (RunSuspended.VerificationStopped), so that the
+// projection closes the interval of the Phase there.
 //
 // Files that workspace setup created in the Phase worktree and that Git does not ignore
 // are part of the change set like any other untracked file (R-VER-05, which excludes the
@@ -190,7 +198,7 @@ type trackedChange struct {
 // and no check runs then. checks hold the commands that ran, in order, one for every
 // mandatory check when the job went as far as the checks (a check that was not started says
 // why in its detail). changed is set when the verification worktree stopped holding the
-// candidate.
+// candidate, and limited when the time limit was used up before the job began.
 type verifyOutcome struct {
 	gitErr     error
 	candidate  *workspace.Candidate
@@ -202,6 +210,10 @@ type verifyOutcome struct {
 	setup      []commandRun
 	checks     []commandRun
 	changed    *trackedChange
+	// limited says that the time limit was used up before the job began: the candidate was
+	// snapshotted, no verification worktree was added, and setup and checks are all reported as
+	// not started.
+	limited bool
 }
 
 // stepVerify starts the verification of the first Verifying Phase, in plan order, when
@@ -234,6 +246,9 @@ func (l *loop) stepVerify(rev projection.Revision) bool {
 // smallest round of verify/rev-NNNN/<phase-id> that does not exist (freshWorktree).
 func (l *loop) startVerify(rev projection.Revision, ph projection.Phase) {
 	stop := func(format string, args ...any) {
+		// The Phase is Verifying, and no job runs for it: it is not charged from here on, even if
+		// the suspension has to wait for other Attempts (noteVerificationStopped).
+		l.noteVerificationStopped(rev.Number, ph.ID)
 		l.stopForEnvironment(fmt.Sprintf("the candidate of phase %s cannot be verified: ", ph.ID)+fmt.Sprintf(format, args...), nil, nil)
 	}
 	a, ok := l.latestImplementer(ph)
@@ -271,8 +286,12 @@ func (l *loop) startVerify(rev projection.Revision, ph projection.Phase) {
 		stop("the commands of the workspace setup cannot be run: %s", oneLine(err))
 		return
 	}
-	if len(setup)+len(names)+1 > maxEventEvidence {
-		stop("it has %d mandatory checks and %d workspace setup commands, and an event holds at most %d references to evidence, the scope report included", len(names), len(setup), maxEventEvidence)
+	// PlanValidation has checked this bound already (checkPlan). It is checked again, before
+	// anything is created, so that a plan that another engine accepted never reaches an event
+	// that the commit refuses: the driver would stop with an error and the Phase would stay
+	// Verifying, where a missing environment can be reported and resumed.
+	if err := l.checkCandidateEvidenceFits(rev.Number, ph.ID, l.policy.Workspace.Setup, names); err != nil {
+		stop("%s", oneLine(err))
 		return
 	}
 	cmds, err := l.commandsFor(names)
@@ -421,6 +440,61 @@ func mandatoryChecks(policy config.Config, phase artifact.PlanPhase) []string {
 		}
 	}
 	return names
+}
+
+// worstAttempt is the Attempt of the probes of checkCandidateEvidenceFits: the longest ID.
+const worstAttempt = domain.AttemptID("attempt-ffffffffffffffff")
+
+// worstObject is the longest object name of a commit or a tree (a SHA-256 repository).
+var worstObject = strings.Repeat("f", 64)
+
+// checkCandidateEvidenceFits says why the evidence of the verification of a candidate of the
+// Phase cannot be recorded, or nil: the workspace setup commands, the mandatory checks and the
+// scope report are referred to by one event, which holds at most maxEventEvidence references and
+// at most domain.MaxEventSize bytes. The size is probed with the three events that can carry the
+// references (PhaseIntegrationQueued, PhaseRecovering with the longest detail, and the RunSuspended
+// of a verification that ended without a verdict, with the end of the verification stopped),
+// the longest names that the paths allow and the highest run number (checkEvidenceFits). startVerify
+// calls it before it creates a worktree or a log, and PlanValidation calls it for every Phase of a
+// plan (checkPlan), so that a plan whose candidate could never be verified is refused before an
+// Implementer runs. setup and names are the commands of the policy and the mandatory checks of the
+// Phase (mandatoryChecks).
+func (l *loop) checkCandidateEvidenceFits(revision int, phase domain.PhaseID, setup, names []string) error {
+	if len(setup)+len(names)+1 > maxEventEvidence {
+		return fmt.Errorf("it has %d mandatory checks and %d workspace setup commands, and an event holds at most %d references to evidence, the scope report included",
+			len(names), len(setup), maxEventEvidence)
+	}
+	dirs := make([]string, 0, len(setup)+len(names))
+	for _, name := range setup {
+		dirs = append(dirs, domain.CandidateSetupDir(worstAttempt, maxCheckRun, name))
+	}
+	for _, name := range names {
+		dirs = append(dirs, domain.CandidateCheckDir(worstAttempt, maxCheckRun, name))
+	}
+	withScope := func(refs []domain.ArtifactRef) []domain.ArtifactRef {
+		return slices.Concat([]domain.ArtifactRef{worstRef(domain.ScopeReportPath(worstAttempt, maxCheckRun))}, refs)
+	}
+	return l.checkEvidenceFits(dirs,
+		func(refs []domain.ArtifactRef) domain.Payload {
+			return domain.PhaseIntegrationQueued{
+				Revision: revision, PhaseID: phase, AttemptID: worstAttempt,
+				Candidate: domain.CommitID(worstObject), Tree: domain.TreeID(worstObject), Evidence: withScope(refs),
+			}
+		},
+		func(refs []domain.ArtifactRef) domain.Payload {
+			return domain.PhaseRecovering{
+				Revision: revision, PhaseID: phase, Cause: domain.PhaseRecoveryCauseChecksFailed,
+				Detail: strings.Repeat("x", domain.MaxTextBytes), Evidence: withScope(refs),
+			}
+		},
+		func(refs []domain.ArtifactRef) domain.Payload {
+			return domain.RunSuspended{
+				To: domain.RunStateBlocked, Reason: domain.SuspendReasonMissingEnvironment, ResumeState: domain.RunStateExecuting,
+				Detail: strings.Repeat("x", domain.MaxTextBytes), Evidence: refs,
+				VerificationStopped: []domain.VerificationStop{{Revision: revision, PhaseID: phase, At: worstTime}},
+			}
+		},
+	)
 }
 
 // ---------------------------------------------------------------------------
@@ -838,7 +912,24 @@ func runVerify(ctx context.Context, j verifyJob) verifyOutcome {
 	}
 	out.candidate = cand
 
-	deadline, stop := armDeadline(j.timer, j.exhausted)
+	if j.exhausted && len(j.checks) > 0 {
+		// The time that the Phase or the Run may still use was used up before the job began, so no
+		// check can start: no verification worktree is added, no setup runs (it would run in a
+		// worktree that nothing needs, for as long as it takes, and it is not cut), and every command
+		// is reported as not started, with the reason. The candidate is preserved on its ref. A Phase
+		// with no check to start is not judged by the limit: its setup runs, as it always did, and
+		// the candidate passes when the setup does.
+		const reason = "the deadline was reached before the command started (the time left was used up before the verification worktree was added, so nothing was started)"
+		for _, c := range j.setup {
+			out.setup = append(out.setup, unstarted(c, reason))
+		}
+		for _, c := range j.checks {
+			out.checks = append(out.checks, unstarted(c, reason))
+		}
+		out.limited = true
+		return out
+	}
+	deadline, stop := armDeadline(j.timer, false)
 	defer stop()
 	if err := j.git.AddWorktree(ctx, j.repo, j.verifyDir, cand.Commit); err != nil {
 		out.gitErr = fmt.Errorf("add the verification worktree %s: %w", j.verifyDir, err)
@@ -1190,6 +1281,9 @@ func (l *loop) finishVerify(v *verifying, out verifyOutcome) {
 		return
 	}
 	stopWith := func(what string, refs []domain.ArtifactRef, files []newFile) {
+		// The job ended without a verdict: the Phase is not charged from now on, whenever the
+		// suspension comes (noteVerificationStopped).
+		l.noteVerificationStopped(v.revision, v.phase)
 		l.stopForEnvironment(fmt.Sprintf("verifying the candidate of phase %s failed: %s", v.phase, what), refs, files)
 	}
 	scope := newFile{Path: domain.ScopeReportPath(v.attempt, v.run), Data: out.reportData}
@@ -1268,7 +1362,7 @@ func (l *loop) finishVerify(v *verifying, out verifyOutcome) {
 	case out.candidate == nil || len(out.setup) > len(v.setup) || len(out.checks) > len(v.names):
 		stopWith("the job reported no candidate or more runs than the round has commands", nil, nil)
 		return
-	case len(failedSetup) > 0:
+	case len(failedSetup) > 0 && !out.limited:
 		stopWith("workspace setup failed in the verification worktree "+v.worktree+": "+strings.Join(failedSetup, "; "), ranRefs, ranFiles)
 		return
 	case out.changed != nil && out.changed.check == "":
@@ -1294,6 +1388,9 @@ func (l *loop) finishVerify(v *verifying, out verifyOutcome) {
 		return
 	}
 	var detail []string
+	if out.limited {
+		detail = append(detail, "the time limit was used up before the verification started: no worktree was added and no setup command or check was started")
+	}
 	if len(failed) > 0 {
 		detail = append(detail, "checks failed on the candidate "+string(target.commit)+": "+strings.Join(failed, "; "))
 	}

@@ -18,10 +18,14 @@ import (
 // charged from PhaseVerificationStarted to the event that moves it out of
 // Verifying or suspends the Run (and again from the RunResumed that follows, when
 // the Phase is still Verifying), and the Run from FinalVerificationStarted to the
-// event that leaves FinalVerification. The preparation of the Run and the setup
-// of a workspace are not charged: no event marks their start, and every command
-// is bounded by its own timeout. The seam for a later milestone: M2 adds one
-// interval per continuation Turn of an Attempt.
+// event that leaves FinalVerification. A Phase whose verification job ended without
+// a verdict is charged only to the end of the job, even when the suspension comes
+// later because other Attempts had to end first (RunSuspended.VerificationStopped).
+// The setup of the verification worktree of a candidate is charged, because the
+// Phase is Verifying while it runs. The preparation of the Run and the setup of a
+// Phase worktree are not charged: no event marks their start, and every command is
+// bounded by its own timeout. The seam for a later milestone: M2 adds one interval
+// per continuation Turn of an Attempt.
 
 // interval is a half-open stretch of wall-clock time.
 type interval struct{ start, end time.Time }

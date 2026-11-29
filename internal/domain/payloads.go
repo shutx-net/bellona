@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"strings"
+	"time"
 )
 
 // The M0 event catalogue: one payload type per event type, named exactly like
@@ -23,7 +24,8 @@ import (
 // AttemptScheduled, the detail and the evidence of PhaseRecovering, the candidate of
 // PhaseIntegrationQueued, the integration intent of PhaseIntegrationStarted, the
 // observed integration commit of PhaseAccepted, the commit of
-// FinalVerificationStarted and the final integration commit of RunCompleted.
+// FinalVerificationStarted and the final integration commit of RunCompleted, and the
+// verification intervals that RunSuspended ends earlier (verificationStopped).
 //
 // A list of artifact references that a payload holds (the evidence members) has
 // at most maxEvidenceRefs entries, and no path appears twice in one list.
@@ -758,13 +760,52 @@ func (p FinalEvaluationRetried) Validate() error {
 // launched after the setup ran (a limit refused the launch, the Run changed, the
 // driver stopped), which the next suspension that the driver commits refers to
 // as far as the event holds it, because no AttemptScheduled refers to it.
+//
+// VerificationStopped is optional too: the Phases whose verification ended before
+// the suspension, without a verdict (a failed setup or a Git failure in the
+// verification worktree). The Run can be suspended only when no Attempt runs, so
+// the suspension can come long after the verification job ended; each entry says
+// when the job ended, and the projection ends the verification interval of the
+// Phase there, not at the suspension, so that a Phase is not charged for the wait.
+// An entry names a Phase that is Verifying with an open interval, once, and its time
+// lies between the start of that interval and the time of the event (the projection
+// checks both, because the payload does not hold the event time).
 type RunSuspended struct {
-	To          RunState      `json:"to"`
-	Reason      SuspendReason `json:"reason"`
-	ResumeState RunState      `json:"resumeState"`
-	Detail      string        `json:"detail,omitzero"`
-	RequestID   RequestID     `json:"requestId,omitzero"`
-	Evidence    []ArtifactRef `json:"evidence,omitzero"`
+	To                  RunState           `json:"to"`
+	Reason              SuspendReason      `json:"reason"`
+	ResumeState         RunState           `json:"resumeState"`
+	Detail              string             `json:"detail,omitzero"`
+	RequestID           RequestID          `json:"requestId,omitzero"`
+	Evidence            []ArtifactRef      `json:"evidence,omitzero"`
+	VerificationStopped []VerificationStop `json:"verificationStopped,omitzero"`
+}
+
+// maxVerificationStops is the largest number of entries in the verificationStopped
+// member of RunSuspended: one for each Phase of a plan revision (maxPlanPhases).
+const maxVerificationStops = maxPlanPhases
+
+// VerificationStop says that the verification of a Phase ended at a time that is
+// earlier than the event that records it (RunSuspended.VerificationStopped). Revision
+// and PhaseID name the Phase, and At is when the verification job ended: non-zero and
+// in UTC.
+type VerificationStop struct {
+	Revision int       `json:"revision"`
+	PhaseID  PhaseID   `json:"phaseId"`
+	At       time.Time `json:"at"`
+}
+
+// Validate checks the Phase and the time.
+func (s VerificationStop) Validate() error {
+	if err := checkPhaseRef(s.Revision, s.PhaseID); err != nil {
+		return err
+	}
+	switch {
+	case s.At.IsZero():
+		return invalidField("/at", "the time is not set")
+	case s.At.Location() != time.UTC:
+		return invalidField("/at", "the time %s is not in UTC", s.At.Format(time.RFC3339Nano))
+	}
+	return nil
 }
 
 func (RunSuspended) EventType() EventType          { return EventRunSuspended }
@@ -790,7 +831,35 @@ func (p RunSuspended) Validate() error {
 	if err := checkRequestPresence(p.To == RunStateWaitingForUser, p.RequestID); err != nil {
 		return err
 	}
-	return checkRefList("/evidence", p.Evidence, checkEvidenceRecord)
+	if err := checkRefList("/evidence", p.Evidence, checkEvidenceRecord); err != nil {
+		return err
+	}
+	return checkVerificationStops(p.VerificationStopped)
+}
+
+// checkVerificationStops validates the verificationStopped member of RunSuspended: at
+// most maxVerificationStops entries, each valid, and no Phase twice.
+func checkVerificationStops(stops []VerificationStop) error {
+	if len(stops) > maxVerificationStops {
+		return invalidField("/verificationStopped", "%d entries exceed the limit of %d", len(stops), maxVerificationStops)
+	}
+	type key struct {
+		revision int
+		id       PhaseID
+	}
+	seen := make(map[key]bool, len(stops))
+	for i, s := range stops {
+		at := fmt.Sprintf("/verificationStopped/%d", i)
+		if err := nested(at, s.Validate()); err != nil {
+			return err
+		}
+		k := key{s.Revision, s.PhaseID}
+		if seen[k] {
+			return invalidField(at+"/phaseId", "phase %q of revision %d is listed twice", string(s.PhaseID), s.Revision)
+		}
+		seen[k] = true
+	}
+	return nil
 }
 
 // RunResumed commits the return from a suspended state to the recorded resume

@@ -39,17 +39,51 @@
 //     (TestNoHookRunsAndNoSigningIsNeeded, which also runs once for each directory
 //     that BELLONA_TEST_GIT_DIRS lists); on Git 2.43 configuration-based hooks do
 //     not exist. A hook that is defined between the read and the command is not
-//     seen: the window is the time between two processes of one call.
+//     seen: the window is the time between two processes of one call. One gap is
+//     known on Git 2.54 only: the read runs in the directory of the command, with
+//     the Git directory of that command's repository, but the processes that
+//     git worktree add starts for the new worktree read the configuration with the
+//     new worktree's Git directory, so a hook that only a conditional include
+//     defines (includeIf "gitdir:**/worktrees/**", for example) is not in the list
+//     and can still run during worktree add on Git 2.54 (the other commands of this
+//     package, ChangeSet and Snapshot included, are not affected). Git 2.55 and
+//     later switch it off with the event switch, which no include can undo, and a
+//     Git before 2.54 has no such hooks: use Git 2.55 or later.
 //   - The environment is Options.Env without every GIT_* variable except
 //     GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_CONFIG_NOSYSTEM and
 //     GIT_EXEC_PATH, so that a variable such as GIT_DIR, GIT_INDEX_FILE,
 //     GIT_AUTHOR_NAME or GIT_CONFIG_COUNT of the caller's process cannot
 //     redirect Git, and without LC_ALL. It then holds GIT_TERMINAL_PROMPT=0,
-//     LC_ALL=C and the identity Bellona <bellona@localhost> as author and
-//     committer, the hook switches above, and the variables that one operation
+//     GIT_NO_REPLACE_OBJECTS=1 (below), LC_ALL=C and the identity
+//     Bellona <bellona@localhost> as author and committer, the hook switches
+//     above, and the variables that one operation
 //     sets itself (the private index file, the commit dates, GIT_OPTIONAL_LOCKS=0
 //     for read-only status). The user's global configuration still applies
 //     otherwise, for example the ignore rules.
+//
+// # Replace refs and grafts
+//
+// The Implementer works in a worktree of the user's repository and can write to the
+// shared Git directory, so it can add replace refs (git replace writes
+// refs/replace/) and a grafts file (.git/info/grafts). Both make Git answer with
+// parents other than the real ones: a replace ref can swap a commit that holds an
+// out-of-scope file for one that holds nothing, so that CommitChanges does not see
+// the file, and git replace --graft can make a commit with no history in common with
+// the base look like its descendant, so that IsAncestor, ChangeSet and Snapshot say
+// yes and the integration ref moves to a commit that does not contain the base.
+//
+// Replace refs are never read: every invocation has GIT_NO_REPLACE_OBJECTS=1 in its
+// environment, which also beats core.useReplaceRefs in any configuration file and
+// the caller's own GIT_NO_REPLACE_OBJECTS (checked on Git 2.43, 2.54, 2.55 and
+// 2.56). That variable does not reach a grafts file, which Git reads whatever the
+// replace settings are (Git 2.56 still does, with a deprecation hint), so a
+// repository that has one is refused instead: CheckGrafts fails with ErrGrafts when
+// the file that rev-parse --git-path gives for info/grafts, in the common Git
+// directory that every worktree shares, exists. ChangeSet, CommitChanges,
+// IsAncestor, Snapshot and UpdateRef call it first, so the file is noticed when it
+// appears later; the engine calls it when it creates a Run. The check and the
+// command are two processes: a file that appears between them is seen by the next
+// operation, as for the configured hooks.
 //
 // # Filters
 //
@@ -258,6 +292,12 @@ var (
 	// ErrTooManyCommits is matched by CommitChanges when base..head holds more
 	// commits than the limit that the caller gave.
 	ErrTooManyCommits = errors.New("workspace: too many commits")
+	// ErrGrafts is matched by CheckGrafts, and by every operation that judges
+	// history (ChangeSet, CommitChanges, IsAncestor, Snapshot and UpdateRef), when
+	// the repository has a grafts file. Git reads .git/info/grafts, whatever the
+	// replace settings are, and lets it rewrite the parents of any commit, so no
+	// answer about ancestry or about the commits of a range can be trusted.
+	ErrGrafts = errors.New("workspace: the repository has a grafts file")
 )
 
 // Git runs Git for one Bellona process. It is safe for concurrent use; two
@@ -320,10 +360,11 @@ func filterEnv(env []string) []string {
 // the fixed variables, then extra, which an operation sets for itself. A later
 // entry replaces an earlier one of the same name.
 func (g *Git) environ(extra []string) []string {
-	all := make([]string, 0, len(g.env)+8+len(extra))
+	all := make([]string, 0, len(g.env)+9+len(extra))
 	all = append(all, g.env...)
 	all = append(all,
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_REPLACE_OBJECTS=1",
 		"LC_ALL=C",
 		"GIT_AUTHOR_NAME="+identityName,
 		"GIT_AUTHOR_EMAIL="+identityEmail,
