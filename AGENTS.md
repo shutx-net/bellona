@@ -36,6 +36,7 @@ nix develop --command golangci-lint run ./...                        # lint; the
 nix develop --command govulncheck ./...                              # known vulnerabilities in the code that is called; needs network access to vuln.go.dev
 nix develop --command go build ./cmd/bellona                         # writes ./bellona, which Git ignores
 nix develop --command bash -c 'd=$(mktemp -d) && go build -o "$d/bellona" ./cmd/bellona && echo "$d"'   # a binary in a fresh directory outside this checkout, to try run by hand (below)
+nix develop --command go test -race -count=1 -v -run 'EndToEndM1b' ./internal/engine/   # the M1b acceptance scenarios, through the adapter on the stub host
 nix develop --command env BELLONA_REAL_CLAUDE=1 go test -run TestRealClaudeCode -v ./internal/engine/   # the real CLI: not run in CI, only the maintainer runs it
 ```
 
@@ -76,15 +77,15 @@ checkout of this project. The tests never do: the tests of `cmd/bellona` run the
 | Package | Role |
 | --- | --- |
 | `internal/strictjson` | Strict JSON for every contract (`encoding/json/v2` only); checks the contract convention |
-| `internal/domain` | Identifiers, Run/Phase/Attempt states, roles, event catalogue, limits, artifact references, Run file layout |
-| `internal/artifact` | Typed artifact contracts (task, implementation result, Attempt binding, Turn record) |
+| `internal/domain` | Identifiers, Run/Phase/Attempt states, roles, event catalogue, limits, artifact references, the Run file layout, the change-scope grammar, Git object names and the Bellona ref names, command names |
+| `internal/artifact` | Typed artifact contracts: task, plan, the inputs of the Planner and the Implementer, implementation result, Attempt binding, Turn record, check evidence and scope report |
 | `internal/version` | The engine version |
 | `internal/fsm` | The three transition tables as data, check functions and the workflow digest |
 | `internal/projection` | The pure reducer (`Apply`, `Replay`), the projected state and the snapshot shape |
-| `internal/storage` | Run directory, lock, immutable artifacts, event journal, snapshot, Turn logs and crash seams |
+| `internal/storage` | Run directory, lock, immutable artifacts, event journal, snapshot, Turn and command logs, the cancellation request file and crash seams |
 | `internal/config` | Configuration layers, validation and the merge into the effective configuration |
 | `internal/manifest` | The Run manifest: freezing, compatibility and change detection |
-| `roles` | Embedded role definitions (placeholders in M0) |
+| `roles` | Embedded role definitions: the Implementer's is real since M1b, the other three are M0 placeholders |
 | `internal/agent` | The `AgentRuntime` contract, frozen in M1a |
 | `internal/runtime/fake` | A scripted fake runtime for tests |
 | `internal/runtime/planfile` | The runtime that serves a hand-written plan as the Planner's output (SPEC §18); it starts no process and writes no file |
@@ -92,11 +93,11 @@ checkout of this project. The tests never do: the tests of `cmd/bellona` run the
 | `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
 | `internal/workspace` | Git worktrees, Bellona-managed refs, change sets and candidate snapshots; the only package that runs Git |
 | `internal/verification` | Runs one trusted named command (a `workspace.setup` command or a check) in a worktree through `runtime/process`: argv from configuration only, timeout, deadline, staged stop, and a result for the evidence |
-| `internal/engine` | Single-writer control loop, Run creation (also for a Git repository and a hand-written plan, which a Planner-only plan runtime serves), the workflow driver (`Run.Execute`), Run preparation (integration ref and worktree, workspace setup, baseline checks) and the command lane that runs them, resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
+| `internal/engine` | Single-writer control loop, Run creation (also for a Git repository and a hand-written plan, which a Planner-only plan runtime serves), the workflow driver (`Run.Execute`), Run preparation (integration ref and worktree, workspace setup, baseline checks) and the command lane that runs them, cancellation (`Run.Cancel`, and the request file that another process writes), read-only access to a Run that another process holds (`Engine.Read`, `Engine.Inspect`), resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
-| `internal/testutil/gitrepo` | Temporary Git repositories for tests |
+| `internal/testutil/gitrepo` | Temporary Git repositories for tests, and the isolated Git environment that every test's Git uses |
 | `internal/testutil/fakeclock` | A deterministic clock for timer tests |
-| `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one |
+| `internal/testutil/claudestub` | A stub of the Claude Code CLI that tests run instead of the real one; a scenario in the prompt makes it write files into its worktree and wait at a cross-process barrier |
 | `internal/archtest` | Architecture tests: the rules that a stock linter cannot express (`go.mod`, the shape and the completeness of the dependency matrix that `.golangci.json` holds, the shape of every `depguard` rule and the presence of the rules outside the matrix, the `forbidigo` settings, that the lint configuration keeps the architecture linters in force and makes `golangci-lint` report what it finds, no line directive and no build-constrained file, purity, host option literals, adapter file writes, no `os/exec` in the adapter, deletion, English comments, no `//nolint` for `depguard` or `forbidigo`); host option literals are allowed in the adapter of the first host, the test utilities and `internal/workspace` (`hostOptionExempt`: Git's long options are not an agent host's, which R-RUN-01 keeps out of the core) |
 | `cmd/bellona` | The command line of M1b: `run`, `status`, `inspect`, `logs`, `resume`, `cancel` and `version`, with text output and the exit statuses 0 (Completed), 1 (error), 2 (usage), 3 (suspended) and 4 (Cancelled). It is the only package that does terminal I/O; `main` alone supplies the real streams, environment, working directory, `PATH` search (`exec.LookPath`) and signals, and they reach a command through its `deps` value, which the tests replace. It never imports `storage`, `workspace` or `verification` |
 
@@ -165,7 +166,15 @@ report a rule that was deleted. What those rules ban stays in `.golangci.json` a
   command lane fills the command logs, through the writers that the loop hands out; a job never touches the store or
   the projected state. Nothing reads the logs back to rebuild state. The reducer is pure: no clock, no randomness, no
   I/O.
-- Bellona never deletes Run files on its own.
+- Bellona never deletes anything on its own: no Run file, log or request file, no worktree, no temporary index file,
+  no ref, and no session data of the host. A worktree may hold changes that nothing preserves (R-WS-07), a ref
+  anchors a candidate that a user may need, and the user removes them by hand (the README says how). The test
+  `ruleNoDeletion` of `internal/archtest` reaches Go selectors only: it rejects `Remove`, `RemoveAll`, `Unlink`,
+  `Unlinkat` and `Rmdir` in the non-test files under `internal/` and `cmd/`, and `Create`, `WriteFile` and `O_TRUNC`
+  in `internal/storage` and `internal/engine`. It cannot see the arguments of an external command, so it does not stop
+  `git worktree remove`, `git worktree prune`, `git update-ref -d`, `git clean`, `git gc` or `claude purge`. The rule
+  for those is this text: Bellona never starts them (`internal/workspace` runs only the Git subcommands that it
+  needs, and none of these), and a change that does needs the maintainer's decision first.
 - Tests use `t.TempDir()` as the state root and never touch the user's real state or Git configuration;
   `usetesting` rejects `os.MkdirTemp`, `os.CreateTemp` with an empty directory, `os.TempDir`, `os.Setenv` and
   `os.Chdir` in tests.
@@ -191,6 +200,32 @@ report a rule that was deleted. What those rules ban stays in `.golangci.json` a
   user branch never moves, and a ref update is a compare-and-swap. Tests build the package's `Options.Env` from
   `gitrepo.Env`; `TestNoHookRunsAndNoSigningIsNeeded` registers a hook for every event of githooks(5), traditional and
   configuration-based, and is the authority on `hookEvents`: when it fails after a new Git subcommand, add the event.
+- The M1b Run layout (SPEC §12) adds to the M1a one: `definitions/plan.json` (the hand-written plan that the engine froze
+  at Create, so that a resumed Run never rereads the user's file), `cancel-request.json` (written by another process,
+  never removed), `verification/baseline/NNNN/<check>/`, `verification/final/NNNN/<check>/` and
+  `verification/setup/<worktree>/NNNN/<command>/`, each with `evidence.json`, `stdout.log` and `stderr.log`, and for
+  each Attempt `attempts/<attempt-id>/input.json` and `attempts/<attempt-id>/evidence/NNNN/` with `scope.json` and
+  `checks/<check>/` (evidence and logs). `NNNN` is a four-digit run number, the smallest that is free: storage creates
+  logs exclusively and artifacts are immutable, so a rerun never collides with an earlier run. The paths come from
+  the functions of `internal/domain/layout.go`; nobody builds one by hand. The logs and the request file are reserved
+  paths that no artifact may take.
+- Worktrees live under the workspace root, `<run dir>/worktrees` or `<workspace.root>/<run-id>`, and never inside the
+  user's working tree. Every worktree that the engine creates is a fresh round, `integration/NNNN` for each preparation
+  of the Run, `rev-NNNN/<phase-id>/NNNN` for each dispatch of a Phase and `final/NNNN` for each final verification, with
+  `NNNN` the smallest round whose path does not exist. None is reused, cleaned, reset or deleted: a setup command or a
+  check can leave a file that Git does not ignore, and a later round that ran over it could have a failure masked by it,
+  while cleaning would delete files. An entry that already exists at a path takes that round and is left alone. The
+  Planner Attempt works in the integration worktree and each Implementer in the worktree of its Phase, at the
+  integration head of its dispatch; the way back to a worktree is the workspace of an Attempt binding or of the
+  evidence that an event refers to. `bellona inspect` lists every round and marks those that hold unpreserved changes.
+- The command lane: the preparation of the Run, the creation and setup of a Phase worktree, the verification of a
+  candidate (scope inspection, snapshot and checks) and the final verification, that is the Git work around a worktree,
+  the `workspace.setup` commands and the checks, run as jobs on one lane, at most one at a time across the Run, while
+  agent Attempts run concurrently up to `execution.maxConcurrency`. A job gets everything it needs from the control loop
+  (paths, argument arrays from the frozen policy, the log writers, the deadline) and reports one result; it never
+  touches the store or the projected state. The control loop commits, so the single-writer rule holds, and it alone
+  moves the integration ref, one candidate at a time and only by fast-forward. One lane is the safe fallback until
+  resource coordination arrives in M4 (SPEC §10).
 - Internal packages do no terminal I/O: `cmd/` passes readers, writers and loggers in (R-CLI-04). `forbidigo` rejects, in
   the non-test files under `internal/`, `os.Stdin`, `os.Stdout`, `os.Stderr`, `os.Args` and `os.Exit`, `fmt.Print`,
   `fmt.Printf`, `fmt.Println`, `fmt.Scan`, `fmt.Scanf` and `fmt.Scanln`, and the global functions of `log/slog`

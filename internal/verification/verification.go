@@ -12,6 +12,16 @@
 // the evidence that the engine records (R-VER-03); the engine builds the
 // evidence and the log files from it.
 //
+// In M1b the engine is the only caller. It runs the workspace.setup commands of
+// every new worktree, the required checks on the base commit (the baseline), on each
+// candidate and on the final integration commit, and the checks that a plan names in
+// verificationRefs, one command at a time on its command lane. It gives each command
+// the Turn timeout and the grace period of the frozen policy, and for a candidate
+// check or a final check the deadline that the Phase or Run time limit leaves. A
+// command that did not pass, whatever the reason (an exit code other than 0, a
+// signal, a timeout, a cut, a cancellation, or a command that never started), is a
+// failed command: Result.Passed is the only test of success (SPEC §9; R-VER-01).
+//
 // This is not security isolation. The command is trusted: it runs with Bellona's
 // own privileges, and a worktree is a place to work in, not a sandbox (SPEC §13).
 package verification

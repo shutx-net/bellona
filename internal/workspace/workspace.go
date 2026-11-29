@@ -35,6 +35,20 @@
 //     The user's global configuration still applies otherwise, for example the
 //     ignore rules.
 //
+// # Worktrees
+//
+// AddWorktree creates a detached worktree at a commit, below a path that the
+// caller names and that lies outside the working tree and the Git directory of the
+// repository. It accepts a path that exists only when it is a clean worktree of this
+// repository at that commit, and it never resets, cleans or removes anything
+// (R-WS-07): the engine gives every round of a worktree a path that does not exist
+// yet, so a worktree that a setup command or a check left byproducts in is never
+// reused. Nothing in Bellona removes a worktree. The user does, with git worktree
+// remove in the repository, and not with rm -rf, which leaves Git's record of a
+// missing worktree and makes that path unusable for a new one until git worktree
+// prune. Status reports the changes of a worktree, so that a worktree that holds work
+// that nothing preserves can be told from one that does not.
+//
 // # Refs
 //
 // Bellona touches only refs below refs/bellona/ (R-INT-01): CreateRef, UpdateRef

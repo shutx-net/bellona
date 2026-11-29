@@ -952,6 +952,100 @@ func TestRunRefusesWhatM1bCannotHonourAndTheFlagsOptOut(t *testing.T) {
 	requireState(t, r, 0, "Completed")
 }
 
+// readmeBlocks returns the fenced blocks of README.md that start with the fence "```lang".
+func readmeBlocks(t *testing.T, lang string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocks []string
+	var cur []string
+	inside := false
+	for _, line := range strings.Split(string(data), "\n") {
+		switch {
+		case !inside && line == "```"+lang:
+			inside, cur = true, nil
+		case inside && line == "```":
+			inside = false
+			blocks = append(blocks, strings.Join(cur, "\n")+"\n")
+		case inside:
+			cur = append(cur, line)
+		}
+	}
+	return blocks
+}
+
+// The two JSON examples of README.md, the configuration file and the plan, are what a user
+// copies, so they must be accepted: the configuration decodes and resolves with the gates that
+// M1b needs, the plan decodes and names commands that the configuration defines, and a Run that
+// uses both completes through the adapter on the stub (with the commands replaced by ones that
+// pass here, and a directive in the goal that makes the stub write the files of the steps).
+func TestReadmeExamplesAreAccepted(t *testing.T) {
+	blocks := readmeBlocks(t, "json")
+	if len(blocks) != 2 {
+		t.Fatalf("README.md has %d JSON blocks, want the configuration and the plan", len(blocks))
+	}
+	layer, err := config.Decode([]byte(blocks[0]))
+	if err != nil {
+		t.Fatalf("the configuration example does not decode: %v", err)
+	}
+	plan, err := artifact.DecodePlan([]byte(blocks[1]))
+	if err != nil {
+		t.Fatalf("the plan example does not decode: %v", err)
+	}
+	cfg, err := config.Resolve(config.Inputs{User: &layer})
+	if err != nil {
+		t.Fatalf("the configuration example does not resolve: %v", err)
+	}
+	if a := cfg.Execution.RequirePlanApproval; a == nil || *a || cfg.Verification.IndependentReview != "none" || cfg.Execution.Strategy != "phased" {
+		t.Errorf("the example does not set the three gates that M1b needs: requirePlanApproval %v, independentReview %q, strategy %q",
+			cfg.Execution.RequirePlanApproval, cfg.Verification.IndependentReview, cfg.Execution.Strategy)
+	}
+	defined := func(name string) bool { _, ok := cfg.Commands[name]; return ok }
+	for _, name := range append(slices.Clone(cfg.Workspace.Setup), cfg.Verification.RequiredChecks...) {
+		if !defined(name) {
+			t.Errorf("the configuration example names the command %q and does not define it", name)
+		}
+	}
+	for _, ph := range plan.Phases {
+		for _, name := range ph.VerificationRefs {
+			if !defined(name) {
+				t.Errorf("%s names the check %q, which the configuration example does not define", ph.ID, name)
+			}
+		}
+	}
+
+	// The commands of the example run Go; the test replaces them by commands that pass, and
+	// keeps every other setting of the example.
+	for name := range layer.Commands {
+		layer.Commands[name] = config.Command{Argv: []string{"sh", "-c", "exit 0"}}
+	}
+	files := map[string]string{}
+	for _, ph := range plan.Phases {
+		for _, step := range ph.Steps {
+			files[step.File] = "// " + step.Detail + "\n"
+		}
+	}
+	plan.Phases[0].Goal += "\n" + claudestub.Directive(writeFiles(files))
+	w := newWorld(t)
+	configJSON, err := strictjson.Encode(layer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planJSON, err := strictjson.Encode(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planPath := filepath.Join(t.TempDir(), "plan.json")
+	if err := os.WriteFile(planPath, planJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	repo := repoWith(t, string(configJSON))
+	r := w.cli("run", "--plan", planPath, "--repo", repo, "--trust-project", "Add the greeting")
+	requireState(t, r, 0, "Completed")
+}
+
 func TestRunWithAnUnreadablePlan(t *testing.T) {
 	w := newWorld(t)
 	repo := repoWith(t, projectConfig("unit-tests"))

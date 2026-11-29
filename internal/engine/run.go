@@ -180,15 +180,22 @@ func (r *Run) AwaitAttempt(ctx context.Context, id domain.AttemptID) (projection
 // Execute starts the workflow driver of the Run, or continues it, and waits until
 // the Run is settled: terminal, suspended, or idle, which means that no Attempt
 // and no job runs and the driver has nothing to do. It then returns a copy of the
-// projected state (SPEC §6, §10; see driver.go). For a Run with a repository in
-// Created, it prepares the Run (the integration ref and worktree, workspace setup
-// and the baseline checks), runs the Planner Attempt in the integration worktree
-// and validates its plan, and returns with the Run in Executing, every Phase
-// Pending. It returns with the Run Blocked or RecoveryRequired, and the reason in
-// its last suspension, when the preparation failed (no Attempt is scheduled), when
-// the Planner Attempt failed, timed out or was cancelled, when the plan is invalid
-// (no Implementer Attempt is ever scheduled), or when the outcome of the Planner is
-// not known. A Run that is resumed without a change is blocked again (SPEC §6.3).
+// projected state (SPEC §6, §10; see driver.go). For a Run with a repository it
+// takes the whole fixed workflow of M1b as far as it goes:
+//
+//   - it prepares a Run in Created (the integration ref and worktree, workspace
+//     setup and the baseline checks), runs the Planner Attempt in the integration
+//     worktree and validates and accepts its plan;
+//   - it dispatches the Phases of the plan in plan order, up to
+//     execution.maxConcurrency Implementer Attempts at a time, each in a worktree of
+//     its own; verifies each candidate (change scope, snapshot, mechanical checks);
+//     integrates each verified candidate by fast-forward; and, when every Phase is
+//     Accepted, verifies the final integration commit in a fresh worktree;
+//   - it returns with the Run Completed, when the final verification passed, with the
+//     Run Blocked or RecoveryRequired and the reason in its last suspension, when a
+//     failure stopped it (the table of the failure endpoints in the package
+//     documentation), or with the Run Cancelled, after a cancellation. A Run that is
+//     resumed without a change is blocked again (SPEC §6.3).
 //
 // The driver is part of the control loop and goes on after Execute returns: it
 // follows every change of the Run until the handle is closed, so a Run that

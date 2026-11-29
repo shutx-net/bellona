@@ -139,9 +139,9 @@
 // other than this one, an argument or a variable that the adapter owns, or a
 // setting that needs a capability that the runtime lacks (agent.ValidateRole).
 // It records the resolved runtime and the launch settings of every role in the
-// manifest, so a Run keeps the runtime it started with. StartAttempt refuses to
-// launch with a runtime that the manifest does not record for the role
-// (ErrRuntimeMismatch).
+// manifest, so a Run keeps the runtime it started with. The launch of an Attempt
+// (startAttempt, which the driver calls for every Attempt) refuses to launch with
+// a runtime that the manifest does not record for the role (ErrRuntimeMismatch).
 //
 // There is one exception, the Planner-only plan runtime of a Run with a
 // hand-written plan (SPEC §18, decision of M1b). CreateParams.Plan is the plan
@@ -176,8 +176,8 @@
 //
 // # Time and retry limits
 //
-// The engine enforces the limits that need no workflow driver (SPEC §6
-// invariant 8, §11.2, §14.2; R-FSM-06, R-BUD-01, R-PROC-02 to R-PROC-04):
+// The engine enforces these limits (SPEC §6 invariant 8, §11.2, §14.2; R-FSM-06,
+// R-BUD-01, R-PROC-02 to R-PROC-04):
 //
 //   - the Run time limit, execution.timeout with the policy amendments applied
 //     (State.Limits), and the Phase time limit, execution.phaseTimeout of the
@@ -188,13 +188,17 @@
 //   - the Turn and startup timeouts, which the runtime enforces (R-PROC-02).
 //
 // Time is the active time of projection.State: the length of the union of the
-// intervals in which an Attempt may have a process running, so parallel Attempts
-// are not added up and idle time is not charged (R-PROC-03). The projection
-// reads no clock; the engine passes it the time of Options.Clock and the Turn
-// timeout, which also caps the interval of an Attempt that a crash left Running.
+// intervals in which an Attempt may have a process running, and, since M1b, the
+// Verifying interval of each Phase and the FinalVerification interval of the Run,
+// so parallel Attempts and checks are not added up and idle time is not charged
+// (R-PROC-03). The preparation of the Run and the setup of a worktree are not
+// charged: no event marks their start, and every command is bounded by its own
+// timeout. The projection reads no clock; the engine passes it the time of
+// Options.Clock and the Turn timeout, which also caps the interval of an Attempt
+// that a crash left Running.
 //
-// StartAttempt checks the three limits before it commits anything. It refuses
-// the launch with an error that wraps ErrLimitReached and names the limit, and it
+// The launch of an Attempt checks the three limits before it commits anything. It
+// refuses with an error that wraps ErrLimitReached and names the limit, and it
 // leaves the journal and the Run directory as they were (the one commit that can
 // follow a Run time refusal is the suspension below). A launched Attempt gets a
 // deadline: the smaller of the remaining Phase time and the remaining Run time,
@@ -210,19 +214,21 @@
 // When the Run time is exhausted and no execution of this handle is running, and
 // the projected state has no Attempt that is Scheduled, Running or Unknown, the
 // control loop suspends the Run: RunSuspended to Blocked with the reason
-// limit_reached (row run-22), after the last completion commit and when
-// StartAttempt refuses for the Run limit. An Attempt of uncertain outcome, for
+// limit_reached (row run-22), after the last completion commit and when the launch
+// of an Attempt is refused for the Run limit. An Attempt of uncertain outcome, for
 // example one that a crash left Running, prevents the suspension, because a
 // Blocked Run has no agent process (SPEC §6.3); the reconciliation of M3 decides
 // such a Run. A policy amendment of timeout or maxPhaseRetries, which the Run
-// accepts while it is Blocked, followed by RunResumed, lets StartAttempt launch
-// again, because the limits are read from the projected state.
+// accepts while it is Blocked, followed by RunResumed, lets the launch of an Attempt
+// go ahead again, because the limits are read from the projected state.
 //
-// No other transition is decided here. An exhausted Phase time only refuses the
-// next launch for that Phase, and the Run continues: other Phases can still
-// start. These are seams for M3, whose driver moves a Phase to Recovering or
-// Failed when its retries or time are used up, blocks the Run with no_progress
-// when no Phase can make progress, and checks the replan limit; the projection
+// An exhausted Phase time or retry limit decides nothing about the Phase: it only
+// refuses the next launch for that Phase, and the Run continues, because other
+// Phases can still start. The driver counts such a Phase as unable to progress, so
+// that a Run in which nothing else can is Blocked with no_progress. M1b launches no
+// second Implementer Attempt for a Phase (there is no retry), so the retry limit is
+// never what stops a Phase there. M3 adds the retries, the move of a Phase to Failed
+// when its retries or time are used up, and the replan limit; the projection
 // already counts replans.
 //
 // # Workflow driver
@@ -230,10 +236,36 @@
 // Run.Execute starts the workflow driver, a part of the control loop (driver.go).
 // The driver is the code that decides which event comes next: it follows every
 // request, worker result and job result of the loop and takes the step that the
-// state of the Run calls for, until the Run is settled (terminal, suspended, or
-// idle with no Attempt and no job running); Execute waits for that and returns the
+// state of the Run calls for, until the Run is settled (terminal, suspended, or idle
+// with no Attempt and no job running); Execute waits for that and returns the
 // state. It commits only through the one commit path above, and only the control
-// loop runs it, so the single-writer rule holds.
+// loop runs it, so the single-writer rule holds. The fixed workflow of M1b (SPEC §6
+// and §18) is these steps, and no transition is added to the tables of M0:
+//
+//   - Created: prepare the Run (driver.go). Create the integration ref at the base
+//     commit and a fresh integration worktree, run the workspace.setup commands, and
+//     run every required check on the base commit (R-VER-04, R-WS-03, R-INT-01).
+//     RunPrepared, or a suspension before any agent is launched;
+//   - StrategySelection: StrategySelected, because M1b delegates no decision to a
+//     Coordinator;
+//   - Planning: one Planner Attempt in the integration worktree, whose output is the
+//     plan: the plan runtime serves a hand-written plan and the engine's runtime
+//     serves a Run without one. PlanGenerated (driver.go);
+//   - PlanValidation: validate the plan against the Planner contract and the frozen
+//     policy and commit PlanAccepted, or block the Run (driver.go);
+//   - Executing: dispatch the Phases whose dependencies are all Accepted, in plan
+//     order, up to execution.maxConcurrency Implementer Attempts at a time (driver.go);
+//     verify each candidate (verify.go); integrate each verified candidate by
+//     fast-forward (integrate.go);
+//   - FinalVerification: verify the final integration commit in a fresh worktree and
+//     complete the Run, or block it (final.go);
+//   - every other state: nothing. A Blocked Run goes on when the user resumes it
+//     (Run.Resume), a Run in RecoveryRequired waits for the reconciliation of M3, and
+//     a Completed or Cancelled Run is final.
+//
+// Two things come before every one of these steps (cancel.go): a cancellation that
+// is under way, and the Attempts that a crash left Scheduled or Running, which are
+// marked Unknown and never launched again (invariant 11).
 //
 // External commands run on the command lane. A job is a goroutine that the loop
 // starts with everything it needs (paths, the commands of the frozen policy, the
@@ -241,27 +273,59 @@
 // internal/workspace and the commands through internal/verification, fills the
 // logs, and reports one result through a channel. It never touches the store, the
 // projected state or the files of the Run, and a job that Close cancelled commits
-// nothing. M1b has one lane: at most one job runs at a time across the Run, because
-// the coordination of resources arrives in M4 and SPEC §10 says to fall back to
-// serial execution when safety cannot be established. Commands are named, from the
-// frozen policy, and run with Options.CommandEnv, the Turn timeout and the grace
-// period of the policy; the engine never builds a shell string (R-VER-02).
+// nothing. M1b has one lane: at most one job runs at a time across the Run, while
+// agent Attempts run concurrently up to maxConcurrency, because the coordination of
+// resources arrives in M4 and SPEC §10 says to fall back to serial execution when
+// safety cannot be established. Commands are named, from the frozen policy, and run
+// with Options.CommandEnv, the Turn timeout and the grace period of the policy; the
+// engine never builds a shell string (R-VER-02). Every run of a command has a
+// directory with a four-digit run number (the smallest that is free), two logs,
+// stdout.log and stderr.log, which the loop creates, and an evidence record,
+// evidence.json, which the loop finalizes in the commit of the event that refers to
+// it. A command that did not exit with code 0, including one that timed out, was cut
+// or never started, is a failed command.
 //
-// Every run of a command has a directory with a four-digit run number (the
-// smallest that is free), two logs, stdout.log and stderr.log, which the loop
-// creates, and an evidence record, evidence.json, which the loop finalizes in the
-// commit of the event that refers to it. A command that did not exit with code 0,
-// including one that timed out, was cut or never started, is a failed command.
+// Scheduling reserves a slot when the launch intent is committed and frees it when
+// the worker's final result is committed after the process was reaped, so a worker
+// never waits for a slot and the processes of every role never exceed maxConcurrency
+// (R-SCH-03, R-SCH-06). With a maxConcurrency of 1 one Phase is in flight at a time
+// (R-SCH-04, pulled forward from M4), so that a sequential plan integrates by
+// fast-forward. Dispatch follows plan order and starts a Phase only when every
+// dependency is Accepted (R-SCH-05, in its basic form).
 //
-// A Run in Created is prepared (R-VER-04, R-WS-03, R-INT-01): the integration ref
-// at the base commit, a fresh integration worktree, the workspace.setup commands,
-// and then every required check on the base commit. The preparation commits
-// RunPrepared with the evidence, or blocks the Run before any agent is launched:
-// RunSuspended to Blocked with missing_environment for a Git failure or a failing
-// setup command, and with baseline_failed for a failing check, in both cases with
-// the resume state Created. StrategySelection passes without a Coordinator, because
-// M1b delegates no decision. The later steps of the workflow (planning, scheduling,
-// verification, integration) are added by the following phases of M1b.
+// A candidate is verified by a job on the lane (verify.go): the change set of the
+// Phase's worktree is determined through a private index, so that the worktree's own
+// files stay as they were, and compared with the change scope, the protected paths
+// and the files that the Implementer reported (a report is compared and never
+// trusted); a change set that is in scope is snapshotted as a candidate commit that a
+// create-only ref anchors, refs/bellona/runs/<run-id>/candidates/<attempt-id>,
+// before any check runs (R-INT-03); and the mandatory checks run on the Phase
+// worktree. PhaseIntegrationQueued follows only when every mandatory check has
+// passed evidence for this candidate (R-VER-01, R-ROLE-02): an agent reports, and
+// only the engine accepts.
+//
+// The loop itself integrates, one candidate at a time and only by fast-forward
+// (integrate.go; R-INT-06, R-INT-09, R-INT-10): PhaseIntegrationStarted records the
+// intent before the integration ref is moved with a compare-and-swap, and
+// PhaseAccepted records the observed value afterwards, so a crash between the two is
+// reconciled from the ref (T-20). A candidate whose base is no longer the
+// integration head is not integrated: M1b never merges (decision OQ2, M4 adds the
+// merge). It stays IntegrationPending, with its commit, its ref and its evidence
+// preserved.
+//
+// When every Phase is Accepted and nothing runs, FinalVerificationStarted (row
+// run-11) starts the final verification (final.go): a fresh worktree final/<round>
+// at the final integration commit, the workspace.setup commands, and then every
+// required check followed by every verificationRef of the plan. Only when they all
+// pass is RunCompleted committed (R-FSM-05), with the integration head as the final
+// commit; the manifest names the integration ref that points at it, which is what a
+// Completed Run reports (R-INT-12).
+//
+// A Run in Created is prepared by one job that runs Git and the commands in order and
+// commits one of RunPrepared, a suspension for a failed setup or a Git failure, or a
+// suspension for a failed baseline, never with an Attempt scheduled. The preparation
+// is not charged to the active time, and a command is bounded by its own timeout. A
+// Run that resumes to Created is prepared again in a new round.
 //
 // Worktrees are created per round (R-WS-02, R-WS-07; worktrees.go). Every worktree
 // that the engine creates lies at <workspace root>/<name>/<round>, with the round
@@ -275,17 +339,72 @@
 // and a later round that ran over it could have a failure masked by it, so every
 // round starts from a fresh checkout of its commit and the earlier rounds stay on
 // disk as they were. An entry that already exists at a round's path, whatever it
-// is, takes that round and is never touched.
+// is, takes that round and is never touched. A user removes the worktrees by hand,
+// with git worktree remove.
+//
+// # Failure endpoints
+//
+// A failure is committed only when no worker and no job runs (a suspended Run has no
+// agent process, SPEC §6.3), and the Run never reaches Completed on any of them. When
+// the driver goes idle with several causes, the precedence is unknown_outcome,
+// missing_environment, limit_reached, no_progress. A Blocked Run resumes with
+// Run.Resume (row run-23) and is blocked again at once when the cause persists
+// (SPEC §6.3). M1b retries nothing, replans nothing and has no Evaluator, so a
+// Phase that failed waits in Recovering and the Run is Blocked with no_progress when
+// no Phase can progress.
+//
+//	failure                                                      the Run ends in (rows of SPEC §6)                                    resumes at
+//	setup or Git fails in the integration worktree               Blocked, missing_environment (run-02)                                Created
+//	a required check fails on the base commit                    Blocked, baseline_failed (run-02), evidence of every check           Created
+//	the Planner Attempt fails, times out or is cancelled         Blocked, limit_reached (run-22)                                      Planning
+//	the plan is invalid                                          Blocked, needs_user (run-22), the reasons in the detail              PlanValidation
+//	an Implementer fails, times out, is cancelled, returns       the Phase waits in Recovering with attempt_failed,                   Executing
+//	  invalid output or reports a status other than implemented    output_invalid or status_reported (phase-04); later the Run
+//	                                                               is Blocked, no_progress (run-13)
+//	a candidate violates the change scope                        Recovering, scope_violation, the scope report (phase-07),            Executing
+//	                                                               nothing snapshotted; later Blocked, no_progress (run-13)
+//	a candidate check fails, times out or is cut                 Recovering, checks_failed, evidence (phase-07), the candidate        Executing
+//	                                                               preserved on its ref; later Blocked, no_progress (run-13)
+//	setup or Git fails in a Phase worktree                       dispatch stops; Blocked, missing_environment (run-22)                Executing
+//	a candidate was made on an older integration head            stays IntegrationPending, preserved; Blocked, no_progress (run-13)   Executing
+//	the integration ref is neither the expected nor the          PhaseSuspended RecoveryRequired (phase-19) and the Run               M3
+//	  target value, or Git leaves it unknown                       RecoveryRequired, unknown_outcome (run-24)
+//	an Attempt ends Unknown, or a crash left it running          AttemptOutcomeUnknown where needed (attempt-10), then as above;      M3
+//	                                                               the Attempt is never launched again (invariant 11)
+//	final verification fails                                     Blocked, needs_user (run-22); missing_environment for a setup        FinalVerification
+//	                                                               failure, limit_reached when the Run time cut a check
+//	the Run time is used up                                      Blocked, limit_reached (run-22)                                      where it was
+//	cancellation: Run.Cancel, the request file, a signal         Cancelled, user_request (run-26), after every Attempt and job ended  -
 //
 // # Scope
 //
 // The engine commits what the workflow driver decides, what a caller proposes in
-// package tests and the outcome of the Attempts that it started. StartAttempt
-// launches an Attempt in a caller-given workspace (AttemptSpec.Workspace), a
-// stand-in until the driver gives every role a Bellona-managed worktree. The Turn
-// and startup timeouts and the grace period reach the runtime in the request, from
-// the frozen policy. Condition guards for the later states, reconciliation and the
-// continuation of a Turn belong to the following phases and milestones.
+// package tests and the outcome of the Attempts that it started. The driver gives
+// every role a Bellona-managed worktree and launches every Attempt through the one
+// path of the control loop; no exported method launches an Attempt in a directory
+// that a caller names, which the tests of this package do through the unexported
+// startAttempt. The Turn and startup timeouts and the grace period reach the runtime
+// in the request, from the frozen policy.
+//
+// What the later milestones add (SPEC §18):
+//
+//   - M2: the Coordinator, the Planner that writes the plan itself (the hand-written
+//     plan is M1b's stand-in), plan approval and questions, per-Phase effort, the
+//     Standard strategy, the commands of the checks in the Implementer's input,
+//     continuation Turns, the completed plan contract and the byproducts of baseline
+//     checks (R-VER-05);
+//   - M3: the independent Evaluator, retries and replanning (the Recovering and
+//     Failed transitions of a Phase, the replan limit, the repair replanning of row
+//     run-16), the Strict strategy, the resume --amend command that records a policy
+//     amendment, and the reconciliation of an Attempt or an integration whose outcome
+//     is unknown (R-REC-03);
+//   - M4: the DAG Scheduler with resource locks and the coordination of commands
+//     beyond one lane, the merge of a candidate whose base is no longer the head
+//     (R-INT-07, R-INT-08, R-INT-11), partial success, and recovery under
+//     concurrency.
+//
+// Condition guards for the later states, reconciliation and the continuation of a
+// Turn belong to those milestones.
 package engine
 
 import (
@@ -316,26 +435,26 @@ var (
 	// call returns an error that wraps ErrRunFailed and the cause. Close the
 	// handle and open the Run again to recover.
 	ErrRunFailed = errors.New("engine: the Run handle stopped after a storage failure; close it and open the Run again")
-	// ErrNoRuntime: StartAttempt was called on an engine without a Runtime, or
-	// Create was given a plan on an engine without a Runtime or without a
+	// ErrNoRuntime: an Attempt was to be launched on an engine without a Runtime,
+	// or Create was given a plan on an engine without a Runtime or without a
 	// PlannerRuntime.
 	ErrNoRuntime = errors.New("engine: no agent runtime is configured")
 	// ErrRuntimeMismatch: the runtime of the engine is not the one that the Run
 	// recorded for the role, or the manifest records no launch settings for the
 	// role. For the Planner of a Run with a hand-written plan the runtime is the
 	// plan runtime: the engine has no PlannerRuntime, or the runtime that it
-	// builds does not have the name that the Run recorded. StartAttempt refuses
+	// builds does not have the name that the Run recorded. The launch refuses
 	// before it commits or launches anything.
 	ErrRuntimeMismatch = errors.New("engine: the runtime of the engine is not the one the Run recorded for the role")
 	// ErrInvalidAttemptSpec: the AttemptSpec cannot be launched, for example
 	// because the workspace is missing, relative, not in clean form or not a
-	// directory. StartAttempt refuses before it commits or launches anything.
+	// directory. The launch refuses before it commits or launches anything.
 	ErrInvalidAttemptSpec = errors.New("engine: the Attempt spec is invalid")
 	// ErrAttemptNotRunning: the Attempt has no running execution in this Run
 	// handle: it has ended, or the handle that launched it is gone. An Open
 	// never touches an Attempt that a crash left uncertain (invariant 11).
 	ErrAttemptNotRunning = errors.New("engine: the Attempt is not running")
-	// ErrLimitReached: StartAttempt refused to launch because a limit of the Run
+	// ErrLimitReached: the launch of an Attempt was refused because a limit of the Run
 	// is exhausted: the Run time limit, the Phase time limit or the retry limit
 	// of the Phase. The error names the limit. Nothing was launched, and the
 	// refusal commits nothing, except that a Run whose time is used up and that

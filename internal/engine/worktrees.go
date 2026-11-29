@@ -127,9 +127,9 @@ func (l *loop) freshWorktree(name string) (string, int, error) {
 // someone placed at a higher number and that is not a directory does not count.
 //
 // A Run that is not prepared, a Run whose evidence does not agree, and a Run whose
-// integration worktree no longer exists get an error. The later phases turn it into
-// a missing_environment suspension: Bellona neither creates the worktree again nor
-// guesses another one. A RunPrepared that was proposed with no evidence by a test
+// integration worktree no longer exists get an error. The driver turns it into
+// a missing_environment suspension of the Planner's launch: Bellona neither creates
+// the worktree again nor guesses another one. A RunPrepared that was proposed with no evidence by a test
 // leaves no worktree, so it ends in the error too.
 func (l *loop) preparedWorktree() (string, error) {
 	if l.state.Run.BaseCommit == "" {

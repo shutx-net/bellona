@@ -28,7 +28,7 @@ type outputContract struct {
 // contracts is the output contract registry, keyed by role. The Implementer has
 // one since M0 and the Planner since M1b, whose output is the plan. The
 // evaluation and decision contracts arrive with the milestones that launch those
-// roles (M2 and M3), so a StartAttempt for another role is refused with
+// roles (M2 and M3), so the launch of an Attempt for another role is refused with
 // ErrNoOutputContract.
 var contracts = map[domain.Role]outputContract{
 	domain.RolePlanner:     {schema: artifact.PlanSchema, validate: validatePlan},
