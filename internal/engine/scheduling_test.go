@@ -526,7 +526,8 @@ func TestDispatchCreatesTheWorktreeAtTheIntegrationHeadAndRunsTheSetup(t *testin
 	}
 
 	// The evidence of the setup: kind setup, in the worktree, at the base commit, for the
-	// Phase. It is recorded, and no event refers to it.
+	// Phase. It is recorded, and AttemptScheduled refers to it, so that it is an artifact of
+	// the Run (SPEC §12.2).
 	dir := domain.SetupDir(domain.PhaseWorktree(1, phase1), 1, "install")
 	ev := readEvidence(t, runDir, dir)
 	if ev.Kind != artifact.CheckKindSetup || ev.Command != "install" || !ev.Passed() || ev.Workspace != worktree ||
@@ -537,8 +538,10 @@ func TestDispatchCreatesTheWorktreeAtTheIntegrationHeadAndRunsTheSetup(t *testin
 		t.Errorf("the setup wrote %q to stdout", got)
 	}
 	evidencePath := domain.CheckEvidencePath(dir)
-	if slices.ContainsFunc(s.Artifacts, func(r domain.ArtifactRef) bool { return r.Path == evidencePath }) {
-		t.Errorf("the setup evidence %s is registered in the state, but no event refers to it", evidencePath)
+	if i := slices.IndexFunc(s.Artifacts, func(r domain.ArtifactRef) bool { return r.Path == evidencePath }); i < 0 {
+		t.Errorf("the setup evidence %s is not registered in the state, but AttemptScheduled refers to it", evidencePath)
+	} else if !slices.Equal(launch.Evidence, []domain.ArtifactRef{s.Artifacts[i]}) {
+		t.Errorf("AttemptScheduled refers to the evidence %+v, want the setup record %+v", launch.Evidence, s.Artifacts[i])
 	}
 
 	// The input: canonical, with the Phase of the accepted plan, no dependency and the

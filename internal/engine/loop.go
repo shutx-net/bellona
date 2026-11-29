@@ -52,7 +52,7 @@ type request struct {
 	ctx     context.Context
 	reply   chan reply
 	payload domain.Payload   // reqPropose
-	files   []newFile        // reqPropose; reqStart: files that the commit of the launch intent also finalizes
+	files   []newFile        // reqPropose; reqStart: the evidence records of the workspace setup, which the commit of the launch intent finalizes and AttemptScheduled refers to
 	spec    AttemptSpec      // reqStart
 	attempt domain.AttemptID // reqAwait, reqCancel
 	hold    domain.RunState  // reqHold
@@ -405,6 +405,7 @@ func (l *loop) commit(payload domain.Payload, files []newFile) (domain.Event, er
 		return domain.Event{}, l.fail(fmt.Sprintf("append %s (seq %d)", ev.Type, ev.Seq), err)
 	}
 	l.state = next
+	l.pruneKept()
 	snapshot, err := projection.EncodeSnapshot(next)
 	if err != nil {
 		return applied, l.fail("encode the snapshot", err)
@@ -528,8 +529,9 @@ const maxWorkspaceBytes = 4096
 //  7. the Attempt binding and the request are built from frozen sources only;
 //  8. AttemptScheduled, the binding file, the input file, when the spec has an
 //     input, and the files of the request (the driver's evidence of the workspace
-//     setup that ran before the launch) are committed: nothing is launched before
-//     the intent is durable;
+//     setup that ran before the launch, which AttemptScheduled refers to in its
+//     Evidence member) are committed: nothing is launched before the intent is
+//     durable;
 //  9. the three Turn logs are created, and a failure stops the Run handle;
 //  10. the data of the worker is registered and the deadline timer is started;
 //  11. the worker starts.
@@ -651,6 +653,11 @@ func (l *loop) startAttempt(req request) reply {
 	}
 	scheduled.Binding = binding.ref
 	intent := append([]newFile{binding.file}, req.files...)
+	for _, f := range req.files {
+		// The evidence of the setup is finalized with the launch intent, and the event
+		// refers to it: a file that no event refers to is no artifact (SPEC §12.2).
+		scheduled.Evidence = append(scheduled.Evidence, refOfFile(f))
+	}
 	if len(spec.Input) > 0 {
 		// The fixed input of the Attempt (R-CTX-02) is finalized in the same commit as
 		// the launch intent, and AttemptScheduled refers to it.
@@ -840,7 +847,9 @@ func (l *loop) timeCut(phase domain.PhaseID, tl config.TimeLimits, now time.Time
 //     still have one: the reconciliation of M3 decides such a Run, so the Run is
 //     not blocked here.
 //
-// A rejected commit is logged by record. Nothing else changes the Run or a Phase:
+// The suspension refers to the evidence of a workspace setup whose launch did not happen, as
+// far as the event holds it (attachKept): the refusal of a launch for this limit can be what
+// ends it. A rejected commit is logged by record. Nothing else changes the Run or a Phase:
 // the Phase and retry limits only refuse launches.
 func (l *loop) checkRunTime(now time.Time) {
 	if l.failed != nil || l.active > 0 {
@@ -866,12 +875,13 @@ func (l *loop) checkRunTime(now time.Time) {
 	if l.state.RunActiveTime(now, timeouts.Turn) < limit {
 		return
 	}
-	l.record(domain.RunSuspended{
+	p, files := l.attachKept(domain.RunSuspended{
 		To:          domain.RunStateBlocked,
 		Reason:      domain.SuspendReasonLimitReached,
 		ResumeState: from,
 		Detail:      fmt.Sprintf("the Run time limit of %s is reached", limit),
-	})
+	}, nil)
+	l.record(p, files...)
 }
 
 // mayDelegate reports whether a role may start host subagents: only the Planner

@@ -683,12 +683,28 @@ func TestIntegrateRefMovedBetweenIntentAndUpdateIsAnUnknownOutcome(t *testing.T)
 	}
 }
 
+// requireIntegrationBlocked fails the test unless phase-01 is still Integrating and the Run is
+// Blocked with missing_environment, resume Executing, with a detail that holds text: the ref is
+// known to be unchanged, so the integration is concluded again after a resume.
+func requireIntegrationBlocked(t *testing.T, s projection.State, text string) {
+	t.Helper()
+	if ph := phaseOf(t, s, phase1); ph.State != domain.PhaseStateIntegrating {
+		t.Errorf("phase-01 is %s, want Integrating: nothing was changed", ph.State)
+	}
+	if sus := suspension(t, s); s.Run.State != domain.RunStateBlocked || sus.Reason != domain.SuspendReasonMissingEnvironment ||
+		sus.ResumeState != domain.RunStateExecuting || !strings.Contains(sus.Detail, text) {
+		t.Errorf("the Run is %s with %+v, want Blocked with missing_environment, resume Executing, whose detail says %q", s.Run.State, sus, text)
+	}
+}
+
 // A Git that fails during the integration. The Git here is a wrapper that fails by a mode that
 // the hook sets after the intent (the preparation and the verification of the Run need a working
 // Git): an update that fails with the ref unchanged leaves the Phase Integrating, blocks the Run
 // with missing_environment, and a resumed Run concludes the integration from the intent that
 // stands; an update that happened although Git reported a failure is accepted; a ref that cannot
-// be read is an unknown outcome.
+// be read, or is not there, before any update leaves the ref as it was and blocks the Run the
+// same way (a resume concludes the integration); a ref that cannot be read after an update
+// failed is an unknown outcome.
 func TestIntegrateGitFailures(t *testing.T) {
 	realGit, err := exec.LookPath("git")
 	if err != nil {
@@ -708,8 +724,14 @@ func TestIntegrateGitFailures(t *testing.T) {
 			}
 		}},
 		{"fail-read", func(t *testing.T, s projection.State) {
+			requireIntegrationBlocked(t, s, "cannot be read")
+		}},
+		{"missing-ref", func(t *testing.T, s projection.State) {
+			requireIntegrationBlocked(t, s, "does not exist")
+		}},
+		{"fail-update-and-read", func(t *testing.T, s projection.State) {
 			if ph := phaseOf(t, s, phase1); ph.State != domain.PhaseStateRecoveryRequired {
-				t.Errorf("phase-01 is %s, want RecoveryRequired: the ref cannot be read", ph.State)
+				t.Errorf("phase-01 is %s, want RecoveryRequired: the update failed and the ref cannot be read", ph.State)
 			}
 			if sus := suspension(t, s); s.Run.State != domain.RunStateRecoveryRequired || sus.Reason != domain.SuspendReasonUnknownOutcome {
 				t.Errorf("the Run is %s with %+v, want RecoveryRequired with unknown_outcome", s.Run.State, sus)
@@ -728,9 +750,13 @@ for a in "$@"; do
       case "$mode" in
         fail-update) echo 'simulated failure of update-ref' >&2; exit 1;;
         apply-then-fail) '%[2]s' "$@"; echo 'simulated failure after update-ref' >&2; exit 1;;
+        fail-update-and-read) echo 'simulated failure of update-ref' >&2; echo fail-update-and-read-unreadable > '%[1]s'; exit 1;;
       esac;;
     rev-parse)
-      case "$mode" in fail-read) echo 'simulated failure of rev-parse' >&2; exit 1;; esac;;
+      case "$mode" in
+        fail-read|fail-update-and-read-unreadable) echo 'simulated failure of rev-parse' >&2; exit 128;;
+        missing-ref) exit 1;; # what rev-parse --verify -q does for a ref that does not exist
+      esac;;
   esac
 done
 exec '%[2]s' "$@"
@@ -763,8 +789,8 @@ exec '%[2]s' "$@"
 			if n := countEvents(t, runDir, domain.EventPhaseAccepted); n != 0 {
 				t.Errorf("%d Phases were accepted, want none", n)
 			}
-			if c.mode != "fail-update" {
-				return
+			if c.mode == "fail-update-and-read" {
+				return // an unknown outcome: nothing resumes in M1b
 			}
 			// The ref is at the expected commit; the user fixes Git and resumes, and the intent
 			// that stands in the journal is concluded: it is not committed again.

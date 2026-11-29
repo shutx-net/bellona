@@ -54,24 +54,32 @@ import (
 // intent and before the update, or after the update and before PhaseAccepted, is therefore
 // reconciled from the ref by the next Execute, and an integration is never repeated
 // blindly: a ref at the target is accepted, a ref at the expected commit is updated, and
-// a ref that is anywhere else, or that cannot be read, is an unknown outcome: the Phase is
-// suspended to RecoveryRequired with the resume state Integrating (row phase-19), and the
-// Run, once nothing runs, to RecoveryRequired with the reason unknown_outcome (row
-// run-24, T-20). The ref is left where it is, and nothing is retried: the reconciliation
-// that resumes such a Run is M3.
+// a ref that is anywhere else is an unknown outcome, and so is a ref that cannot be read
+// after an update was tried or done: the Phase is suspended to RecoveryRequired with the
+// resume state Integrating (row phase-19), and the Run, once nothing runs, to
+// RecoveryRequired with the reason unknown_outcome (row run-24, T-20). The ref is left where
+// it is, and nothing is retried: the reconciliation that resumes such a Run is M3.
 //
-// A Git failure that leaves the ref known is no unknown outcome. When the target's
-// ancestry cannot be checked, or the update fails and the ref is read back at the
-// expected commit, nothing was changed, and the Run is blocked with missing_environment
-// (resume Executing) once nothing runs; a resumed Run reconciles the Phase again from the
-// intent that stands in the journal.
+// A Git failure that leaves the ref known is no unknown outcome, and neither is one before
+// any update. When the first read fails or finds no ref, when the target's ancestry cannot
+// be checked, or when the update fails and the ref is read back at the expected commit,
+// nothing was changed, and the Run is blocked with missing_environment (resume Executing)
+// once nothing runs; a resumed Run reconciles the Phase again from the intent that stands in
+// the journal.
 //
 // The Git calls of one reconciliation run on the loop's goroutine, one after the other, and a
-// Git that does not answer cannot hold the loop for ever: they share a context that ends after
-// four grace periods of the frozen policy (execution.cancelGracePeriod), a read, the check of
-// the ancestry, the update and the read of the result, one grace period each, counted on the
-// engine's clock (Options.After), so that a test with a fake clock controls it like every other
-// timer.
+// Git that does not answer cannot hold the loop for ever: each call gets a context of its own
+// that ends after integrationGitTimeout, counted on the engine's clock (Options.After), so
+// that a test with a fake clock controls it like every other timer. A call that used up its
+// time therefore never takes the read-back that decides what the ref holds with it: that read
+// starts with a fresh context, and the bound has nothing to do with the grace periods of the
+// policy, which are the waits of a staged stop.
+
+// integrationGitTimeout bounds each Git call of the integration step: the read of the ref, the
+// check of the ancestry, the update and each read-back (E-N5, G-F7). It is fixed, because it is
+// no property of the Run: it says how long a local Git may take to answer a question about one
+// ref before the environment is judged broken.
+const integrationGitTimeout = 30 * time.Second
 
 // integrationStage names a point of the integration at which a test stops the loop
 // (Options.integrationHook).
@@ -102,9 +110,9 @@ func (l *loop) integrationSeam(stage integrationStage, id domain.PhaseID) bool {
 	return true
 }
 
-// boundedContext returns a context for a short sequence of Git calls on the loop's goroutine:
-// a child of the loop's context that ends when d has passed on the engine's clock
-// (Options.After), and the function that releases it, which must be called.
+// boundedContext returns a context for a Git call on the loop's goroutine: a child of the
+// loop's context that ends when d has passed on the engine's clock (Options.After), and the
+// function that releases it, which must be called.
 func (l *loop) boundedContext(d time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(l.workCtx)
 	timer, quit := l.eng.after(d), make(chan struct{})
@@ -186,6 +194,14 @@ func (l *loop) startIntegration(revision int, ph projection.Phase) bool {
 	return true
 }
 
+// readIntegrationRef reads the integration ref of the Run with a context of its own, bounded by
+// integrationGitTimeout. It runs on the loop's goroutine.
+func (l *loop) readIntegrationRef() (commit string, found bool, err error) {
+	ctx, cancel := l.boundedContext(integrationGitTimeout)
+	defer cancel()
+	return l.eng.git.ReadRef(ctx, l.manifest.Repository.Root, l.manifest.Repository.IntegrationRef)
+}
+
 // reconcileIntegration concludes the integration of a Phase that is Integrating from the
 // intent in the journal and the integration ref (see the comment of this file). It reports
 // whether it committed an event: PhaseAccepted, or PhaseSuspended for an outcome that is
@@ -196,13 +212,7 @@ func (l *loop) reconcileIntegration(revision int, ph projection.Phase) bool {
 	if intent == (projection.IntegrationIntent{}) {
 		return l.driverFailed(fmt.Errorf("%w: the phase %s is Integrating and the journal records no integration intent", ErrInconsistentRun, ph.ID))
 	}
-	tl, err := l.policy.TimeLimits()
-	if err != nil {
-		return l.driverFailed(fmt.Errorf("%w: %s: %w", ErrInconsistentRun, domain.PolicyPath, err))
-	}
 	git, repo := l.eng.git, l.manifest.Repository
-	ctx, cancel := l.boundedContext(4 * tl.Grace)
-	defer cancel()
 
 	// An outcome that is not known suspends the Phase, and the Run follows when nothing
 	// runs (stepIdle); the ref stays where it is.
@@ -220,20 +230,35 @@ func (l *loop) reconcileIntegration(revision int, ph projection.Phase) bool {
 		l.stopForEnvironment(fmt.Sprintf("the integration of phase %s cannot continue: ", ph.ID)+fmt.Sprintf(format, args...), nil, nil)
 		return false
 	}
-	read := func() (string, bool, error) { return git.ReadRef(ctx, repo.Root, repo.IntegrationRef) }
+	// Every Git call has its own bound (integrationGitTimeout), so that the read-back that
+	// judges a call that ran out of time is never cut by that call's deadline.
+	read := l.readIntegrationRef
+	isAncestor := func(ancestor, commit string) (bool, error) {
+		ctx, cancel := l.boundedContext(integrationGitTimeout)
+		defer cancel()
+		return git.IsAncestor(ctx, repo.Root, ancestor, commit)
+	}
+	updateRef := func(target, expected string) error {
+		ctx, cancel := l.boundedContext(integrationGitTimeout)
+		defer cancel()
+		return git.UpdateRef(ctx, repo.Root, repo.IntegrationRef, target, expected)
+	}
 
+	// Nothing was updated yet, so a ref that cannot be read, or that is not there, leaves
+	// the ref as it was: the Run is blocked for the environment, not for recovery, and a
+	// resume concludes the integration from the intent.
 	cur, found, err := read()
 	switch {
 	case err != nil:
-		return unknown("the integration ref cannot be read: %s", oneLine(err))
+		return unchanged("the integration ref cannot be read, and it was not changed: %s", oneLine(err))
 	case !found:
-		return unknown("the integration ref %s does not exist", repo.IntegrationRef)
+		return unchanged("the integration ref %s does not exist, and nothing was changed; restore it at %s to continue", repo.IntegrationRef, intent.Expected)
 	case cur == string(intent.Target):
 		// The update was done before; the read below confirms it.
 	case cur == string(intent.Expected):
 		// The target must descend from the expected commit, because the update compares
 		// the ref with the expected commit and does not check the ancestry (R-INT-10).
-		descends, err := git.IsAncestor(ctx, repo.Root, string(intent.Expected), string(intent.Target))
+		descends, err := isAncestor(string(intent.Expected), string(intent.Target))
 		switch {
 		case err != nil:
 			return unchanged("the ancestry of the target %s could not be checked, and the integration ref was not changed: %s", intent.Target, oneLine(err))
@@ -243,8 +268,9 @@ func (l *loop) reconcileIntegration(revision int, ph projection.Phase) bool {
 			// backward and never to a commit that does not contain the head.
 			return unknown("the target %s does not descend from the expected commit %s, so the ref is not moved", intent.Target, intent.Expected)
 		}
-		if err := git.UpdateRef(ctx, repo.Root, repo.IntegrationRef, string(intent.Target), string(intent.Expected)); err != nil {
-			// The failed update is judged from the ref that is read back.
+		if err := updateRef(string(intent.Target), string(intent.Expected)); err != nil {
+			// The failed update is judged from the ref that is read back, with a context
+			// of its own: the deadline that stopped the update must not stop the read.
 			after, found, readErr := read()
 			switch {
 			case readErr != nil:
