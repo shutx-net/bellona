@@ -29,10 +29,10 @@ import (
 // the driver makes the Phases of the accepted plan Ready, dispatches them in plan order
 // while a slot is free, prepares a fresh worktree for each dispatch, launches the
 // Implementer Attempt in it with its fixed input, and moves the Phase on when the Attempt
-// ends. The verification of the candidate follows (verify_test.go): the Implementers of
-// these tests change no file, so their candidates are empty, pass the checks of the
-// pipeline configuration (sh scripts that exit 0) and queue the Phase for integration, where
-// it waits (phase 14). Nothing here integrates a candidate.
+// ends. The verification of the candidate follows (verify_test.go) and then the integration
+// (integrate_test.go): the Implementers of these tests change no file, so their candidates are
+// empty, pass the checks of the pipeline configuration (sh scripts that exit 0), are queued and
+// integrated by fast-forward, and the Run goes on to its final verification.
 
 // driven returns a pipeline for a Run with a hand-written plan whose driver is not
 // held, so that it dispatches the Phases. mods change the configuration.
@@ -234,13 +234,15 @@ func maxRunningImplementers(t testing.TB, runDir string) int {
 // ---------------------------------------------------------------------------
 
 // A Phase becomes Ready exactly when every dependency is Accepted (row phase-01,
-// invariant 2): while phase-01 runs, and after it is Verifying, phase-02 stays Pending,
-// and no PhaseReady is committed for it.
+// invariant 2): while phase-01 runs, and while it is verified and integrated, phase-02
+// stays Pending, and no PhaseReady is committed for it before PhaseAccepted.
 func TestScheduleReadyOnlyWhenEveryDependencyIsAccepted(t *testing.T) {
 	started := make(chan fake.Call, 2)
-	gate := make(chan struct{})
+	gates := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
 	output := validOutput(t)
-	rt := fakeRuntime(func(fake.Call) fake.Behavior { return fake.Behavior{Gate: gate, Started: started, Output: output} })
+	rt := fakeRuntime(func(c fake.Call) fake.Behavior {
+		return fake.Behavior{Gate: gates[c.Seq-1], Started: started, Output: output}
+	})
 	p := driven(t, rt)
 	run := p.create(planBytes(t, samplePlan()))
 	runDir := p.runDir(run.ID())
@@ -254,35 +256,41 @@ func TestScheduleReadyOnlyWhenEveryDependencyIsAccepted(t *testing.T) {
 	if got := phaseOf(t, s, phase2).State; got != domain.PhaseStatePending {
 		t.Errorf("phase-02 is %s while phase-01 runs, want Pending", got)
 	}
-	close(gate)
+	close(gates[0])
+	// phase-02 is dispatched only after phase-01 was verified and integrated.
+	receiveCall(t, started, "the Implementer of phase-02")
+	s = stateOf(t, run)
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateAccepted {
+		t.Errorf("phase-01 is %s when phase-02 runs, want Accepted", got)
+	}
+	close(gates[1])
 	s = awaitSettled(t, done)
 
-	// phase-01 is IntegrationPending (its empty candidate passed the verification), which is
-	// not Accepted: phase-02 waits for it, and the driver is idle (the integration of the
-	// next phase takes the Phase on), not blocked.
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
-		t.Errorf("phase-01 is %s, want IntegrationPending", got)
+	for _, id := range []domain.PhaseID{phase1, phase2} {
+		if got := phaseOf(t, s, id).State; got != domain.PhaseStateAccepted {
+			t.Errorf("%s is %s, want Accepted", id, got)
+		}
 	}
-	if got := phaseOf(t, s, phase2).State; got != domain.PhaseStatePending {
-		t.Errorf("phase-02 is %s, want Pending", got)
-	}
-	if s.Run.State != domain.RunStateExecuting || len(s.Run.Suspensions) != 0 {
-		t.Errorf("the Run is %s with %+v, want Executing and idle", s.Run.State, s.Run.Suspensions)
+	if s.Run.State != domain.RunStateCompleted {
+		t.Errorf("the Run is %s with %+v, want Completed", s.Run.State, s.Run.Suspensions)
 	}
 	lines := journalLines(t, runDir)
-	if indexOf(lines, "PhaseReady phase-01") < 0 || indexOf(lines, "PhaseReady phase-02") >= 0 {
-		t.Errorf("the events are %v, want PhaseReady for phase-01 only", lines)
+	ready2, accepted1 := indexOf(lines, "PhaseReady phase-02"), indexOf(lines, string(domain.EventPhaseAccepted))
+	if indexOf(lines, "PhaseReady phase-01") < 0 || ready2 < 0 || ready2 < accepted1 {
+		t.Errorf("the events are %v, want PhaseReady for phase-02 after the first PhaseAccepted", lines)
 	}
-	if rt.Starts() != 1 {
-		t.Errorf("the runtime was started %d times, want once", rt.Starts())
+	if rt.Starts() != 2 {
+		t.Errorf("the runtime was started %d times, want twice", rt.Starts())
 	}
 	equalStates(t, "Replay against the live state", s, replayed(t, runDir))
 }
 
-// Ready Phases are dispatched in plan order, which is not the order of their IDs.
+// Ready Phases are dispatched in plan order, which is not the order of their IDs. With a
+// maxConcurrency of 1 the Phases run one after the other, each integrated before the next is
+// dispatched, so that all three are Accepted and the Run is completed.
 func TestScheduleDispatchesReadyPhasesInPlanOrder(t *testing.T) {
 	rt := completing(t)
-	p := driven(t, rt, withConcurrency(3))
+	p := driven(t, rt, withConcurrency(1))
 	run := p.create(planBytes(t, independentPlan("phase-03", "phase-01", "phase-02")))
 	runDir := p.runDir(run.ID())
 
@@ -302,9 +310,12 @@ func TestScheduleDispatchesReadyPhasesInPlanOrder(t *testing.T) {
 		t.Errorf("PhaseReady came in the order %v and the Attempts were scheduled in the order %v, want the plan order %v", ready, scheduled, want)
 	}
 	for _, id := range []domain.PhaseID{"phase-01", "phase-02", "phase-03"} {
-		if got := phaseOf(t, s, id).State; got != domain.PhaseStateIntegrationPending {
-			t.Errorf("%s is %s, want IntegrationPending", id, got)
+		if got := phaseOf(t, s, id).State; got != domain.PhaseStateAccepted {
+			t.Errorf("%s is %s, want Accepted", id, got)
 		}
+	}
+	if s.Run.State != domain.RunStateCompleted {
+		t.Errorf("the Run is %s with %+v, want Completed", s.Run.State, s.Run.Suspensions)
 	}
 }
 
@@ -380,43 +391,76 @@ func TestSlotsBoundTheImplementersAtMaxConcurrency(t *testing.T) {
 		}
 		sessions[a.SessionID] = true
 	}
-	for _, id := range []domain.PhaseID{"phase-01", "phase-02", "phase-03"} {
-		if got := phaseOf(t, s, id).State; got != domain.PhaseStateIntegrationPending {
-			t.Errorf("%s is %s, want IntegrationPending", id, got)
+	// phase-01 was integrated before the third Phase was dispatched, which therefore started
+	// from the new head and is integrated too; phase-02 started from the old head and is stranded.
+	for id, want := range map[domain.PhaseID]domain.PhaseState{
+		"phase-01": domain.PhaseStateAccepted, "phase-02": domain.PhaseStateIntegrationPending, "phase-03": domain.PhaseStateAccepted,
+	} {
+		if got := phaseOf(t, s, id).State; got != want {
+			t.Errorf("%s is %s, want %s", id, got, want)
 		}
 	}
 }
 
-// With a maxConcurrency of 1 the Scheduler keeps one Phase in flight: the second
-// independent Phase is not dispatched while the first is in flight (here IntegrationPending,
-// R-SCH-04), and the Run is idle, not blocked. With 2 both are dispatched.
+// With a maxConcurrency of 1 the Scheduler keeps one Phase in flight: the second independent
+// Phase is not dispatched while the first is in flight, which ends only when the first is
+// Accepted (R-SCH-04), so every Phase is integrated by fast-forward. With 2 both are
+// dispatched at once, and the one that is integrated second is stranded.
 func TestScheduleMaxConcurrencyOneKeepsOnePhaseInFlight(t *testing.T) {
-	for _, c := range []struct {
-		limit        int
-		second       domain.PhaseState
-		implementers int
-	}{
-		{1, domain.PhaseStateReady, 1},
-		{2, domain.PhaseStateIntegrationPending, 2},
-	} {
-		t.Run(fmt.Sprintf("maxConcurrency %d", c.limit), func(t *testing.T) {
-			rt := completing(t)
-			p := driven(t, rt, withConcurrency(c.limit))
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("maxConcurrency %d", limit), func(t *testing.T) {
+			started := make(chan fake.Call, 2)
+			gates := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+			output := validOutput(t)
+			rt := fakeRuntime(func(c fake.Call) fake.Behavior {
+				return fake.Behavior{Gate: gates[c.Seq-1], Started: started, Output: output}
+			})
+			p := driven(t, rt, withConcurrency(limit))
 			run := p.create(planBytes(t, independentPlan("phase-01", "phase-02")))
+			done := executeAsync(t, run)
 
-			s := execute(t, run)
+			receiveCall(t, started, "the Implementer of phase-01")
+			if limit == 2 {
+				receiveCall(t, started, "the Implementer of phase-02")
+				if got := phaseOf(t, stateOf(t, run), "phase-02").State; got != domain.PhaseStateRunning || rt.Active() != 2 {
+					t.Errorf("phase-02 is %s with %d executions running, want Running and 2", got, rt.Active())
+				}
+			} else {
+				// The slot is taken, and phase-02 is Ready with no Attempt.
+				s := stateOf(t, run)
+				if got := phaseOf(t, s, "phase-02").State; got != domain.PhaseStateReady || rt.Starts() != 1 {
+					t.Errorf("phase-02 is %s with %d executions started, want Ready and 1", got, rt.Starts())
+				}
+			}
+			close(gates[0])
+			if limit == 1 {
+				// The second Phase is dispatched after the first was Accepted.
+				receiveCall(t, started, "the Implementer of phase-02")
+				if got := phaseOf(t, stateOf(t, run), "phase-01").State; got != domain.PhaseStateAccepted {
+					t.Errorf("phase-01 is %s when phase-02 starts, want Accepted", got)
+				}
+			} else {
+				// The end of the first Attempt is committed before the second is released, so that
+				// the first Phase is the one that is verified and integrated first.
+				if _, err := run.AwaitAttempt(testCtx(t), implementerOf(t, stateOf(t, run), "phase-01").ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			close(gates[1])
+			s := awaitSettled(t, done)
 
-			if got := phaseOf(t, s, "phase-01").State; got != domain.PhaseStateIntegrationPending {
-				t.Errorf("phase-01 is %s, want IntegrationPending", got)
+			if got := phaseOf(t, s, "phase-01").State; got != domain.PhaseStateAccepted {
+				t.Errorf("phase-01 is %s, want Accepted", got)
 			}
-			if got := phaseOf(t, s, "phase-02").State; got != c.second {
-				t.Errorf("phase-02 is %s, want %s", got, c.second)
+			second, run2 := domain.PhaseStateAccepted, domain.RunStateCompleted
+			if limit == 2 {
+				second, run2 = domain.PhaseStateIntegrationPending, domain.RunStateBlocked
 			}
-			if rt.Starts() != c.implementers {
-				t.Errorf("%d Implementers were started, want %d", rt.Starts(), c.implementers)
+			if got := phaseOf(t, s, "phase-02").State; got != second {
+				t.Errorf("phase-02 is %s, want %s", got, second)
 			}
-			if s.Run.State != domain.RunStateExecuting || len(s.Run.Suspensions) != 0 {
-				t.Errorf("the Run is %s with %+v, want Executing and idle", s.Run.State, s.Run.Suspensions)
+			if rt.Starts() != 2 || s.Run.State != run2 {
+				t.Errorf("%d Implementers were started and the Run is %s with %+v, want 2 and %s", rt.Starts(), s.Run.State, s.Run.Suspensions, run2)
 			}
 		})
 	}
@@ -537,8 +581,7 @@ func TestDispatchCreatesTheWorktreeAtTheIntegrationHeadAndRunsTheSetup(t *testin
 
 // The Implementer of a Phase gets the results of its accepted dependencies: the summary
 // that the earlier Implementer reported and the commit that integrated it. Its worktree
-// is created at the integration head, which a dependency moved. The commit here is made
-// in the test's repository, because integration is not part of this phase.
+// is created at the integration head, which the integration of the dependency moved.
 func TestDispatchHandsTheResultsOfAcceptedDependenciesToTheImplementer(t *testing.T) {
 	started := make(chan fake.Call, 2)
 	rt := fakeRuntime(func(fake.Call) fake.Behavior {
@@ -547,26 +590,17 @@ func TestDispatchHandsTheResultsOfAcceptedDependenciesToTheImplementer(t *testin
 	p := driven(t, rt)
 	run := p.create(planBytes(t, samplePlan()))
 	runDir := p.runDir(run.ID())
-	base := headOf(t, p.repo)
 	s := execute(t, run)
-	if phaseOf(t, s, phase2).State != domain.PhaseStatePending {
-		t.Fatalf("phase-02 is %s, want Pending", phaseOf(t, s, phase2).State)
-	}
 
-	// The test integrates phase-01 by hand, through the commit path, onto a real commit. The
-	// verification has queued the candidate of phase-01 already.
-	integrated := domain.CommitID(gitrepo.Git(t, p.repo, "commit-tree", "-p", string(base), "-m", "integrated phase-01", "HEAD^{tree}"))
-	a1 := implementerOf(t, s, phase1)
-	queued := phaseOf(t, s, phase1)
-	if queued.State != domain.PhaseStateIntegrationPending {
-		t.Fatalf("phase-01 is %s, want IntegrationPending", queued.State)
+	// The engine integrated phase-01 by fast-forward onto its candidate, and then dispatched
+	// phase-02 from that commit.
+	first := phaseOf(t, s, phase1)
+	integrated := first.IntegrationCommit
+	if first.State != domain.PhaseStateAccepted || integrated == "" || integrated != first.Candidate.Commit {
+		t.Fatalf("phase-01 is %s with the integration commit %q and the candidate %q, want Accepted by fast-forward", first.State, integrated, first.Candidate.Commit)
 	}
-	mustPropose(t, run, domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1, Candidate: queued.Candidate.Commit, Expected: base, Target: integrated})
-	mustPropose(t, run, domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: a1.ID, IntegrationCommit: integrated})
-	s = execute(t, run)
-
-	if got := phaseOf(t, s, phase2).State; got != domain.PhaseStateIntegrationPending {
-		t.Fatalf("phase-02 is %s after its dependency was accepted, want IntegrationPending", got)
+	if got := phaseOf(t, s, phase2).State; got != domain.PhaseStateAccepted {
+		t.Fatalf("phase-02 is %s, want Accepted", got)
 	}
 	lines := journalLines(t, runDir)
 	if ready, accepted := indexOf(lines, "PhaseReady phase-02"), indexOf(lines, string(domain.EventPhaseAccepted)); ready < accepted {
@@ -601,7 +635,7 @@ func TestDispatchHandsTheResultsOfAcceptedDependenciesToTheImplementer(t *testin
 // ---------------------------------------------------------------------------
 
 // Every way an Implementer Attempt can end moves its Phase: implemented to Verifying (and,
-// the candidate being empty and the checks passing, on to IntegrationPending), any
+// the candidate being empty and the checks passing, on to Accepted), any
 // other status to Recovering with status_reported, an output that is invalid to
 // Recovering with output_invalid, and any other failure, a timeout or a cancellation to
 // Recovering with attempt_failed. No retry is ever authorized, and a Run in which the only
@@ -615,7 +649,7 @@ func TestImplementerAttemptEndingsMoveThePhase(t *testing.T) {
 		cause    domain.PhaseRecoveryCause
 		detail   []string
 	}{
-		{"implemented", fake.Behavior{Output: validOutput(t)}, domain.AttemptStateFinished, domain.PhaseStateIntegrationPending, "", nil},
+		{"implemented", fake.Behavior{Output: validOutput(t)}, domain.AttemptStateFinished, domain.PhaseStateAccepted, "", nil},
 		{"needs_replan", fake.Behavior{Output: implementationOutput(t, artifact.StatusNeedsReplan, "the plan is wrong", "split phase-01")},
 			domain.AttemptStateFinished, domain.PhaseStateRecovering, domain.PhaseRecoveryCauseStatusReported,
 			[]string{"reported needs_replan", "the plan is wrong", "split phase-01"}},
@@ -655,14 +689,19 @@ func TestImplementerAttemptEndingsMoveThePhase(t *testing.T) {
 					t.Errorf("the journal holds %s", l)
 				}
 			}
-			if c.phase == domain.PhaseStateIntegrationPending {
-				// The Phase went through Verifying, and the verification queued it.
-				n := len(lines)
-				if want := string(domain.EventPhaseVerificationStarted) + " phase-01"; lines[n-2] != want || lines[n-1] != string(domain.EventPhaseIntegrationQueued) {
-					t.Errorf("the last events are %q, want %q and then %s", lines[n-2:], want, domain.EventPhaseIntegrationQueued)
+			if c.phase == domain.PhaseStateAccepted {
+				// The Phase went through Verifying, the verification queued it, and the
+				// integration accepted it; the Run was verified and completed.
+				want := []string{
+					string(domain.EventPhaseVerificationStarted) + " phase-01", string(domain.EventPhaseIntegrationQueued),
+					string(domain.EventPhaseIntegrationStarted), string(domain.EventPhaseAccepted),
+					string(domain.EventFinalVerificationStarted), string(domain.EventRunCompleted),
 				}
-				if s.Run.State != domain.RunStateExecuting || len(s.Run.Suspensions) != 0 {
-					t.Errorf("the Run is %s with %+v, want Executing and idle", s.Run.State, s.Run.Suspensions)
+				if n := len(lines); n < len(want) || !slices.Equal(lines[n-len(want):], want) {
+					t.Errorf("the last events are %q, want %q", lines, want)
+				}
+				if s.Run.State != domain.RunStateCompleted || len(s.Run.Suspensions) != 0 {
+					t.Errorf("the Run is %s with %+v, want Completed", s.Run.State, s.Run.Suspensions)
 				}
 				return
 			}
@@ -1101,8 +1140,8 @@ func TestDispatchSetupFailureBlocksTheRunWithMissingEnvironment(t *testing.T) {
 	mustPropose(t, run, domain.RunResumed{To: domain.RunStateExecuting})
 	s = execute(t, run)
 
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
-		t.Fatalf("phase-01 is %s after the resume, want IntegrationPending (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateAccepted {
+		t.Fatalf("phase-01 is %s after the resume, want Accepted (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
 	}
 	round2 := p.worktreeRound(run, name, 2)
 	if rounds := p.worktreeRounds(run, name); !slices.Equal(rounds, []int{1, 2}) {
@@ -1226,8 +1265,8 @@ func TestDispatchClosedDuringTheSetupLeavesItsRoundBehind(t *testing.T) {
 	s := execute(t, reopened)
 
 	round2 := p.worktreeRound(run, name, 2)
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
-		t.Fatalf("phase-01 is %s after the second dispatch, want IntegrationPending (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateAccepted {
+		t.Fatalf("phase-01 is %s after the second dispatch, want Accepted (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
 	}
 	if rounds := p.worktreeRounds(run, name); !slices.Equal(rounds, []int{1, 2}) {
 		t.Errorf("the rounds are %v, want [1 2]", rounds)

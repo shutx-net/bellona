@@ -261,6 +261,7 @@ import (
 	"time"
 
 	"github.com/shutx-net/bellona/internal/agent"
+	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/manifest"
 	"github.com/shutx-net/bellona/internal/storage"
 	"github.com/shutx-net/bellona/internal/workspace"
@@ -431,6 +432,13 @@ type Options struct {
 	// log, with the Run-relative path of the log; a non-nil error stands for a
 	// failed creation. Tests only.
 	createLogErr func(rel string) error
+	// integrationHook, when set, is asked at two points of an integration, after
+	// PhaseIntegrationStarted is committed (stageIntent) and after the integration
+	// ref was moved (stageUpdated), with the Phase. A non-nil error stands for a
+	// crash: the handle stops as after a storage failure, with the journal and the
+	// ref as they are. The hook may also change the repository, as a process outside
+	// Bellona would, and return nil. Tests only.
+	integrationHook func(stage integrationStage, phase domain.PhaseID) error
 	// recordVersions, when set, replaces the contract versions that Create
 	// records in the manifest. Tests only.
 	recordVersions *manifest.Versions
@@ -458,6 +466,7 @@ type Engine struct {
 	commandEnv []string
 
 	createLogErr      func(rel string) error
+	integrationHook   func(stage integrationStage, phase domain.PhaseID) error
 	recordVersions    *manifest.Versions
 	supportedVersions *manifest.Versions
 }
@@ -479,6 +488,7 @@ func New(opts Options) (*Engine, error) {
 		plannerRuntime:    opts.PlannerRuntime,
 		commandEnv:        slices.Clone(opts.CommandEnv),
 		createLogErr:      opts.createLogErr,
+		integrationHook:   opts.integrationHook,
 		recordVersions:    opts.recordVersions,
 		supportedVersions: opts.supportedVersions,
 	}

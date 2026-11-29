@@ -610,8 +610,9 @@ func TestVerifyQueuesACleanCandidate(t *testing.T) {
 
 	a := implementerOf(t, s, phase1)
 	ph := phaseOf(t, s, phase1)
-	if ph.State != domain.PhaseStateIntegrationPending || s.Run.State != domain.RunStateExecuting || len(s.Run.Suspensions) != 0 {
-		t.Fatalf("the Phase is %s and the Run %s with %+v, want IntegrationPending and an idle Run", ph.State, s.Run.State, s.Run.Suspensions)
+	// The verified candidate was integrated by fast-forward, and the Run completed.
+	if ph.State != domain.PhaseStateAccepted || s.Run.State != domain.RunStateCompleted || len(s.Run.Suspensions) != 0 {
+		t.Fatalf("the Phase is %s and the Run %s with %+v, want Accepted and a Completed Run", ph.State, s.Run.State, s.Run.Suspensions)
 	}
 
 	// The candidate commit.
@@ -698,8 +699,9 @@ func TestVerifyQueuesACleanCandidate(t *testing.T) {
 		t.Errorf("the worktree has staged changes: %s", got)
 	}
 	requireCheckoutUntouched(t, p.repo, before)
-	if got := journalLines(t, runDir); got[len(got)-2] != "PhaseVerificationStarted phase-01" || got[len(got)-1] != "PhaseIntegrationQueued" {
-		t.Errorf("the last events are %v", got[len(got)-2:])
+	lines := journalLines(t, runDir)
+	if at := slices.Index(lines, "PhaseVerificationStarted phase-01"); at < 0 || lines[at+1] != "PhaseIntegrationQueued" {
+		t.Errorf("the events are %v, want PhaseIntegrationQueued right after PhaseVerificationStarted", lines)
 	}
 	equalStates(t, "Replay against the live state", s, replayed(t, runDir))
 }
@@ -767,9 +769,9 @@ func TestVerifyWithoutMandatoryChecksQueuesWithTheScopeReportOnly(t *testing.T) 
 
 	a := implementerOf(t, s, phase1)
 	queued := eventOf[domain.PhaseIntegrationQueued](t, runDir)
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending ||
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateAccepted ||
 		len(queued.Evidence) != 1 || queued.Evidence[0].Path != domain.ScopeReportPath(a.ID, 1) {
-		t.Errorf("the Phase is %s with the evidence %+v, want IntegrationPending with the scope report only", got, queued.Evidence)
+		t.Errorf("the Phase is %s with the evidence %+v, want Accepted with the scope report only", got, queued.Evidence)
 	}
 }
 
@@ -908,8 +910,8 @@ func TestVerifyProtectedFiles(t *testing.T) {
 			a := implementerOf(t, s, phase1)
 			ph := phaseOf(t, s, phase1)
 			if len(c.protected) == 0 {
-				if ph.State != domain.PhaseStateIntegrationPending {
-					t.Fatalf("the Phase is %s (cause %q), want IntegrationPending", ph.State, ph.RecoveryCause)
+				if ph.State != domain.PhaseStateAccepted {
+					t.Fatalf("the Phase is %s (cause %q), want Accepted", ph.State, ph.RecoveryCause)
 				}
 				return
 			}
@@ -1199,8 +1201,8 @@ func TestVerifyReportedFilesThatDifferAreRecordedOnly(t *testing.T) {
 	s := execute(t, run)
 
 	a := implementerOf(t, s, phase1)
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
-		t.Fatalf("the Phase is %s, want IntegrationPending: a report that differs is no failure", got)
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateAccepted {
+		t.Fatalf("the Phase is %s, want Accepted: a report that differs is no failure", got)
 	}
 	rep := readScopeReport(t, runDir, a.ID, 1)
 	if !slices.Equal(rep.Unreported, []string{"alpha/a.txt"}) || !slices.Equal(rep.ReportedUnchanged, []string{"alpha/ghost.txt", "docs/ghost.md"}) || rep.Violation() {
@@ -1232,8 +1234,8 @@ func TestVerifyAnImplementerCommitIsTheParentOfTheCandidate(t *testing.T) {
 
 	a := implementerOf(t, s, phase1)
 	ph := phaseOf(t, s, phase1)
-	if ph.State != domain.PhaseStateIntegrationPending {
-		t.Fatalf("the Phase is %s (cause %q), want IntegrationPending", ph.State, ph.RecoveryCause)
+	if ph.State != domain.PhaseStateAccepted {
+		t.Fatalf("the Phase is %s (cause %q), want Accepted", ph.State, ph.RecoveryCause)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -1263,8 +1265,8 @@ func TestVerifyNeverRunsHooks(t *testing.T) {
 
 	s := execute(t, run)
 
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
-		t.Fatalf("the Phase is %s, want IntegrationPending", got)
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateAccepted {
+		t.Fatalf("the Phase is %s, want Accepted", got)
 	}
 	if got := hookMarks(t, marks); got != "" {
 		t.Errorf("hooks ran:\n%s", got)
@@ -1339,8 +1341,8 @@ func TestVerifyGitFailureLeavesThePhaseVerifyingAndBlocksTheRun(t *testing.T) {
 	mu.Unlock()
 	mustPropose(t, run, domain.RunResumed{To: domain.RunStateExecuting})
 	s = execute(t, run)
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
-		t.Errorf("the Phase is %s after the repair, want IntegrationPending (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateAccepted {
+		t.Errorf("the Phase is %s after the repair, want Accepted (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
 	}
 }
 
@@ -1389,8 +1391,8 @@ func TestVerifyReusesTheCandidateThatAnInterruptedVerificationLeft(t *testing.T)
 	s = execute(t, reopened)
 
 	ph := phaseOf(t, s, phase1)
-	if ph.State != domain.PhaseStateIntegrationPending || string(ph.Candidate.Commit) != commit || string(ph.Candidate.Tree) != tree {
-		t.Fatalf("the Phase is %s with the candidate %+v, want IntegrationPending with the candidate %s of tree %s", ph.State, ph.Candidate, commit, tree)
+	if ph.State != domain.PhaseStateAccepted || string(ph.Candidate.Commit) != commit || string(ph.Candidate.Tree) != tree {
+		t.Fatalf("the Phase is %s with the candidate %+v, want Accepted with the candidate %s of tree %s", ph.State, ph.Candidate, commit, tree)
 	}
 	if got := gitrepo.Git(t, p.repo, "rev-parse", ref); got != commit {
 		t.Errorf("the candidate ref moved from %s to %s", commit, got)
@@ -1429,8 +1431,14 @@ func TestVerifyReusesTheCandidateThatAnInterruptedVerificationLeft(t *testing.T)
 	if _, err := os.Stat(filepath.Join(runDir, filepath.FromSlash(domain.CheckLogPath(domain.CandidateCheckDir(a.ID, 1, "unit-tests"), domain.LogStdout)))); err != nil {
 		t.Errorf("the log of the cancelled run is gone: %v", err)
 	}
-	if now := len(readEvents(t, runDir)); now != events+1 {
-		t.Errorf("%d events were committed after the reopen, want only PhaseIntegrationQueued", now-events)
+	// The verification commits PhaseIntegrationQueued and nothing else of its own; the
+	// integration and the completion of the Run follow it.
+	after := eventTypes(t, runDir)[events:]
+	if want := []domain.EventType{
+		domain.EventPhaseIntegrationQueued, domain.EventPhaseIntegrationStarted, domain.EventPhaseAccepted,
+		domain.EventFinalVerificationStarted, domain.EventRunCompleted,
+	}; !slices.Equal(after, want) {
+		t.Errorf("the events committed after the reopen are %v, want %v", after, want)
 	}
 }
 
@@ -1577,8 +1585,8 @@ func TestVerifyRoundThatCrashedAfterTheScopeReportLeavesItsNumberTaken(t *testin
 	s = execute(t, reopened)
 
 	ph := phaseOf(t, s, phase1)
-	if ph.State != domain.PhaseStateIntegrationPending || string(ph.Candidate.Commit) != commit {
-		t.Fatalf("the Phase is %s with the candidate %+v, want IntegrationPending with the candidate %s of the crashed round", ph.State, ph.Candidate, commit)
+	if ph.State != domain.PhaseStateAccepted || string(ph.Candidate.Commit) != commit {
+		t.Fatalf("the Phase is %s with the candidate %+v, want Accepted with the candidate %s of the crashed round", ph.State, ph.Candidate, commit)
 	}
 	queued := eventOf[domain.PhaseIntegrationQueued](t, runDir)
 	if len(queued.Evidence) != 1 || queued.Evidence[0].Path != domain.ScopeReportPath(a.ID, 2) {
@@ -1593,8 +1601,14 @@ func TestVerifyRoundThatCrashedAfterTheScopeReportLeavesItsNumberTaken(t *testin
 	if got := gitrepo.Git(t, p.repo, "rev-parse", ref); got != commit {
 		t.Errorf("the candidate ref moved from %s to %s", commit, got)
 	}
-	if now := len(readEvents(t, runDir)); now != events+1 {
-		t.Errorf("%d events were committed after the reopen, want only PhaseIntegrationQueued", now-events)
+	// The verification commits PhaseIntegrationQueued and nothing else of its own; the
+	// integration and the completion of the Run follow it.
+	after := eventTypes(t, runDir)[events:]
+	if want := []domain.EventType{
+		domain.EventPhaseIntegrationQueued, domain.EventPhaseIntegrationStarted, domain.EventPhaseAccepted,
+		domain.EventFinalVerificationStarted, domain.EventRunCompleted,
+	}; !slices.Equal(after, want) {
+		t.Errorf("the events committed after the reopen are %v, want %v", after, want)
 	}
 }
 

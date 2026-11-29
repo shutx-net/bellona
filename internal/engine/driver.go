@@ -38,10 +38,13 @@ import (
 //   - Planning: run the Planner Attempt and commit its plan candidate (below);
 //   - PlanValidation: validate the plan candidate and commit PlanAccepted, or
 //     block the Run (below);
-//   - Executing: schedule the Phases of the accepted plan and verify their candidates
-//     (below, and verify.go);
-//   - every other state: nothing yet; the integration and the final verification
-//     arrive in the next phases of M1b.
+//   - Executing: schedule the Phases of the accepted plan, verify their candidates and
+//     integrate them (below, verify.go and integrate.go), and start the final
+//     verification when every Phase is Accepted (final.go);
+//   - FinalVerification: verify the final integration commit and complete the Run, or
+//     block it (final.go);
+//   - every other state: nothing; the cancellation and the resume arrive in the next
+//     phases of M1b.
 //
 // A step never calls advance, and it commits events only through the one commit
 // path of the loop. A commit that the reducer or the contract refuses is a bug of
@@ -200,6 +203,15 @@ import (
 // scope_violation or checks_failed (rows phase-06 and phase-07). verify.go describes it.
 // A Phase in Recovering waits there: no retry is ever authorized.
 //
+// A verified candidate is integrated by the loop itself, one at a time (stepIntegrate, which
+// follows the verification and precedes the dispatch): a Phase that is Integrating is
+// concluded first, and otherwise the first IntegrationPending Phase in plan order whose
+// candidate was made on the integration head is integrated by fast-forward (rows phase-12
+// and phase-13); a candidate that was made on another commit stays IntegrationPending.
+// integrate.go describes it. When every Phase is Accepted and nothing runs, the driver
+// commits FinalVerificationStarted (row run-11, stepFinalStart), and the Run is in
+// FinalVerification, where final.go takes over.
+//
 // Dispatch stops, for the Phases that are not dispatched yet and for as long as the cause
 // lasts, when an Attempt or a Phase is in an unknown state or a crash left an Attempt
 // without a worker (the state says so, so a replay agrees) and when a setup command in a
@@ -211,10 +223,11 @@ import (
 // Run time limit (limit_reached, the existing checkRunTime), and no_progress (Blocked, row
 // run-13) when nothing runs, no Phase can be made Ready, dispatched, verified or
 // integrated, and not every Phase is Accepted; a Phase that is Recovering after an
-// Attempt, a scope or a check failure counts as waiting. A Phase that is Evaluating,
-// IntegrationPending or Integrating, and a Running Phase that has no worker (a crash left
-// it), keep the driver idle instead: the integration is the next phase of M1b, and a
-// crash is reconciled by Open and Execute, not decided here. A Verifying Phase keeps it
+// Attempt, a scope or a check failure counts as waiting, and so does an IntegrationPending
+// Phase whose candidate was made on another commit than the integration head (stranded:
+// M1b merges nothing, decision OQ2). A Phase that is Evaluating or Integrating, and a
+// Running Phase that has no worker (a crash left it), keep the driver idle instead: a crash
+// is reconciled by Open and Execute, not decided here. A Verifying Phase keeps it
 // idle only while an Attempt that a crash left without a worker holds dispatch back;
 // otherwise it is verified. A launch that the Phase time limit or the retry limit refuses
 // leaves the Phase Ready and counts as no progress.
@@ -233,6 +246,8 @@ const (
 	jobDispatch
 	// jobVerify verifies the candidate of a Phase in Verifying (runVerify).
 	jobVerify
+	// jobFinal verifies the final integration commit in a fresh worktree (runFinal).
+	jobFinal
 )
 
 // laneJob is the job on the command lane, as the loop knows it.
@@ -248,6 +263,7 @@ type jobResult struct {
 	prepare  prepareOutcome  // jobPrepare
 	dispatch dispatchOutcome // jobDispatch
 	verify   verifyOutcome   // jobVerify
+	final    finalOutcome    // jobFinal
 }
 
 // startJob starts fn as the job of the command lane. The lane must be free. fn
@@ -287,12 +303,14 @@ func (l *loop) handleJob(res jobResult) {
 		l.job.cancel() // releases the context
 		l.job = nil
 	}
-	prep, ver := l.sched.prep, l.sched.verify
+	prep, ver, fin := l.sched.prep, l.sched.verify, l.sched.final
 	switch res.kind {
 	case jobDispatch:
 		l.sched.prep = nil // the slot of the Phase is free again, whatever the result says
 	case jobVerify:
 		l.sched.verify = nil
+	case jobFinal:
+		l.sched.final = nil
 	}
 	switch {
 	case l.failed != nil:
@@ -309,6 +327,8 @@ func (l *loop) handleJob(res jobResult) {
 		l.finishDispatch(prep, res.dispatch)
 	case jobVerify:
 		l.finishVerify(ver, res.verify)
+	case jobFinal:
+		l.finishFinal(fin, res.final)
 	}
 }
 
@@ -401,6 +421,8 @@ func (l *loop) step() bool {
 		return l.stepPlanValidation()
 	case s == domain.RunStateExecuting:
 		return l.stepExecuting()
+	case s == domain.RunStateFinalVerification:
+		return l.stepFinalVerification()
 	}
 	return false
 }
@@ -890,6 +912,9 @@ type scheduling struct {
 	// verify is the Phase whose candidate the job on the command lane verifies; nil
 	// when the lane runs no verification (verify.go).
 	verify *verifying
+	// final is the final verification that the job on the command lane works for; nil
+	// when the lane runs none (final.go).
+	final *finalizing
 }
 
 // dispatching is the Phase that the dispatch job prepares and everything that the
@@ -1054,7 +1079,13 @@ func (l *loop) stepExecuting() bool {
 	if !ok {
 		return l.driverFailed(fmt.Errorf("%w: the Run is Executing and has no Plan Revision", ErrInconsistentRun))
 	}
-	if l.stepEnded(rev) || l.stepReady(rev) || l.stepVerify(rev) || l.stepDispatch(rev) {
+	if l.stepEnded(rev) || l.stepReady(rev) || l.stepVerify(rev) || l.stepIntegrate(rev) {
+		return true
+	}
+	if l.failed != nil || l.driveErr != nil {
+		return false // the integration stopped the handle or the driver: nothing starts after it
+	}
+	if l.stepFinalStart(rev) || l.stepDispatch(rev) {
 		return true
 	}
 	return l.stepIdle(rev)
@@ -1480,12 +1511,12 @@ func (l *loop) launchImplementer(prep *dispatching, evidence []newFile) {
 	}
 }
 
-// stepIdle takes the step of a Run in Executing when nothing was done: when no worker
-// and no job runs, the first of these that applies, in this order (see Scheduling in
-// the comment on the driver): an unknown outcome suspends the Run as RecoveryRequired,
-// a missing environment suspends it as Blocked with the evidence, the Run time limit
-// blocks it (checkRunTime), and a Run in which nothing can progress is blocked with
-// no_progress. It reports whether it committed an event.
+// stepIdle takes the step of a Run in Executing or FinalVerification when nothing was
+// done: when no worker and no job runs, the first of these that applies, in this order (see
+// Scheduling in the comment on the driver): an unknown outcome suspends the Run as
+// RecoveryRequired, a missing environment suspends it as Blocked with the evidence, the Run
+// time limit blocks it (checkRunTime), and a Run in Executing in which nothing can progress
+// is blocked with no_progress. It reports whether it committed an event.
 func (l *loop) stepIdle(rev projection.Revision) bool {
 	if l.active > 0 {
 		return false
@@ -1512,7 +1543,9 @@ func (l *loop) stepIdle(rev projection.Revision) bool {
 }
 
 // describeUncertain says in one sentence which Attempts and Phases have an unknown
-// outcome, for the detail of the suspension.
+// outcome, for the detail of the suspension. A Phase whose integration is not concluded
+// (the journal records its intent) names the intent: the integration ref and the commits
+// that it was to move between.
 func (l *loop) describeUncertain(rev projection.Revision) string {
 	var parts []string
 	for _, a := range l.state.Attempts {
@@ -1521,28 +1554,40 @@ func (l *loop) describeUncertain(rev projection.Revision) string {
 		}
 	}
 	for _, ph := range rev.Phases {
-		if ph.State == domain.PhaseStateRecoveryRequired {
-			parts = append(parts, "the phase "+string(ph.ID))
+		if ph.State != domain.PhaseStateRecoveryRequired {
+			continue
 		}
+		if in := ph.Integration; in != (projection.IntegrationIntent{}) {
+			parts = append(parts, fmt.Sprintf("the integration of the phase %s, which was to move %s from %s to %s",
+				ph.ID, l.manifest.Repository.IntegrationRef, in.Expected, in.Target))
+			continue
+		}
+		parts = append(parts, "the phase "+string(ph.ID))
 	}
 	return "the outcome of an external execution is not known (" + strings.Join(parts, ", ") +
 		"), and nothing is launched again before it is reconciled"
 }
 
 // noProgress reports whether nothing can make progress in a Run in Executing in which
-// no worker and no job runs, and why. A Phase that is in flight (Running, Evaluating,
-// IntegrationPending or Integrating) keeps the driver idle: a Running Phase here has no
-// worker, which only a crash leaves, and the others are for the integration of the next
-// phase of M1b. A Verifying Phase keeps it idle only while an Attempt that a crash left
-// without a worker holds the verification back (stepVerify); in any other case nothing
-// runs for a Verifying Phase, which is stuck. A Run whose Phases are all Accepted is not
-// stuck either: it is ready for the final verification. Otherwise no Phase can be made
-// Ready, dispatched, verified or integrated, and the detail names every Phase that is not
-// Accepted with its state, for a Recovering Phase the cause, and for a Ready Phase the
-// limit that refused its launch.
+// no worker and no job runs, and why. A Phase that is in flight (Running, Evaluating or
+// Integrating) keeps the driver idle: a Running Phase here has no worker, which only a crash
+// leaves, and an Integrating Phase is concluded by the integration step, not decided here. A
+// Verifying Phase keeps it idle only while an Attempt that a crash left without a worker holds
+// the verification back (stepVerify); in any other case nothing runs for a Verifying Phase,
+// which is stuck. An IntegrationPending Phase whose candidate was made on the integration head
+// keeps it idle too, because the integration takes it next; one whose candidate was made on
+// another commit is stranded: it can never be integrated by fast-forward, and M1b does not
+// merge (decision OQ2), so it is stuck, with its candidate, ref and evidence preserved. A Run
+// whose Phases are all Accepted is not stuck either: it is ready for the final verification.
+// Otherwise no Phase can be made Ready, dispatched, verified or integrated, and the detail names
+// every Phase that is not Accepted with its state, for a Recovering Phase the cause, for a
+// Ready Phase the limit that refused its launch, and for a stranded Phase its candidate, the
+// commit that it was made on and the head.
 func (l *loop) noProgress(rev projection.Revision) (string, bool) {
 	var waiting []string
+	head := l.state.Run.IntegrationHead
 	for _, ph := range rev.Phases {
+		var text string
 		switch {
 		case ph.State == domain.PhaseStateAccepted:
 			continue
@@ -1550,18 +1595,25 @@ func (l *loop) noProgress(rev projection.Revision) (string, bool) {
 			if l.leftWithoutWorker() {
 				return "", false
 			}
+		case ph.State == domain.PhaseStateIntegrationPending:
+			if !stranded(ph, head) {
+				return "", false
+			}
+			text = strandedText(ph, head)
 		case inFlight(ph.State):
 			return "", false
 		}
-		text := fmt.Sprintf("%s %s", ph.ID, ph.State)
-		switch ph.State {
-		case domain.PhaseStateRecovering:
-			if ph.RecoveryCause != "" {
-				text += " (" + string(ph.RecoveryCause) + ")"
-			}
-		case domain.PhaseStateReady:
-			if why := l.refusal(ph.ID); why != "" {
-				text += " (not dispatched: " + why + ")"
+		if text == "" {
+			text = fmt.Sprintf("%s %s", ph.ID, ph.State)
+			switch ph.State {
+			case domain.PhaseStateRecovering:
+				if ph.RecoveryCause != "" {
+					text += " (" + string(ph.RecoveryCause) + ")"
+				}
+			case domain.PhaseStateReady:
+				if why := l.refusal(ph.ID); why != "" {
+					text += " (not dispatched: " + why + ")"
+				}
 			}
 		}
 		waiting = append(waiting, text)
