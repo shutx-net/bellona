@@ -62,7 +62,7 @@ func (v *limitsEnv) ready(t *testing.T, phases ...domain.PhaseID) *Run {
 // runtime is a slowLaunch. It returns the Attempt.
 func (v *limitsEnv) start(t *testing.T, run *Run, phase domain.PhaseID, deadline time.Duration) domain.AttemptID {
 	t.Helper()
-	id, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase))
+	id, err := run.startAttempt(testCtx(t), implementerSpec(t, phase))
 	if err != nil {
 		t.Fatalf("StartAttempt for %s: %v", phase, err)
 	}
@@ -142,7 +142,7 @@ func (v *limitsEnv) requireRefused(t *testing.T, run *Run, rt *fake.Runtime, pha
 	runDir := v.runDir(run.ID())
 	before, events := fileSet(t, runDir), len(readEvents(t, runDir))
 	starts, timers := rt.Starts(), v.fc.Pending()
-	_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase))
+	_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase))
 	requireIs(t, err, ErrLimitReached)
 	if !strings.Contains(err.Error(), names) {
 		t.Errorf("the refusal %q does not name %q", err, names)
@@ -517,7 +517,7 @@ func TestDeadlineNamesTheNearestLimit(t *testing.T) {
 		mustPropose(t, run, domain.PolicyAmended{Changes: []domain.LimitChange{{Limit: domain.LimitTimeout, Previous: "2h0m0s", New: "unlimited"}}})
 		mustPropose(t, run, domain.RunResumed{To: domain.RunStateExecuting})
 
-		id, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		id, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -554,7 +554,7 @@ func TestPolicyAmendmentOfTheRunTimeLimitLetsTheRunContinue(t *testing.T) {
 	mustPropose(t, run, domain.RunResumed{To: domain.RunStateExecuting})
 	events := len(readEvents(t, runDir))
 	starts := rt.Starts()
-	_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase2))
+	_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase2))
 	requireIs(t, err, ErrLimitReached)
 	if !strings.Contains(err.Error(), "Run time limit of 30m0s") {
 		t.Errorf("the refusal %q does not name the Run time limit", err)
@@ -601,7 +601,7 @@ func TestRunTimeLimitBlocksTheRunOnlyWhenNothingRuns(t *testing.T) {
 
 	// The limit is used up, and the execution has not ended: refuse, and do not block.
 	events := len(readEvents(t, runDir))
-	_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase2))
+	_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase2))
 	requireIs(t, err, ErrLimitReached)
 	if got := len(readEvents(t, runDir)); got != events {
 		t.Errorf("the refusal committed %d events while an execution was still running", got-events)
@@ -651,7 +651,7 @@ func TestCrashedAttemptIsChargedUpToTheTurnTimeoutAndPreventsTheBlock(t *testing
 	}
 
 	before, events, starts := fileSet(t, runDir), len(readEvents(t, runDir)), rt.Starts()
-	_, err := reopened.StartAttempt(testCtx(t), implementerSpec(t, phase2))
+	_, err := reopened.startAttempt(testCtx(t), implementerSpec(t, phase2))
 	requireIs(t, err, ErrLimitReached)
 	if !strings.Contains(err.Error(), "Run time limit of 1h0m0s") {
 		t.Errorf("the refusal %q does not name the Run time limit", err)

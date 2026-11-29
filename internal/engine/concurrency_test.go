@@ -113,7 +113,7 @@ func TestConcurrentAttempts(t *testing.T) {
 	for _, p := range phases {
 		go func() {
 			<-release
-			id, err := run.StartAttempt(ctx, implementerSpec(t, p))
+			id, err := run.startAttempt(ctx, implementerSpec(t, p))
 			results <- started4{p, id, err}
 		}()
 	}
@@ -298,7 +298,7 @@ func TestConcurrentStartAttemptForOnePhase(t *testing.T) {
 	for range callers {
 		go func() {
 			<-release
-			id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
+			id, err := run.startAttempt(ctx, implementerSpec(t, phase1))
 			outcomes <- outcome{id, err}
 		}()
 	}

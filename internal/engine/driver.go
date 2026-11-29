@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/shutx-net/bellona/internal/artifact"
 	"github.com/shutx-net/bellona/internal/domain"
+	"github.com/shutx-net/bellona/internal/fsm"
 	"github.com/shutx-net/bellona/internal/manifest"
+	"github.com/shutx-net/bellona/internal/projection"
+	"github.com/shutx-net/bellona/internal/strictjson"
 	"github.com/shutx-net/bellona/internal/verification"
 	"github.com/shutx-net/bellona/internal/workspace"
 )
@@ -29,8 +33,11 @@ import (
 //   - Created: prepare the Run (below);
 //   - StrategySelection: commit StrategySelected, because M1b delegates no
 //     decision to a Coordinator (SPEC §6);
-//   - every other state: nothing yet; the Planner, the Phases and the
-//     verification arrive in the next phases of M1b.
+//   - Planning: run the Planner Attempt and commit its plan candidate (below);
+//   - PlanValidation: validate the plan candidate and commit PlanAccepted, or
+//     block the Run (below);
+//   - every other state: nothing yet; the Phases and the verification arrive in
+//     the next phases of M1b.
 //
 // A step never calls advance, and it commits events only through the one commit
 // path of the loop. A commit that the reducer or the contract refuses is a bug of
@@ -84,6 +91,60 @@ import (
 // setup command or a check left in the worktree of an earlier round can neither
 // block a later round nor reach its baseline checks, and the files of the earlier
 // round, its worktree, its evidence and its logs, stay as they were.
+
+// # Planning
+//
+// No transition is added for the plan (SPEC §18): the Run passes through Planning
+// and PlanValidation by the rows run-03 to run-07 and run-22.
+//
+// In Planning the driver launches one Planner Attempt in the integration worktree
+// of the prepared Run (preparedWorktree), at the base commit, with the fixed input of
+// the role (artifact.PlannerInput, R-CTX-02: the request of the task, the workspace,
+// the base commit and the names of the configured commands, which the plan's
+// verificationRefs may use) as attempts/<id>/input.json and its rendering as the
+// instructions. The runtime that serves the Attempt is chosen by runtimeFor, from the
+// manifest: the Planner-only plan runtime of a Run with a hand-written plan, built
+// from the plan that the Run froze, or the engine's runtime. The driver decides what
+// comes next from the projected state only, never from the workers it started, so an
+// Attempt that a crash left Scheduled or Running is not launched again (invariant
+// 11):
+//
+//   - Scheduled or Running: nothing. A worker of this handle will report it; one
+//     that a crash left has no worker, and what to do about it is reconciliation, not
+//     the driver's step;
+//   - Finished: commit PlanGenerated with the Attempt's output (row run-04);
+//   - Failed, TimedOut or Cancelled: commit RunSuspended to Blocked, reason
+//     limit_reached, resume Planning (row run-22). The Run-wide retry limit of the
+//     Planner is zero in M1b, so a resumed Run that has no Planner Attempt to wait for
+//     is blocked again at once (SPEC §6.3): the Planner is not launched a second
+//     time;
+//   - Unknown: once no worker and no job runs, commit RunSuspended to
+//     RecoveryRequired, reason unknown_outcome, resume Planning (row run-24);
+//   - no Attempt yet: launch one. A launch that cannot happen ends in a suspension
+//     too, so that Execute never returns without saying why nothing runs: a missing
+//     or unusable integration worktree, a runtime that the Run did not record for the
+//     Planner, an engine without that runtime and the like block the Run with
+//     missing_environment, resume Planning, and a limit that refuses the launch with
+//     limit_reached.
+//
+// M1b never returns to Planning after PlanGenerated (no retry, no replanning, no
+// change request), so the latest Planner Attempt of a Run in Planning is always one
+// that has not produced the plan under validation. The milestones that add those
+// returns must tell a Finished Attempt that was used already from one that was not.
+//
+// In PlanValidation the driver reads the plan candidate that PlanGenerated named,
+// through the store, decodes and validates it with the contract of the Planner, and
+// checks that every verificationRef names a command of the frozen policy
+// (resolveVerificationRefs). A valid plan is written, in its canonical form, at
+// plans/rev-0001/plan.json and committed with PlanAccepted, with the Phases in plan
+// order (row run-07; the row that asks for approval, run-06, is never taken because
+// M1b requires requirePlanApproval to be false, checkAvailable). An invalid plan, or
+// one that no longer decodes, ends in RunSuspended to Blocked, reason needs_user,
+// resume PlanValidation (row run-22): only the user can change a plan, and M1b has
+// no Planner retry (run-05 is never taken). A Run that is resumed without a change is
+// blocked again with the same detail. The Planner contract already refuses a plan
+// that does not decode or validate, so a plan that the engine's Planner returned
+// reaches this step only with a verificationRef that the policy does not define.
 
 // jobKind says what a job on the command lane does.
 type jobKind int
@@ -233,10 +294,16 @@ func (l *loop) step() bool {
 	switch s := l.state.Run.State; {
 	case s.Terminal(), s.Suspended():
 		return false
+	case l.holdAt != "" && s == l.holdAt:
+		return false // a test pinned the driver to this state (holdDriverAt)
 	case s == domain.RunStateCreated:
 		return l.prepare()
 	case s == domain.RunStateStrategySelection:
 		return l.driverCommit(domain.StrategySelected{})
+	case s == domain.RunStatePlanning:
+		return l.stepPlanning()
+	case s == domain.RunStatePlanValidation:
+		return l.stepPlanValidation()
 	}
 	return false
 }
@@ -483,6 +550,201 @@ func (l *loop) finishPrepare(out prepareOutcome) {
 }
 
 // oneLine returns the message of err on one line.
-func oneLine(err error) string {
-	return strings.Join(strings.Fields(err.Error()), " ")
+func oneLine(err error) string { return oneLineText(err.Error()) }
+
+// oneLineText returns s with every run of white space, line breaks included,
+// replaced by one space, and no white space at either end.
+func oneLineText(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// ---------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------
+
+// suspendRun commits RunSuspended from the current state of the Run to the
+// suspended state that the reason leads to, resuming at the state that the Run
+// leaves. It commits only when no worker and no job runs (a suspended Run has no
+// agent process, SPEC §6.3) and reports whether it committed. The detail is cut to
+// what an event holds.
+func (l *loop) suspendRun(reason domain.SuspendReason, detail string) bool {
+	if l.active > 0 {
+		return false
+	}
+	return l.driverCommit(domain.RunSuspended{
+		To:          reason.Target(),
+		Reason:      reason,
+		ResumeState: l.state.Run.State,
+		Detail:      shorten(detail, domain.MaxTextBytes),
+	})
+}
+
+// latestPlanner returns the latest Planner Attempt of the Run, in commit order.
+func (l *loop) latestPlanner() (projection.Attempt, bool) {
+	for i := len(l.state.Attempts) - 1; i >= 0; i-- {
+		if a := l.state.Attempts[i]; a.Role == domain.RolePlanner {
+			return a, true
+		}
+	}
+	return projection.Attempt{}, false
+}
+
+// stepPlanning takes the step of a Run in Planning, decided by the latest Planner
+// Attempt in the projected state (see the comment on the driver). It reports
+// whether it committed an event.
+func (l *loop) stepPlanning() bool {
+	a, ok := l.latestPlanner()
+	if !ok {
+		return l.launchPlanner()
+	}
+	switch a.State {
+	case domain.AttemptStateFinished:
+		return l.driverCommit(domain.PlanGenerated{AttemptID: a.ID, Artifact: a.Output})
+	case domain.AttemptStateFailed, domain.AttemptStateTimedOut, domain.AttemptStateCancelled:
+		// The fixed words come first: the detail is cut to what an event holds.
+		return l.suspendRun(domain.SuspendReasonLimitReached, "M1b does not retry the Planner: "+describePlanner(a))
+	case domain.AttemptStateUnknown:
+		return l.suspendRun(domain.SuspendReasonUnknownOutcome,
+			fmt.Sprintf("the outcome of the Planner Attempt %s is not known, and the Planner is not run again before the Attempt is reconciled", a.ID))
+	}
+	// Scheduled and Running: a worker reports them, or a crash left them, which is
+	// not for this step to decide. WaitingForUser and Abandoned cannot arise in M1b.
+	return false
+}
+
+// describePlanner says in one sentence how the Planner Attempt ended, for the
+// detail of a suspension.
+func describePlanner(a projection.Attempt) string {
+	switch a.State {
+	case domain.AttemptStateTimedOut:
+		return fmt.Sprintf("the Planner Attempt %s timed out", a.ID)
+	case domain.AttemptStateCancelled:
+		return fmt.Sprintf("the Planner Attempt %s was cancelled", a.ID)
+	}
+	var how []string
+	if a.Outcome != "" {
+		how = append(how, "outcome "+string(a.Outcome))
+	}
+	if a.ErrorClass != "" {
+		how = append(how, "error class "+string(a.ErrorClass))
+	}
+	text := fmt.Sprintf("the Planner Attempt %s failed", a.ID)
+	if len(how) > 0 {
+		text += " (" + strings.Join(how, ", ") + ")"
+	}
+	if detail := oneLineText(a.Detail); detail != "" {
+		text += ": " + detail
+	}
+	return text
+}
+
+// launchPlanner launches the Planner Attempt of a Run in Planning that has none:
+// in the integration worktree of the prepared Run, with its fixed input and the
+// instructions that are rendered from it. A launch that cannot happen ends in a
+// suspension of the Run, never in silence. It reports whether it committed an event.
+func (l *loop) launchPlanner() bool {
+	worktree, err := l.preparedWorktree()
+	if err != nil {
+		return l.suspendRun(domain.SuspendReasonMissingEnvironment, "the Planner has no integration worktree to run in: "+oneLine(err))
+	}
+	in, data, err := l.plannerInput(worktree)
+	if err != nil {
+		return l.suspendRun(domain.SuspendReasonMissingEnvironment, "the input of the Planner cannot be built: "+oneLine(err))
+	}
+	rep := l.startAttempt(request{kind: reqStart, ctx: l.workCtx, spec: AttemptSpec{
+		Role:         domain.RolePlanner,
+		Instructions: in.Instructions(),
+		Workspace:    worktree,
+		BaseCommit:   in.BaseCommit,
+		Input:        data,
+	}})
+	switch {
+	case rep.err == nil:
+		return true // AttemptScheduled is committed, and the Attempt runs
+	case l.failed != nil:
+		return false // a storage failure stopped the handle, and fail answered the waiters
+	case l.state.Run.State != domain.RunStatePlanning:
+		return true // the launch was refused for the Run time and the Run was blocked (checkRunTime)
+	case errors.Is(rep.err, projection.ErrInvalidEvent), errors.Is(rep.err, fsm.ErrIllegalTransition):
+		// The driver proposed something that the reducer refuses: a bug of the driver,
+		// not a state of the Run that a user could change.
+		return l.driverFailed(fmt.Errorf("engine: the workflow driver could not launch the Planner: %w", rep.err))
+	case errors.Is(rep.err, ErrLimitReached):
+		return l.suspendRun(domain.SuspendReasonLimitReached, "the Planner cannot be launched: "+oneLine(rep.err))
+	}
+	return l.suspendRun(domain.SuspendReasonMissingEnvironment, "the Planner cannot be launched: "+oneLine(rep.err))
+}
+
+// plannerInput builds the fixed input of the Planner (R-CTX-02) for the worktree:
+// the request of the task, which it reads through the store, the worktree and the
+// base commit of the Run, and the sorted names of every command of the frozen
+// policy. It validates the input, because the rendering of the instructions does
+// not, and encodes it canonically, which is what the engine stores.
+func (l *loop) plannerInput(worktree string) (artifact.PlannerInput, []byte, error) {
+	raw, err := l.store.ReadArtifact(l.state.Run.Task)
+	if err != nil {
+		return artifact.PlannerInput{}, nil, fmt.Errorf("read the task: %w", err)
+	}
+	task, err := artifact.DecodeTask(raw)
+	if err != nil {
+		return artifact.PlannerInput{}, nil, fmt.Errorf("decode the task: %w", err)
+	}
+	checks := slices.Sorted(maps.Keys(l.policy.Commands))
+	if checks == nil {
+		checks = []string{} // the member is required: an empty list, never null
+	}
+	in := artifact.PlannerInput{
+		SchemaVersion: artifact.RoleInputSchemaVersion,
+		Request:       task.Request,
+		Workspace:     worktree,
+		BaseCommit:    l.state.Run.BaseCommit,
+		Checks:        checks,
+	}
+	if err := in.Validate(); err != nil {
+		return artifact.PlannerInput{}, nil, err
+	}
+	data, err := strictjson.EncodeIndent(in)
+	if err != nil {
+		return artifact.PlannerInput{}, nil, fmt.Errorf("encode the input: %w", err)
+	}
+	return in, data, nil
+}
+
+// stepPlanValidation takes the step of a Run in PlanValidation (see the comment on
+// the driver): the plan candidate is valid and accepted as the next Plan Revision,
+// or the Run is blocked for the user. It reports whether it committed an event.
+func (l *loop) stepPlanValidation() bool {
+	pending := l.state.Run.PendingPlan
+	data, err := l.store.ReadArtifact(pending)
+	if err != nil {
+		return l.suspendRun(domain.SuspendReasonMissingEnvironment, "the plan under validation cannot be read: "+oneLine(err))
+	}
+	plan, canonical, err := l.checkPlan(data)
+	if err != nil {
+		return l.suspendRun(domain.SuspendReasonNeedsUser, "the plan is invalid: "+oneLine(err))
+	}
+	revision := l.state.Run.PlanRevision + 1
+	file := newFile{Path: domain.PlanPath(revision), Data: canonical}
+	return l.driverCommit(domain.PlanAccepted{
+		Revision: revision,
+		Plan:     refOfFile(file),
+		Phases:   plan.PhaseDefinitions(),
+	}, file)
+}
+
+// checkPlan validates a plan candidate: it decodes and validates it with the
+// contract of the Planner (the size bound, artifact.DecodePlan) and checks that
+// every verificationRef names a command of the frozen policy. It returns the plan
+// and its canonical encoding, which is what the Run stores as the plan revision.
+func (l *loop) checkPlan(data []byte) (artifact.Plan, []byte, error) {
+	canonical, err := validatePlan(data)
+	if err != nil {
+		return artifact.Plan{}, nil, err
+	}
+	plan, err := artifact.DecodePlan(canonical)
+	if err != nil {
+		return artifact.Plan{}, nil, err
+	}
+	if err := resolveVerificationRefs(plan, l.policy.Commands); err != nil {
+		return artifact.Plan{}, nil, err
+	}
+	return plan, canonical, nil
 }

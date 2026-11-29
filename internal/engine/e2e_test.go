@@ -163,7 +163,7 @@ func (v *e2eEnv) ready(t *testing.T, phases ...domain.PhaseID) *Run {
 // scenario, and drains it at the end of the test.
 func (v *e2eEnv) start(t *testing.T, run *Run, phase domain.PhaseID, workspace string, sc claudestub.Scenario) domain.AttemptID {
 	t.Helper()
-	id, err := run.StartAttempt(testCtx(t), AttemptSpec{
+	id, err := run.startAttempt(testCtx(t), AttemptSpec{
 		Role: domain.RoleImplementer, PhaseID: phase, Workspace: workspace, BaseCommit: testBase, Instructions: v.instructions(sc),
 	})
 	if err != nil {
@@ -1159,7 +1159,7 @@ func TestE2ECrashBetweenLaunchIntentAndConfirmedLaunch(t *testing.T) {
 	}
 
 	// A second launch for the Phase is refused: the Phase is Running for the first.
-	_, err = reopened.StartAttempt(testCtx(t), AttemptSpec{
+	_, err = reopened.startAttempt(testCtx(t), AttemptSpec{
 		Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, BaseCommit: testBase, Instructions: v.instructions(claudestub.Scenario{}),
 	})
 	requireIs(t, err, fsm.ErrIllegalTransition)

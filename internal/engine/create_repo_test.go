@@ -740,7 +740,7 @@ func TestCreatePlanRuntimeRecords(t *testing.T) {
 // as the tests of M1a launch an Implementer, and waits for it.
 func startPlanner(t *testing.T, run *Run, base domain.CommitID) (domain.AttemptID, launched) {
 	t.Helper()
-	id, err := run.StartAttempt(testCtx(t), AttemptSpec{
+	id, err := run.startAttempt(testCtx(t), AttemptSpec{
 		Role: domain.RolePlanner, Instructions: "Plan the change.", Workspace: t.TempDir(), BaseCommit: base,
 	})
 	if err != nil {
@@ -830,7 +830,7 @@ func TestPlannerOnlyPlanRuntimeLeavesTheOtherRolesToTheEngine(t *testing.T) {
 	run := p.create(planBytes(t, samplePlan()))
 	driveToExecuting(t, run, phase1)
 	readyPhase(t, run, phase1)
-	id, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+	id, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -847,7 +847,7 @@ func TestPlannerOnlyPlanRuntimeLeavesTheOtherRolesToTheEngine(t *testing.T) {
 	// Roles without an output contract are still refused, whatever serves them.
 	spec := implementerSpec(t, phase1)
 	spec.Role = domain.RoleEvaluator
-	if _, err := run.StartAttempt(testCtx(t), spec); !errors.Is(err, ErrNoOutputContract) {
+	if _, err := run.startAttempt(testCtx(t), spec); !errors.Is(err, ErrNoOutputContract) {
 		t.Errorf("an Evaluator Attempt: %v", err)
 	}
 }
@@ -914,7 +914,7 @@ func TestPlannerAttemptRefusedWithoutTheRecordedPlanRuntime(t *testing.T) {
 		t.Helper()
 		reopened, _ := p.open(eng, id, OpenParams{})
 		before := fileSet(t, p.runDir(id))
-		_, err := reopened.StartAttempt(testCtx(t), AttemptSpec{
+		_, err := reopened.startAttempt(testCtx(t), AttemptSpec{
 			Role: domain.RolePlanner, Instructions: "Plan.", Workspace: t.TempDir(), BaseCommit: base,
 		})
 		if err == nil {
@@ -950,7 +950,7 @@ func TestPlannerAttemptRefusedWithoutTheRecordedPlanRuntime(t *testing.T) {
 		reopened, _ := p.open(eng, id, OpenParams{})
 		spec := AttemptSpec{Role: domain.RolePlanner, Instructions: "Plan.", Workspace: t.TempDir(), BaseCommit: base}
 		before := fileSet(t, p.runDir(id))
-		if _, err := reopened.StartAttempt(testCtx(t), spec); err == nil || !strings.Contains(err.Error(), "no plan runtime today") {
+		if _, err := reopened.startAttempt(testCtx(t), spec); err == nil || !strings.Contains(err.Error(), "no plan runtime today") {
 			t.Fatalf("StartAttempt with a failing constructor: %v", err)
 		}
 		sameFiles(t, "the refused launch", before, fileSet(t, p.runDir(id)))
@@ -958,7 +958,7 @@ func TestPlannerAttemptRefusedWithoutTheRecordedPlanRuntime(t *testing.T) {
 		hook.mu.Lock()
 		hook.err = nil
 		hook.mu.Unlock()
-		id2, err := reopened.StartAttempt(testCtx(t), spec)
+		id2, err := reopened.startAttempt(testCtx(t), spec)
 		if err != nil {
 			t.Fatalf("StartAttempt after the constructor works: %v", err)
 		}

@@ -17,7 +17,7 @@ func completeRun(t *testing.T, v *env) domain.RunID {
 	run := v.create()
 	driveToExecuting(t, run, phase1)
 	readyPhase(t, run, phase1)
-	id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
+	id, err := run.startAttempt(ctx, implementerSpec(t, phase1))
 	if err != nil {
 		t.Fatal(err)
 	}

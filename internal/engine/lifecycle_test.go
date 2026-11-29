@@ -68,7 +68,7 @@ func TestLifecycleCompletes(t *testing.T) {
 
 	spec := implementerSpec(t, phase1)
 	spec.Instructions, spec.Model, spec.Effort = "do it", "m-1", "high"
-	id, err := run.StartAttempt(ctx, spec)
+	id, err := run.startAttempt(ctx, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestLifecycleCompletes(t *testing.T) {
 	if _, err := run.propose(ctx, domain.PhaseReady{Revision: 1, PhaseID: phase1}); !errors.Is(err, projection.ErrInvalidEvent) {
 		t.Errorf("a proposal after Completed: %v", err)
 	}
-	if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, projection.ErrInvalidEvent) {
+	if _, err := run.startAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, projection.ErrInvalidEvent) {
 		t.Errorf("StartAttempt after Completed: %v", err)
 	}
 	sameFiles(t, "rejected proposals after Completed", before, fileSet(t, runDir))
@@ -272,7 +272,7 @@ func TestLifecycleCompletes(t *testing.T) {
 	if _, err := run.State(ctx); !errors.Is(err, ErrClosed) {
 		t.Errorf("State after Close: %v", err)
 	}
-	if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, ErrClosed) {
+	if _, err := run.startAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, ErrClosed) {
 		t.Errorf("StartAttempt after Close: %v", err)
 	}
 	if _, err := run.propose(ctx, domain.PhaseReady{Revision: 1, PhaseID: phase1}); !errors.Is(err, ErrClosed) {
@@ -512,7 +512,7 @@ func TestAttemptOutcomes(t *testing.T) {
 			readyPhase(t, run, phase1)
 			scheduledAt := len(readEvents(t, runDir))
 
-			id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
+			id, err := run.startAttempt(ctx, implementerSpec(t, phase1))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -605,7 +605,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		for _, role := range []domain.Role{domain.RoleEvaluator, domain.RoleCoordinator, "reviewer"} {
 			spec := implementerSpec(t, phase1)
 			spec.Role = role
-			_, err := run.StartAttempt(testCtx(t), spec)
+			_, err := run.startAttempt(testCtx(t), spec)
 			requireIs(t, err, ErrNoOutputContract)
 		}
 		sameFiles(t, "refused StartAttempt", before, fileSet(t, v.runDir(run.ID())))
@@ -620,7 +620,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		run := v.create()
 		driveToExecuting(t, run, phase1)
 		before := fileSet(t, v.runDir(run.ID()))
-		_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, fsm.ErrIllegalTransition)
 		sameFiles(t, "StartAttempt for a Pending Phase", before, fileSet(t, v.runDir(run.ID())))
 		if rt.Starts() != 0 {
@@ -635,7 +635,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		driveToExecuting(t, run, phase1)
 		readyPhase(t, run, phase1)
 		for _, phase := range []domain.PhaseID{"phase-99", ""} {
-			_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase))
+			_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase))
 			requireIs(t, err, projection.ErrInvalidEvent)
 		}
 		if rt.Starts() != 0 {
@@ -663,7 +663,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		} {
 			spec := implementerSpec(t, phase1)
 			spec.BaseCommit = base
-			_, err := run.StartAttempt(testCtx(t), spec)
+			_, err := run.startAttempt(testCtx(t), spec)
 			if !errors.Is(err, ErrInvalidAttemptSpec) || !errors.Is(err, domain.ErrInvalidID) {
 				t.Errorf("%s: StartAttempt = %v, want ErrInvalidAttemptSpec and ErrInvalidID", name, err)
 			}
@@ -685,7 +685,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		// A commit of 64 digits (a SHA-256 repository) is valid.
 		long := implementerSpec(t, phase1)
 		long.BaseCommit = domain.CommitID(strings.Repeat("ab", 32))
-		id, err := run.StartAttempt(testCtx(t), long)
+		id, err := run.startAttempt(testCtx(t), long)
 		if err != nil {
 			t.Fatalf("a base commit of 64 digits: %v", err)
 		}
@@ -708,7 +708,7 @@ func TestStartAttemptGuards(t *testing.T) {
 			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, BaseCommit: testBase, Effort: strings.Repeat("e", 257)},
 			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, BaseCommit: testBase, Model: "bad\xffmodel"},
 		} {
-			_, err := run.StartAttempt(testCtx(t), spec)
+			_, err := run.startAttempt(testCtx(t), spec)
 			requireIs(t, err, projection.ErrInvalidEvent)
 			requireIs(t, err, strictjson.ErrInvalidValue)
 		}
@@ -723,7 +723,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		// The longest model name that the binding holds is accepted.
 		longest := implementerSpec(t, phase1)
 		longest.Model = strings.Repeat("m", 256)
-		id, err := run.StartAttempt(testCtx(t), longest)
+		id, err := run.startAttempt(testCtx(t), longest)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -736,7 +736,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		rt := completing(t)
 		v := newEnv(t, rt)
 		run := v.create()
-		_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, projection.ErrInvalidEvent)
 		if rt.Starts() != 0 {
 			t.Errorf("the runtime was started %d times", rt.Starts())
@@ -749,7 +749,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		driveToExecuting(t, run, phase1)
 		readyPhase(t, run, phase1)
 		before := fileSet(t, v.runDir(run.ID()))
-		_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, ErrNoRuntime)
 		sameFiles(t, "StartAttempt without a runtime", before, fileSet(t, v.runDir(run.ID())))
 	})
@@ -762,7 +762,7 @@ func TestStartAttemptGuards(t *testing.T) {
 		readyPhase(t, run, phase1)
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, context.Canceled) {
+		if _, err := run.startAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, context.Canceled) {
 			t.Fatalf("StartAttempt with a cancelled context: %v", err)
 		}
 		if s := stateOf(t, run); len(attemptsOfRole(s, domain.RoleImplementer)) != 0 || rt.Starts() != 0 {
@@ -1052,7 +1052,7 @@ func TestLifecycleCloseWaitsForRunningAttempts(t *testing.T) {
 	runDir := v.runDir(run.ID())
 	driveToExecuting(t, run, phase1)
 	readyPhase(t, run, phase1)
-	id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
+	id, err := run.startAttempt(ctx, implementerSpec(t, phase1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1068,7 +1068,7 @@ func TestLifecycleCloseWaitsForRunningAttempts(t *testing.T) {
 		_, err := run.propose(ctx, completedAt(testBase))
 		return errors.Is(err, ErrClosed)
 	})
-	if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, ErrClosed) {
+	if _, err := run.startAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, ErrClosed) {
 		t.Errorf("StartAttempt while closing: %v", err)
 	}
 	select {
@@ -1110,7 +1110,7 @@ func TestLifecycleCloseGivesUp(t *testing.T) {
 	runDir := v.runDir(run.ID())
 	driveToExecuting(t, run, phase1)
 	readyPhase(t, run, phase1)
-	id, err := run.StartAttempt(ctx, implementerSpec(t, phase1))
+	id, err := run.startAttempt(ctx, implementerSpec(t, phase1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1162,14 +1162,14 @@ func TestStartAttemptRecordsTheBaseCommit(t *testing.T) {
 	base := commitFrom("the commit that this worktree starts from")
 	spec := implementerSpec(t, phase1)
 	spec.BaseCommit = base
-	id, err := run.StartAttempt(ctx, spec)
+	id, err := run.startAttempt(ctx, spec)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Another Attempt starts from another commit.
 	other := implementerSpec(t, phase2)
 	other.BaseCommit = commitFrom("another commit")
-	second, err := run.StartAttempt(ctx, other)
+	second, err := run.startAttempt(ctx, other)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -123,6 +123,10 @@ type pipeline struct {
 	// Git with its isolated environment, the command environment and the plan
 	// runtime hook.
 	base func(*Options)
+	// hold, when set, is a Run state in which the driver of every Run that create
+	// or open returns stops (holdDriverAt), so that a test of an earlier part of the
+	// workflow stays valid when a later part is added to the driver.
+	hold domain.RunState
 }
 
 // newPipeline makes a pipeline whose engine has rt as its runtime (nil means
@@ -233,7 +237,28 @@ func (p *pipeline) create(plan []byte) *Run {
 		p.t.Fatalf("Create: %v", err)
 	}
 	closeAtEnd(p.t, run)
+	p.pinDriver(run)
 	return run
+}
+
+// pinDriver pins the driver of the Run to the state of p.hold, when it is set.
+func (p *pipeline) pinDriver(run *Run) {
+	p.t.Helper()
+	if p.hold == "" {
+		return
+	}
+	if err := run.holdDriverAt(testCtx(p.t), p.hold); err != nil {
+		p.t.Fatalf("holdDriverAt(%s): %v", p.hold, err)
+	}
+}
+
+// open opens a Run with the engine and closes it when the test ends, like env.open,
+// and pins its driver to the state of p.hold, when it is set.
+func (p *pipeline) open(eng *Engine, id domain.RunID, params OpenParams) (*Run, OpenReport) {
+	p.t.Helper()
+	run, rep := p.env.open(eng, id, params)
+	p.pinDriver(run)
+	return run, rep
 }
 
 // refusal is a Create that was refused, for the checks on its error.

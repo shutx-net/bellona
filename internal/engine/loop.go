@@ -39,6 +39,7 @@ const (
 	reqAwait
 	reqCancel
 	reqExecute
+	reqHold
 	reqClose
 )
 
@@ -52,6 +53,7 @@ type request struct {
 	files   []newFile        // reqPropose
 	spec    AttemptSpec      // reqStart
 	attempt domain.AttemptID // reqAwait, reqCancel
+	hold    domain.RunState  // reqHold
 }
 
 // reply is the answer to a request.
@@ -108,8 +110,14 @@ type loop struct {
 	driving   bool
 	executing []chan reply
 	driveErr  error
-	desc      agent.Description // what the runtime reported about itself
-	hasDesc   bool              // desc is set
+	// holdAt, when set, is a Run state in which the driver takes no step: it
+	// stops there and Execute returns. It is set by holdDriverAt and exists for
+	// the tests of this package, which pin the driver to the part of the workflow
+	// that they examine; nothing in the engine sets it.
+	holdAt domain.RunState
+
+	desc    agent.Description // what the runtime reported about itself
+	hasDesc bool              // desc is set
 	// plan is the Planner-only runtime of a Run with a hand-written plan. Create
 	// hands it over; after Open the loop builds it at the first launch of the
 	// Planner. nil until then, and for a Run without a plan.
@@ -151,7 +159,7 @@ type planServing struct {
 // configuration that the Run froze (policy.json). It returns the handle. desc is
 // the description that Create already obtained from the runtime, so that a
 // created Run describes the runtime once; it is nil for a Run that Open resumes,
-// which describes the runtime at its first StartAttempt. A Run that Open resumes
+// which describes the runtime at its first launch of an Attempt. A Run that Open resumes
 // builds the plan runtime of a hand-written plan at the first launch of the
 // Planner (runtimeFor).
 func (e *Engine) startRun(id domain.RunID, store *storage.Store, state projection.State, m manifest.Manifest, policy config.Config, desc *agent.Description) *Run {
@@ -299,6 +307,9 @@ func (l *loop) handle(req request) {
 		req.reply <- reply{err: l.cancelAttempt(req.attempt)}
 	case reqExecute:
 		l.execute(req)
+	case reqHold:
+		l.holdAt = req.hold
+		req.reply <- reply{}
 	}
 }
 
@@ -471,13 +482,15 @@ const turnNumber = 1
 // the Turn record hold.
 const maxWorkspaceBytes = 4096
 
-// startAttempt serves a StartAttempt request, in this order:
+// startAttempt serves a request to launch an Attempt (the driver's and, in the
+// tests, Run.startAttempt's), in this order:
 //
 //  1. the guards: the handle is open and has not failed, the role has an output
 //     contract, the engine has a runtime (unless the plan runtime serves the
 //     role);
-//  2. the workspace is an absolute, clean path of an existing directory and the
-//     base commit is a valid commit ID (ErrInvalidAttemptSpec);
+//  2. the workspace is an absolute, clean path of an existing directory, the
+//     input, when there is one, fits an artifact, and the base commit is a valid
+//     commit ID (ErrInvalidAttemptSpec);
 //  3. the runtime that serves the role is found and described, the first time (a
 //     created Run already has the descriptions), and the manifest records this
 //     runtime for the role (runtimeFor, ErrRuntimeMismatch);
@@ -487,8 +500,8 @@ const maxWorkspaceBytes = 4096
 //  5. the frozen role definition is read and verified by its hash;
 //  6. the Attempt ID and, where the runtime assigns it, the session ID are drawn;
 //  7. the Attempt binding and the request are built from frozen sources only;
-//  8. AttemptScheduled and the binding file are committed: nothing is launched
-//     before the intent is durable;
+//  8. AttemptScheduled, the binding file and the input file, when the spec has an
+//     input, are committed: nothing is launched before the intent is durable;
 //  9. the three Turn logs are created, and a failure stops the Run handle;
 //  10. the data of the worker is registered and the deadline timer is started;
 //  11. the worker starts.
@@ -513,6 +526,9 @@ func (l *loop) startAttempt(req request) reply {
 	}
 	if err := checkWorkspace(spec.Workspace); err != nil {
 		return reply{err: err}
+	}
+	if int64(len(spec.Input)) > storage.DefaultMaxArtifactSize {
+		return reply{err: fmt.Errorf("%w: the input has %d bytes, the limit is %d", ErrInvalidAttemptSpec, len(spec.Input), storage.DefaultMaxArtifactSize)}
 	}
 	if err := spec.BaseCommit.Validate(); err != nil {
 		return reply{err: fmt.Errorf("%w: the base commit: %w", ErrInvalidAttemptSpec, err)}
@@ -604,7 +620,19 @@ func (l *loop) startAttempt(req request) reply {
 		return reply{err: err}
 	}
 	scheduled.Binding = binding.ref
-	if _, err := l.commit(scheduled, []newFile{binding.file}); err != nil {
+	intent := []newFile{binding.file}
+	if len(spec.Input) > 0 {
+		// The fixed input of the Attempt (R-CTX-02) is finalized in the same commit as
+		// the launch intent, and AttemptScheduled refers to it.
+		input := newFile{Path: domain.AttemptInputPath(id), Data: slices.Clone(spec.Input)}
+		ref, err := domain.NewArtifactRef(input.Path, input.Data)
+		if err != nil {
+			return reply{err: fmt.Errorf("%w: the Attempt input: %w", projection.ErrInvalidEvent, err)}
+		}
+		scheduled.Input = ref
+		intent = append(intent, input)
+	}
+	if _, err := l.commit(scheduled, intent); err != nil {
 		return reply{err: err}
 	}
 

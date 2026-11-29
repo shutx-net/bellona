@@ -588,7 +588,7 @@ func TestStartAttemptRefusesAnotherRuntime(t *testing.T) {
 		before := fileSet(t, v.runDir(id))
 		events := len(readEvents(t, v.runDir(id)))
 
-		_, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		_, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, ErrRuntimeMismatch)
 		if !strings.Contains(err.Error(), `"fake"`) || !strings.Contains(err.Error(), `"other"`) {
 			t.Errorf("the error names neither runtime: %v", err)
@@ -601,7 +601,7 @@ func TestStartAttemptRefusesAnotherRuntime(t *testing.T) {
 			t.Errorf("a runtime was started: %d and %d", other.Starts(), v.rt.Starts())
 		}
 		// The refusal is repeatable and the Run is not stopped by it.
-		_, err = run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		_, err = run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, ErrRuntimeMismatch)
 		if _, err := run.State(testCtx(t)); err != nil {
 			t.Errorf("State after a refused StartAttempt: %v", err)
@@ -620,7 +620,7 @@ func TestStartAttemptRefusesAnotherRuntime(t *testing.T) {
 		rt := completing(t)
 		reopened, _ := bare.open(bare.another(func(o *Options) { o.Runtime = rt }), id, OpenParams{})
 		before := fileSet(t, bare.runDir(id))
-		_, err := reopened.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		_, err := reopened.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		requireIs(t, err, ErrRuntimeMismatch)
 		sameFiles(t, "a refused StartAttempt", before, fileSet(t, bare.runDir(id)))
 		if rt.Starts() != 0 {
@@ -631,7 +631,7 @@ func TestStartAttemptRefusesAnotherRuntime(t *testing.T) {
 	t.Run("the same runtime is accepted after an Open", func(t *testing.T) {
 		v, id := setup(t)
 		run, _ := v.open(v.eng, id, OpenParams{})
-		attempt, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase1))
+		attempt, err := run.startAttempt(testCtx(t), implementerSpec(t, phase1))
 		if err != nil {
 			t.Fatalf("StartAttempt: %v", err)
 		}
@@ -687,7 +687,7 @@ func TestStartAttemptLogsARuntimeUpdate(t *testing.T) {
 // startImplementer starts an Implementer Attempt for the Phase.
 func startImplementer(t testing.TB, run *Run, phase domain.PhaseID) domain.AttemptID {
 	t.Helper()
-	id, err := run.StartAttempt(testCtx(t), implementerSpec(t, phase))
+	id, err := run.startAttempt(testCtx(t), implementerSpec(t, phase))
 	if err != nil {
 		t.Fatalf("StartAttempt: %v", err)
 	}

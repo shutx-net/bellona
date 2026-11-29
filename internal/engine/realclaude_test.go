@@ -115,7 +115,7 @@ func TestRealClaudeCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err = run.StartAttempt(ctx, AttemptSpec{
+	id, err = run.startAttempt(ctx, AttemptSpec{
 		Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace,
 		BaseCommit: domain.CommitID(strings.TrimSpace(gitrepo.Git(t, workspace, "rev-parse", "HEAD"))),
 		Instructions: "Create a file named hello.txt in the current directory that contains the word hello. " +

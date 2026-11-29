@@ -2,16 +2,18 @@ package engine
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	"github.com/shutx-net/bellona/internal/domain"
 	"github.com/shutx-net/bellona/internal/projection"
 )
 
-// AttemptSpec describes an Attempt for StartAttempt.
+// AttemptSpec describes an Attempt for startAttempt. The workflow driver builds
+// one for every Attempt it launches; no exported method takes one (R-WS-02).
 type AttemptSpec struct {
-	// Role is the role of the agent. Only the Implementer has an output
-	// contract in M0.
+	// Role is the role of the agent. The Planner and the Implementer have an output
+	// contract; a spec for another role is refused (ErrNoOutputContract).
 	Role domain.Role
 	// PhaseID is the Phase of the current Plan Revision that the Attempt works
 	// for. An Implementer Attempt moves the Phase from Ready to Running.
@@ -24,16 +26,23 @@ type AttemptSpec struct {
 	Model  string
 	Effort string
 	// Workspace is the absolute directory that the agent works in: an absolute
-	// path in clean form of an existing directory. It is required. It stands in
-	// until M1b gives every role a Bellona-managed worktree, which then replaces
-	// it.
+	// path in clean form of an existing directory. It is required. The workflow
+	// driver gives every role a Bellona-managed worktree (SPEC §13); the tests of
+	// this package give a directory of their own.
 	Workspace string
 	// BaseCommit is the commit that the workspace of the Attempt starts from
 	// (SPEC §8, §10.2 step 1). It is required: a valid domain.CommitID. The
 	// engine records it in AttemptScheduled and in the Attempt binding. The
-	// workflow driver of M1b fills it with the commit of the worktree that it
-	// created for the Attempt; until then a caller names it.
+	// workflow driver fills it with the commit of the worktree that it created or
+	// found for the Attempt.
 	BaseCommit domain.CommitID
+	// Input is the fixed input of the Attempt (R-CTX-02): the canonical bytes of
+	// its input artifact, which the caller has validated and encoded
+	// (artifact.PlannerInput, artifact.ImplementerInput). It is optional. When it
+	// is set, the engine finalizes it at domain.AttemptInputPath in the same commit
+	// as the launch intent, and AttemptScheduled refers to it in its Input member.
+	// The engine stores the bytes as they are and reads them back from nowhere.
+	Input []byte
 }
 
 // Run is the handle of an open Run. It holds the Run lock from Create or Open
@@ -95,46 +104,51 @@ func (r *Run) State(ctx context.Context) (projection.State, error) {
 	return rep.state, nil
 }
 
-// StartAttempt schedules and starts one Attempt and returns its ID. It builds
-// the request for the runtime from frozen sources only: the model and effort of
-// the spec, else of agents.<role> in the frozen policy; the role definition from
-// its frozen copy, verified by its hash; the output schema of the role; the
-// session ID, drawn before the launch where the runtime supports it; the
-// per-Turn caps from the limits in force, so that a policy amendment applies;
-// the Turn and startup timeouts and the grace period from the policy; the
-// customization scope from the manifest; whether the role may delegate, the
-// variables and the arguments from agents.<role>.
+// startAttempt schedules and starts one Attempt and returns its ID. The workflow
+// driver launches every Attempt through the control loop (loop.startAttempt), and
+// the tests of this package use this method with a directory that they give. No
+// exported method launches an Attempt, so that no caller can start an agent in a
+// directory that Bellona did not create (R-WS-02, invariant 9).
+//
+// It builds the request for the runtime from frozen sources only: the model and
+// effort of the spec, else of agents.<role> in the frozen policy; the role
+// definition from its frozen copy, verified by its hash; the output schema of the
+// role; the session ID, drawn before the launch where the runtime supports it, and
+// fresh for every Attempt; the per-Turn caps from the limits in force, so that a
+// policy amendment applies; the Turn and startup timeouts and the grace period
+// from the policy; the customization scope from the manifest; whether the role may
+// delegate, the variables and the arguments from agents.<role>.
 //
 // It then commits AttemptScheduled, which for an Implementer moves its Phase
 // from Ready to Running, together with the Attempt binding, attempts/<id>/
-// attempt.json, which names the runtime, the workspace and the resolved model
-// and effort. Only after that commit succeeded does it create the three logs of
-// the Turn (stdout.log, stderr.log and events.jsonl in attempts/<id>/turns/0001)
-// and start the execution in a worker goroutine. The execution's launch and
-// result are committed later by the control loop: AttemptStarted, then one of
-// AttemptFinished, AttemptFailed, AttemptTimedOut, AttemptCancelled or
-// AttemptOutcomeUnknown, each with the Turn record (turn.json) and the usage
-// that the host reported; AwaitAttempt waits for them. An execution whose start
-// or wait failed is never retried. The classification of the result is
+// attempt.json, which names the runtime, the workspace, the base commit and the
+// resolved model and effort, and with the input of the spec, attempts/<id>/
+// input.json, when it has one. Only after that commit succeeded does it create the
+// three logs of the Turn (stdout.log, stderr.log and events.jsonl in
+// attempts/<id>/turns/0001) and start the execution in a worker goroutine. The
+// execution's launch and result are committed later by the control loop:
+// AttemptStarted, then one of AttemptFinished, AttemptFailed, AttemptTimedOut,
+// AttemptCancelled or AttemptOutcomeUnknown, each with the Turn record (turn.json)
+// and the usage that the host reported; AwaitAttempt waits for them. An execution
+// whose start or wait failed is never retried. The classification of the result is
 // described in the package documentation.
 //
 // The call is refused, and nothing is committed or launched, with ErrClosed
 // after Close, with an error wrapping ErrRunFailed after a storage failure, with
 // ErrNoOutputContract for a role that has no output contract, with ErrNoRuntime
 // when the engine has no runtime, with ErrInvalidAttemptSpec for a workspace
-// that is missing, relative, not in clean form or not a directory and for a base
-// commit that is missing or not a valid commit ID, with
-// ErrRuntimeMismatch unless the manifest records the engine's runtime for the
-// role, with ErrLimitReached when the launch would exceed the Run time limit,
-// the Phase time limit or the retry limit of the Phase (a Run whose time is used
-// up may be moved to Blocked first), with an error from reading the frozen role
-// definition, with an error
-// that matches projection.ErrInvalidEvent when the binding or the event does not
-// validate (for a model or effort that the binding cannot hold, or a Phase that
-// does not exist), and with fsm.ErrIllegalTransition when AttemptScheduled is not
-// allowed, for example for a Phase that is not Ready. The runtime is described
-// the first time that an Attempt of the Run handle starts, unless Create already
-// did.
+// that is missing, relative, not in clean form or not a directory, for an input
+// that is too large for an artifact and for a base commit that is missing or not a
+// valid commit ID, with ErrRuntimeMismatch unless the manifest records the
+// runtime that serves the role for it, with ErrLimitReached when the launch would
+// exceed the Run time limit, the Phase time limit or the retry limit of the Phase
+// (a Run whose time is used up may be moved to Blocked first), with an error from
+// reading the frozen role definition, with an error that matches
+// projection.ErrInvalidEvent when the binding or the event does not validate (for
+// a model or effort that the binding cannot hold, or a Phase that does not exist),
+// and with fsm.ErrIllegalTransition when AttemptScheduled is not allowed, for
+// example for a Phase that is not Ready. The runtime is described the first time
+// that an Attempt of the Run handle starts, unless Create already did.
 //
 // When a Turn log cannot be created after AttemptScheduled was committed, the
 // call returns an error wrapping ErrRunFailed: the Run handle stops, the Attempt
@@ -142,7 +156,7 @@ func (r *Run) State(ctx context.Context) (projection.State, error) {
 // a Turn in the runtime. A launched Attempt also gets a deadline from the
 // remaining Phase and Run time, and is cancelled in stages when that time is
 // used up (see the package documentation).
-func (r *Run) StartAttempt(ctx context.Context, spec AttemptSpec) (domain.AttemptID, error) {
+func (r *Run) startAttempt(ctx context.Context, spec AttemptSpec) (domain.AttemptID, error) {
 	rep, err := r.call(ctx, request{kind: reqStart, spec: spec})
 	if err != nil {
 		return "", err
@@ -168,8 +182,13 @@ func (r *Run) AwaitAttempt(ctx context.Context, id domain.AttemptID) (projection
 // and no job runs and the driver has nothing to do. It then returns a copy of the
 // projected state (SPEC §6, §10; see driver.go). For a Run with a repository in
 // Created, it prepares the Run (the integration ref and worktree, workspace setup
-// and the baseline checks) and returns with the Run in Planning, or Blocked when
-// the preparation failed, in neither case with an Attempt scheduled.
+// and the baseline checks), runs the Planner Attempt in the integration worktree
+// and validates its plan, and returns with the Run in Executing, every Phase
+// Pending. It returns with the Run Blocked or RecoveryRequired, and the reason in
+// its last suspension, when the preparation failed (no Attempt is scheduled), when
+// the Planner Attempt failed, timed out or was cancelled, when the plan is invalid
+// (no Implementer Attempt is ever scheduled), or when the outcome of the Planner is
+// not known. A Run that is resumed without a change is blocked again (SPEC §6.3).
 //
 // The driver is part of the control loop and goes on after Execute returns: it
 // follows every change of the Run until the handle is closed, so a Run that
@@ -203,6 +222,22 @@ func (r *Run) cancelAttempt(ctx context.Context, id domain.AttemptID) error {
 	return err
 }
 
+// holdDriverAt makes the workflow driver take no step while the Run is in state,
+// and an empty state lifts the hold. The driver stops there: Execute returns when
+// nothing runs, the Run stays in state, and a later call with another state, or an
+// empty one, lets the driver go on. It is a hook of the tests of this package, which
+// pin the driver to the part of the workflow that they examine and stay valid when
+// a later part of the driver is added; no exported method exposes it. The hold is a
+// field of the control loop, not of the Run, so it ends with the handle. It returns
+// an error for a state that is not a Run state.
+func (r *Run) holdDriverAt(ctx context.Context, state domain.RunState) error {
+	if state != "" && !state.Valid() {
+		return fmt.Errorf("engine: %q is not a Run state", string(state))
+	}
+	_, err := r.call(ctx, request{kind: reqHold, hold: state})
+	return err
+}
+
 // propose commits payload as the next event, with the artifacts that it needs,
 // and returns the event as it was encoded and decoded. It is the commit path
 // of the engine's own use and of the tests of this package; no exported
@@ -218,7 +253,7 @@ func (r *Run) propose(ctx context.Context, payload domain.Payload, files ...newF
 }
 
 // Close stops the Run handle and releases the Run lock. It is idempotent. It
-// stops accepting StartAttempt, Execute and propose (ErrClosed), keeps committing
+// stops accepting Execute and propose (ErrClosed), keeps committing
 // the results of running Attempts until none is left or ctx is done, then stops
 // the control loop, cancels the workers, and releases the lock. It writes nothing
 // else, not even after a storage failure.

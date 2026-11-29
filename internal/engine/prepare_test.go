@@ -39,7 +39,9 @@ const (
 
 // preparing returns a pipeline for a Run without a plan, with the commands of
 // pipelineConfig (unit-tests, lint and deps pass) unless mods replace them with
-// withCommands. The Turn timeout is prepareTurnTimeout.
+// withCommands. The Turn timeout is prepareTurnTimeout. The driver of its Runs
+// stops in Planning (pipeline.hold): these tests examine the preparation, which
+// ends there, and the planning has tests of its own (planning_test.go).
 func preparing(t *testing.T, mods ...func(*config.Config)) *pipeline {
 	t.Helper()
 	p := newPipeline(t, completing(t))
@@ -47,6 +49,7 @@ func preparing(t *testing.T, mods ...func(*config.Config)) *pipeline {
 		c.Execution.TurnTimeout = prepareTurnTimeout
 	}}, mods...)...)
 	p.withoutPlanRuntime() // the engine's runtime serves the Planner; no plan is given
+	p.hold = domain.RunStatePlanning
 	return p
 }
 
@@ -265,10 +268,12 @@ func TestExecuteWithSeveralCallersPreparesOnce(t *testing.T) {
 }
 
 // A Run with a hand-written plan is prepared in the same way, and the Planner is
-// not started by the preparation: the next phase of the workflow does that.
+// not started by the preparation: the planning that follows is another step of the
+// driver (planning_test.go), held back here.
 func TestExecutePreparesARunWithAPlanWithoutStartingThePlanner(t *testing.T) {
 	p := newPipeline(t, completing(t))
 	p.cfg = pipelineConfig(t)
+	p.hold = domain.RunStatePlanning
 	run := p.create(planBytes(t, samplePlan()))
 
 	s := execute(t, run)
