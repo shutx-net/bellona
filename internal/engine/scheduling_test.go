@@ -29,8 +29,10 @@ import (
 // the driver makes the Phases of the accepted plan Ready, dispatches them in plan order
 // while a slot is free, prepares a fresh worktree for each dispatch, launches the
 // Implementer Attempt in it with its fixed input, and moves the Phase on when the Attempt
-// ends. Nothing here verifies or integrates a candidate: a Phase that reaches Verifying
-// stays there (phases 13 and 14).
+// ends. The verification of the candidate follows (verify_test.go): the Implementers of
+// these tests change no file, so their candidates are empty, pass the checks of the
+// pipeline configuration (sh scripts that exit 0) and queue the Phase for integration, where
+// it waits (phase 14). Nothing here integrates a candidate.
 
 // driven returns a pipeline for a Run with a hand-written plan whose driver is not
 // held, so that it dispatches the Phases. mods change the configuration.
@@ -255,10 +257,11 @@ func TestScheduleReadyOnlyWhenEveryDependencyIsAccepted(t *testing.T) {
 	close(gate)
 	s = awaitSettled(t, done)
 
-	// phase-01 is Verifying, which is not Accepted: phase-02 waits for it, and the driver
-	// is idle (the verification of the next phase takes the Phase on), not blocked.
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateVerifying {
-		t.Errorf("phase-01 is %s, want Verifying", got)
+	// phase-01 is IntegrationPending (its empty candidate passed the verification), which is
+	// not Accepted: phase-02 waits for it, and the driver is idle (the integration of the
+	// next phase takes the Phase on), not blocked.
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
+		t.Errorf("phase-01 is %s, want IntegrationPending", got)
 	}
 	if got := phaseOf(t, s, phase2).State; got != domain.PhaseStatePending {
 		t.Errorf("phase-02 is %s, want Pending", got)
@@ -299,8 +302,8 @@ func TestScheduleDispatchesReadyPhasesInPlanOrder(t *testing.T) {
 		t.Errorf("PhaseReady came in the order %v and the Attempts were scheduled in the order %v, want the plan order %v", ready, scheduled, want)
 	}
 	for _, id := range []domain.PhaseID{"phase-01", "phase-02", "phase-03"} {
-		if got := phaseOf(t, s, id).State; got != domain.PhaseStateVerifying {
-			t.Errorf("%s is %s, want Verifying", id, got)
+		if got := phaseOf(t, s, id).State; got != domain.PhaseStateIntegrationPending {
+			t.Errorf("%s is %s, want IntegrationPending", id, got)
 		}
 	}
 }
@@ -378,15 +381,15 @@ func TestSlotsBoundTheImplementersAtMaxConcurrency(t *testing.T) {
 		sessions[a.SessionID] = true
 	}
 	for _, id := range []domain.PhaseID{"phase-01", "phase-02", "phase-03"} {
-		if got := phaseOf(t, s, id).State; got != domain.PhaseStateVerifying {
-			t.Errorf("%s is %s, want Verifying", id, got)
+		if got := phaseOf(t, s, id).State; got != domain.PhaseStateIntegrationPending {
+			t.Errorf("%s is %s, want IntegrationPending", id, got)
 		}
 	}
 }
 
 // With a maxConcurrency of 1 the Scheduler keeps one Phase in flight: the second
-// independent Phase is not dispatched while the first is Verifying (R-SCH-04), and the Run
-// is idle, not blocked. With 2 both are dispatched.
+// independent Phase is not dispatched while the first is in flight (here IntegrationPending,
+// R-SCH-04), and the Run is idle, not blocked. With 2 both are dispatched.
 func TestScheduleMaxConcurrencyOneKeepsOnePhaseInFlight(t *testing.T) {
 	for _, c := range []struct {
 		limit        int
@@ -394,7 +397,7 @@ func TestScheduleMaxConcurrencyOneKeepsOnePhaseInFlight(t *testing.T) {
 		implementers int
 	}{
 		{1, domain.PhaseStateReady, 1},
-		{2, domain.PhaseStateVerifying, 2},
+		{2, domain.PhaseStateIntegrationPending, 2},
 	} {
 		t.Run(fmt.Sprintf("maxConcurrency %d", c.limit), func(t *testing.T) {
 			rt := completing(t)
@@ -403,8 +406,8 @@ func TestScheduleMaxConcurrencyOneKeepsOnePhaseInFlight(t *testing.T) {
 
 			s := execute(t, run)
 
-			if got := phaseOf(t, s, "phase-01").State; got != domain.PhaseStateVerifying {
-				t.Errorf("phase-01 is %s, want Verifying", got)
+			if got := phaseOf(t, s, "phase-01").State; got != domain.PhaseStateIntegrationPending {
+				t.Errorf("phase-01 is %s, want IntegrationPending", got)
 			}
 			if got := phaseOf(t, s, "phase-02").State; got != c.second {
 				t.Errorf("phase-02 is %s, want %s", got, c.second)
@@ -550,17 +553,20 @@ func TestDispatchHandsTheResultsOfAcceptedDependenciesToTheImplementer(t *testin
 		t.Fatalf("phase-02 is %s, want Pending", phaseOf(t, s, phase2).State)
 	}
 
-	// The test integrates phase-01 by hand, through the commit path, onto a real commit.
+	// The test integrates phase-01 by hand, through the commit path, onto a real commit. The
+	// verification has queued the candidate of phase-01 already.
 	integrated := domain.CommitID(gitrepo.Git(t, p.repo, "commit-tree", "-p", string(base), "-m", "integrated phase-01", "HEAD^{tree}"))
 	a1 := implementerOf(t, s, phase1)
-	queued, files := queuedFor(t, phase1, a1.ID)
-	mustPropose(t, run, queued, files...)
-	mustPropose(t, run, domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1, Candidate: queued.Candidate, Expected: base, Target: integrated})
+	queued := phaseOf(t, s, phase1)
+	if queued.State != domain.PhaseStateIntegrationPending {
+		t.Fatalf("phase-01 is %s, want IntegrationPending", queued.State)
+	}
+	mustPropose(t, run, domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1, Candidate: queued.Candidate.Commit, Expected: base, Target: integrated})
 	mustPropose(t, run, domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: a1.ID, IntegrationCommit: integrated})
 	s = execute(t, run)
 
-	if got := phaseOf(t, s, phase2).State; got != domain.PhaseStateVerifying {
-		t.Fatalf("phase-02 is %s after its dependency was accepted, want Verifying", got)
+	if got := phaseOf(t, s, phase2).State; got != domain.PhaseStateIntegrationPending {
+		t.Fatalf("phase-02 is %s after its dependency was accepted, want IntegrationPending", got)
 	}
 	lines := journalLines(t, runDir)
 	if ready, accepted := indexOf(lines, "PhaseReady phase-02"), indexOf(lines, string(domain.EventPhaseAccepted)); ready < accepted {
@@ -594,7 +600,8 @@ func TestDispatchHandsTheResultsOfAcceptedDependenciesToTheImplementer(t *testin
 // The end of the Implementer Attempt
 // ---------------------------------------------------------------------------
 
-// Every way an Implementer Attempt can end moves its Phase: implemented to Verifying, any
+// Every way an Implementer Attempt can end moves its Phase: implemented to Verifying (and,
+// the candidate being empty and the checks passing, on to IntegrationPending), any
 // other status to Recovering with status_reported, an output that is invalid to
 // Recovering with output_invalid, and any other failure, a timeout or a cancellation to
 // Recovering with attempt_failed. No retry is ever authorized, and a Run in which the only
@@ -608,7 +615,7 @@ func TestImplementerAttemptEndingsMoveThePhase(t *testing.T) {
 		cause    domain.PhaseRecoveryCause
 		detail   []string
 	}{
-		{"implemented", fake.Behavior{Output: validOutput(t)}, domain.AttemptStateFinished, domain.PhaseStateVerifying, "", nil},
+		{"implemented", fake.Behavior{Output: validOutput(t)}, domain.AttemptStateFinished, domain.PhaseStateIntegrationPending, "", nil},
 		{"needs_replan", fake.Behavior{Output: implementationOutput(t, artifact.StatusNeedsReplan, "the plan is wrong", "split phase-01")},
 			domain.AttemptStateFinished, domain.PhaseStateRecovering, domain.PhaseRecoveryCauseStatusReported,
 			[]string{"reported needs_replan", "the plan is wrong", "split phase-01"}},
@@ -648,9 +655,11 @@ func TestImplementerAttemptEndingsMoveThePhase(t *testing.T) {
 					t.Errorf("the journal holds %s", l)
 				}
 			}
-			if c.phase == domain.PhaseStateVerifying {
-				if want := string(domain.EventPhaseVerificationStarted) + " phase-01"; lines[len(lines)-1] != want {
-					t.Errorf("the last event is %q, want %q", lines[len(lines)-1], want)
+			if c.phase == domain.PhaseStateIntegrationPending {
+				// The Phase went through Verifying, and the verification queued it.
+				n := len(lines)
+				if want := string(domain.EventPhaseVerificationStarted) + " phase-01"; lines[n-2] != want || lines[n-1] != string(domain.EventPhaseIntegrationQueued) {
+					t.Errorf("the last events are %q, want %q and then %s", lines[n-2:], want, domain.EventPhaseIntegrationQueued)
 				}
 				if s.Run.State != domain.RunStateExecuting || len(s.Run.Suspensions) != 0 {
 					t.Errorf("the Run is %s with %+v, want Executing and idle", s.Run.State, s.Run.Suspensions)
@@ -1092,8 +1101,8 @@ func TestDispatchSetupFailureBlocksTheRunWithMissingEnvironment(t *testing.T) {
 	mustPropose(t, run, domain.RunResumed{To: domain.RunStateExecuting})
 	s = execute(t, run)
 
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateVerifying {
-		t.Fatalf("phase-01 is %s after the resume, want Verifying (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
+		t.Fatalf("phase-01 is %s after the resume, want IntegrationPending (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
 	}
 	round2 := p.worktreeRound(run, name, 2)
 	if rounds := p.worktreeRounds(run, name); !slices.Equal(rounds, []int{1, 2}) {
@@ -1168,9 +1177,11 @@ func TestDispatchClosedDuringTheSetupLeavesItsRoundBehind(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// In a Phase worktree the command records its round, then tells the test through the
-	// pipe that it runs and blocks until Close stops it; in the second round it ends.
-	install := shell(fmt.Sprintf(`case "$PWD" in */rev-0001/*) echo round >> marker.txt; if [ -e '%s' ]; then exit 0; fi; echo up > '%s'; exec sleep 3600;; esac`, ready, fifo))
+	// In a Phase worktree the command records its round (in the change scope of the Phase,
+	// because untracked files that the setup leaves enter the change set), then tells the
+	// test through the pipe that it runs and blocks until Close stops it; in the second
+	// round it ends.
+	install := shell(fmt.Sprintf(`case "$PWD" in */rev-0001/*) mkdir -p alpha; echo round >> alpha/marker.txt; if [ -e '%s' ]; then exit 0; fi; echo up > '%s'; exec sleep 3600;; esac`, ready, fifo))
 	rt := completing(t)
 	p := driven(t, rt, withCommands([]string{"install"}, []string{"unit-tests"}, map[string]config.Command{"install": install}))
 	run := p.create(planBytes(t, independentPlan(phase1)))
@@ -1202,7 +1213,7 @@ func TestDispatchClosedDuringTheSetupLeavesItsRoundBehind(t *testing.T) {
 	if r := <-waiting; !errors.Is(r.err, ErrClosed) {
 		t.Fatalf("the Execute that waited returned %v, want ErrClosed", r.err)
 	}
-	if got := readFileOf(t, filepath.Join(round1, "marker.txt")); got != "round\n" {
+	if got := readFileOf(t, filepath.Join(round1, "alpha", "marker.txt")); got != "round\n" {
 		t.Fatalf("the interrupted setup left %q", got)
 	}
 	if rt.Starts() != 0 {
@@ -1215,8 +1226,8 @@ func TestDispatchClosedDuringTheSetupLeavesItsRoundBehind(t *testing.T) {
 	s := execute(t, reopened)
 
 	round2 := p.worktreeRound(run, name, 2)
-	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateVerifying {
-		t.Fatalf("phase-01 is %s after the second dispatch, want Verifying (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
+	if got := phaseOf(t, s, phase1).State; got != domain.PhaseStateIntegrationPending {
+		t.Fatalf("phase-01 is %s after the second dispatch, want IntegrationPending (the Run is %s: %+v)", got, s.Run.State, s.Run.Suspensions)
 	}
 	if rounds := p.worktreeRounds(run, name); !slices.Equal(rounds, []int{1, 2}) {
 		t.Errorf("the rounds are %v, want [1 2]", rounds)
@@ -1415,19 +1426,37 @@ func TestScheduleRunTimeLimitCutSettlesThePhaseBeforeBlockingTheRun(t *testing.T
 // The result of a worker that exhausts the Run time does not block the Run for the limit
 // while a missing environment waits to be reported: that suspension outranks the limit,
 // and the driver reports both, in that order, once nothing runs. The test hands the loop
-// the final result of a worker, with the Run time used up by the Phase that is Verifying.
+// the final result of a worker, with the Run time used up by the Phase that is Verifying:
+// the verification of its candidate (its check blocks) is cut short by Close, which leaves
+// the Verifying interval of the Phase open and commits nothing.
 func TestScheduleFinalResultDoesNotBlockTheRunForTheTimeLimitBeforeAMissingEnvironment(t *testing.T) {
 	const limit = 31 * time.Minute // below the Turn timeout, which bounds an open interval
 	for _, pending := range []bool{true, false} {
 		t.Run(fmt.Sprintf("a missing environment pending: %v", pending), func(t *testing.T) {
-			p := driven(t, completing(t), func(c *config.Config) { c.Execution.Timeout = limit.String() })
+			fifo := filepath.Join(t.TempDir(), "up")
+			if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			// The check of the Phase tells the test through the pipe that it runs and then
+			// blocks until Close stops it; the baseline check in the integration worktree passes.
+			block := shell(fmt.Sprintf(`case "$PWD" in */rev-0001/*) echo up > '%s'; exec sleep 3600;; esac`, fifo))
+			p := driven(t, completing(t), withCommands(nil, []string{"unit-tests"}, map[string]config.Command{"unit-tests": block}),
+				func(c *config.Config) { c.Execution.Timeout = limit.String() })
 			run := p.create(planBytes(t, independentPlan(phase1)))
-			if got := phaseOf(t, execute(t, run), phase1).State; got != domain.PhaseStateVerifying {
-				t.Fatalf("phase-01 is %s, want Verifying", got)
+			waiting := executeAsync(t, run)
+			awaitFifo(t, fifo)
+			if err := run.Close(testCtx(t)); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if r := <-waiting; !errors.Is(r.err, ErrClosed) {
+				t.Fatalf("the Execute that waited returned %v, want ErrClosed", r.err)
 			}
 			p.fc.Advance(2 * time.Hour) // the Verifying interval of the Phase has used the Run time
 			l := p.loopOf(run)
 			l.policy = p.cfg
+			if got := phaseOf(t, l.state, phase1).State; got != domain.PhaseStateVerifying {
+				t.Fatalf("phase-01 is %s, want Verifying", got)
+			}
 			if pending {
 				l.sched.environment = &environmentStop{detail: "setup failed in phase-02"}
 			}

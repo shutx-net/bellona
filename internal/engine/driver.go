@@ -38,9 +38,10 @@ import (
 //   - Planning: run the Planner Attempt and commit its plan candidate (below);
 //   - PlanValidation: validate the plan candidate and commit PlanAccepted, or
 //     block the Run (below);
-//   - Executing: schedule the Phases of the accepted plan (below);
-//   - every other state: nothing yet; the verification, the integration and the
-//     final verification arrive in the next phases of M1b.
+//   - Executing: schedule the Phases of the accepted plan and verify their candidates
+//     (below, and verify.go);
+//   - every other state: nothing yet; the integration and the final verification
+//     arrive in the next phases of M1b.
 //
 // A step never calls advance, and it commits events only through the one commit
 // path of the loop. A commit that the reducer or the contract refuses is a bug of
@@ -191,6 +192,14 @@ import (
 //  5. When nothing runs, the driver takes the first of these that applies: unknown outcome,
 //     missing environment, the Run time limit, no progress (below).
 //
+// A Phase in Verifying has its candidate verified before the next Phase is dispatched, as
+// soon as the command lane is free and dispatch is not stopped (stepVerify, which comes
+// between the readiness of the Phases and their dispatch): the job inspects the change set
+// of the Phase's worktree, snapshots it as a candidate commit and runs the mandatory checks
+// on it, and the loop commits PhaseIntegrationQueued, or PhaseRecovering with the cause
+// scope_violation or checks_failed (rows phase-06 and phase-07). verify.go describes it.
+// A Phase in Recovering waits there: no retry is ever authorized.
+//
 // Dispatch stops, for the Phases that are not dispatched yet and for as long as the cause
 // lasts, when an Attempt or a Phase is in an unknown state or a crash left an Attempt
 // without a worker (the state says so, so a replay agrees) and when a setup command in a
@@ -201,11 +210,14 @@ import (
 // missing_environment (Blocked, resume Executing, with the evidence of the setup), the
 // Run time limit (limit_reached, the existing checkRunTime), and no_progress (Blocked, row
 // run-13) when nothing runs, no Phase can be made Ready, dispatched, verified or
-// integrated, and not every Phase is Accepted. A Phase that is Verifying, Evaluating,
+// integrated, and not every Phase is Accepted; a Phase that is Recovering after an
+// Attempt, a scope or a check failure counts as waiting. A Phase that is Evaluating,
 // IntegrationPending or Integrating, and a Running Phase that has no worker (a crash left
-// it), keep the driver idle instead: the next phases of M1b verify and integrate them,
-// and a crash is reconciled by Open and Execute, not decided here. A launch that the Phase
-// time limit or the retry limit refuses leaves the Phase Ready and counts as no progress.
+// it), keep the driver idle instead: the integration is the next phase of M1b, and a
+// crash is reconciled by Open and Execute, not decided here. A Verifying Phase keeps it
+// idle only while an Attempt that a crash left without a worker holds dispatch back;
+// otherwise it is verified. A launch that the Phase time limit or the retry limit refuses
+// leaves the Phase Ready and counts as no progress.
 //
 // The bookkeeping that the projected state does not hold (the Phase being prepared, the
 // Phases that a limit refused until the next event, and a pending missing environment)
@@ -219,6 +231,8 @@ const (
 	jobPrepare jobKind = iota + 1
 	// jobDispatch prepares the worktree of a Phase for its Implementer (dispatchJob).
 	jobDispatch
+	// jobVerify verifies the candidate of a Phase in Verifying (runVerify).
+	jobVerify
 )
 
 // laneJob is the job on the command lane, as the loop knows it.
@@ -233,6 +247,7 @@ type jobResult struct {
 	kind     jobKind
 	prepare  prepareOutcome  // jobPrepare
 	dispatch dispatchOutcome // jobDispatch
+	verify   verifyOutcome   // jobVerify
 }
 
 // startJob starts fn as the job of the command lane. The lane must be free. fn
@@ -272,9 +287,12 @@ func (l *loop) handleJob(res jobResult) {
 		l.job.cancel() // releases the context
 		l.job = nil
 	}
-	prep := l.sched.prep
-	if res.kind == jobDispatch {
+	prep, ver := l.sched.prep, l.sched.verify
+	switch res.kind {
+	case jobDispatch:
 		l.sched.prep = nil // the slot of the Phase is free again, whatever the result says
+	case jobVerify:
+		l.sched.verify = nil
 	}
 	switch {
 	case l.failed != nil:
@@ -289,6 +307,8 @@ func (l *loop) handleJob(res jobResult) {
 		l.finishPrepare(res.prepare)
 	case jobDispatch:
 		l.finishDispatch(prep, res.dispatch)
+	case jobVerify:
+		l.finishVerify(ver, res.verify)
 	}
 }
 
@@ -867,6 +887,9 @@ type scheduling struct {
 	// environment is the missing environment that stops the dispatch, until the Run
 	// is suspended for it.
 	environment *environmentStop
+	// verify is the Phase whose candidate the job on the command lane verifies; nil
+	// when the lane runs no verification (verify.go).
+	verify *verifying
 }
 
 // dispatching is the Phase that the dispatch job prepares and everything that the
@@ -1031,7 +1054,7 @@ func (l *loop) stepExecuting() bool {
 	if !ok {
 		return l.driverFailed(fmt.Errorf("%w: the Run is Executing and has no Plan Revision", ErrInconsistentRun))
 	}
-	if l.stepEnded(rev) || l.stepReady(rev) || l.stepDispatch(rev) {
+	if l.stepEnded(rev) || l.stepReady(rev) || l.stepVerify(rev) || l.stepDispatch(rev) {
 		return true
 	}
 	return l.stepIdle(rev)
@@ -1112,7 +1135,7 @@ func (l *loop) settleFinished(revision int, ph projection.Phase, a projection.At
 	if err != nil {
 		return invalid("its output does not decode: " + oneLine(err))
 	}
-	if err := l.checkAttemptBinding(revision, ph, a); err != nil {
+	if _, err := l.checkAttemptBinding(revision, ph, a); err != nil {
 		return invalid(oneLine(err))
 	}
 	if result.Status != artifact.StatusImplemented {
@@ -1132,39 +1155,43 @@ func (l *loop) settleFinished(revision int, ph projection.Phase, a projection.At
 // the binding must name is the one in the input, which the engine finalized in the
 // same commit but from another value than the binding, and which must be a round of
 // the worktree of this Phase below the workspace root; the base commit is the one
-// that the projected Attempt has.
-func (l *loop) checkAttemptBinding(revision int, ph projection.Phase, a projection.Attempt) error {
+// that the projected Attempt has. It returns that workspace, the worktree that the
+// Attempt worked in and that the verification of its candidate inspects.
+func (l *loop) checkAttemptBinding(revision int, ph projection.Phase, a projection.Attempt) (string, error) {
 	raw, err := l.store.ReadArtifact(a.Binding)
 	if err != nil {
-		return fmt.Errorf("its binding cannot be read: %w", err)
+		return "", fmt.Errorf("its binding cannot be read: %w", err)
 	}
 	binding, err := artifact.DecodeAttemptBinding(raw)
 	if err != nil {
-		return fmt.Errorf("its binding does not decode: %w", err)
+		return "", fmt.Errorf("its binding does not decode: %w", err)
 	}
 	if a.Input.IsZero() {
-		return fmt.Errorf("%w: the Attempt has no input, so the worktree that it was launched in is not known", errBindingMismatch)
+		return "", fmt.Errorf("%w: the Attempt has no input, so the worktree that it was launched in is not known", errBindingMismatch)
 	}
 	if raw, err = l.store.ReadArtifact(a.Input); err != nil {
-		return fmt.Errorf("its input cannot be read: %w", err)
+		return "", fmt.Errorf("its input cannot be read: %w", err)
 	}
 	in, err := artifact.DecodeImplementerInput(raw)
 	if err != nil {
-		return fmt.Errorf("its input does not decode: %w", err)
+		return "", fmt.Errorf("its input does not decode: %w", err)
 	}
 	if in.Revision != revision || in.Phase.ID != ph.ID {
-		return fmt.Errorf("%w: its input is for the phase %s of revision %d, not for %s of revision %d",
+		return "", fmt.Errorf("%w: its input is for the phase %s of revision %d, not for %s of revision %d",
 			errBindingMismatch, in.Phase.ID, in.Revision, ph.ID, revision)
 	}
 	root, err := l.workspaceRoot()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if rel, err := filepath.Rel(root, in.Workspace); err != nil || !isRound(domain.PhaseWorktree(revision, ph.ID), filepath.ToSlash(rel)) {
-		return fmt.Errorf("%w: its input names the workspace %s, which is not a round of the worktree of %s below %s",
+		return "", fmt.Errorf("%w: its input names the workspace %s, which is not a round of the worktree of %s below %s",
 			errBindingMismatch, in.Workspace, ph.ID, root)
 	}
-	return checkBinding(binding, a, ph, in.Workspace, in.BaseCommit, revision)
+	if err := checkBinding(binding, a, ph, in.Workspace, in.BaseCommit, revision); err != nil {
+		return "", err
+	}
+	return in.Workspace, nil
 }
 
 // stepReady commits PhaseReady for the first Pending Phase, in plan order, whose
@@ -1289,17 +1316,9 @@ func (l *loop) startDispatch(rev projection.Revision, ph projection.Phase, tl co
 // rendering of the instructions does not, and encodes it canonically, which is what
 // the engine stores.
 func (l *loop) implementerInput(rev projection.Revision, ph projection.Phase, worktree string, base domain.CommitID) (artifact.ImplementerInput, []byte, error) {
-	raw, err := l.store.ReadArtifact(rev.Plan)
+	planned, err := l.planPhase(rev, ph.ID)
 	if err != nil {
-		return artifact.ImplementerInput{}, nil, fmt.Errorf("read the plan: %w", err)
-	}
-	plan, err := artifact.DecodePlan(raw)
-	if err != nil {
-		return artifact.ImplementerInput{}, nil, fmt.Errorf("decode the plan: %w", err)
-	}
-	planned, ok := plan.Phase(ph.ID)
-	if !ok {
-		return artifact.ImplementerInput{}, nil, fmt.Errorf("the plan of revision %d has no phase %s", rev.Number, ph.ID)
+		return artifact.ImplementerInput{}, nil, err
 	}
 	deps := make([]artifact.DependencyResult, 0, len(planned.DependsOn))
 	for _, id := range planned.DependsOn {
@@ -1511,20 +1530,26 @@ func (l *loop) describeUncertain(rev projection.Revision) string {
 }
 
 // noProgress reports whether nothing can make progress in a Run in Executing in which
-// no worker and no job runs, and why. A Phase that is in flight (Running, Verifying,
-// Evaluating, IntegrationPending or Integrating) keeps the driver idle: a Running
-// Phase here has no worker, which only a crash leaves, and the others are for the
-// verification and the integration of the next phases of M1b. A Run whose Phases are
-// all Accepted is not stuck either: it is ready for the final verification. Otherwise
-// no Phase can be made Ready, dispatched, verified or integrated, and the detail names
-// every Phase that is not Accepted with its state, and for a Ready Phase the limit
-// that refused its launch.
+// no worker and no job runs, and why. A Phase that is in flight (Running, Evaluating,
+// IntegrationPending or Integrating) keeps the driver idle: a Running Phase here has no
+// worker, which only a crash leaves, and the others are for the integration of the next
+// phase of M1b. A Verifying Phase keeps it idle only while an Attempt that a crash left
+// without a worker holds the verification back (stepVerify); in any other case nothing
+// runs for a Verifying Phase, which is stuck. A Run whose Phases are all Accepted is not
+// stuck either: it is ready for the final verification. Otherwise no Phase can be made
+// Ready, dispatched, verified or integrated, and the detail names every Phase that is not
+// Accepted with its state, for a Recovering Phase the cause, and for a Ready Phase the
+// limit that refused its launch.
 func (l *loop) noProgress(rev projection.Revision) (string, bool) {
 	var waiting []string
 	for _, ph := range rev.Phases {
 		switch {
 		case ph.State == domain.PhaseStateAccepted:
 			continue
+		case ph.State == domain.PhaseStateVerifying:
+			if l.leftWithoutWorker() {
+				return "", false
+			}
 		case inFlight(ph.State):
 			return "", false
 		}

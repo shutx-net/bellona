@@ -746,6 +746,34 @@ func runTimeLimit(limits domain.Limits) (time.Duration, error) {
 // therefore at least the remaining time, so the used time is at or above the limit
 // afterwards, however long the launch took.
 func (l *loop) limitsFor(spec AttemptSpec, tl config.TimeLimits, now time.Time) (launchCut, error) {
+	phase := spec.PhaseID
+	if !spec.Role.PhaseBound() {
+		phase = "" // the Run time is the only time limit of a role that works for no Phase
+	}
+	cut, err := l.timeCut(phase, tl, now)
+	if err != nil {
+		return launchCut{}, err
+	}
+	if phase != "" && spec.Role == domain.RoleImplementer {
+		revision := l.state.Run.PlanRevision
+		attempts := l.state.PhaseAttemptCount(revision, spec.PhaseID, spec.Role)
+		if allowed := 1 + l.state.Limits.MaxPhaseRetries; attempts >= allowed {
+			return launchCut{}, &limitRefusal{msg: fmt.Sprintf(
+				"the retry limit is reached for %s: %d Implementer Attempts, maxPhaseRetries %d allows %d",
+				spec.PhaseID, attempts, l.state.Limits.MaxPhaseRetries, allowed)}
+		}
+	}
+	return cut, nil
+}
+
+// timeCut is the time part of limitsFor, for any work of the Run or of one Phase of
+// the current Plan Revision, an agent's Attempt or the verification of a candidate:
+// the checks 1 and 2 of limitsFor and the deadline that follows from them, measured at
+// now. phase is empty for work that belongs to no Phase, which only the Run time
+// bounds. It refuses with a *limitRefusal when the Run time or the Phase time is used
+// up, and otherwise returns the smaller of the remaining times, with the Run limit
+// named on a tie; cause is empty when no time limit applies.
+func (l *loop) timeCut(phase domain.PhaseID, tl config.TimeLimits, now time.Time) (launchCut, error) {
 	runLimit, err := runTimeLimit(l.state.Limits)
 	if err != nil {
 		return launchCut{}, err
@@ -761,28 +789,17 @@ func (l *loop) limitsFor(spec AttemptSpec, tl config.TimeLimits, now time.Time) 
 		}
 		cut = launchCut{remaining: runLimit - used, cause: artifact.CancelCauseRunTimeLimit}
 	}
-	if !spec.Role.PhaseBound() || spec.PhaseID == "" {
+	if phase == "" || tl.Phase <= 0 {
 		return cut, nil
 	}
-	revision := l.state.Run.PlanRevision
-	if tl.Phase > 0 {
-		used := l.state.PhaseActiveTime(revision, spec.PhaseID, now, tl.Turn)
-		if used >= tl.Phase {
-			return launchCut{}, &limitRefusal{
-				msg: fmt.Sprintf("the Phase time limit of %s is reached for %s (%s used)", tl.Phase, spec.PhaseID, used),
-			}
-		}
-		if remaining := tl.Phase - used; cut.cause == "" || remaining < cut.remaining {
-			cut = launchCut{remaining: remaining, cause: artifact.CancelCausePhaseTimeLimit}
+	used := l.state.PhaseActiveTime(l.state.Run.PlanRevision, phase, now, tl.Turn)
+	if used >= tl.Phase {
+		return launchCut{}, &limitRefusal{
+			msg: fmt.Sprintf("the Phase time limit of %s is reached for %s (%s used)", tl.Phase, phase, used),
 		}
 	}
-	if spec.Role == domain.RoleImplementer {
-		attempts := l.state.PhaseAttemptCount(revision, spec.PhaseID, spec.Role)
-		if allowed := 1 + l.state.Limits.MaxPhaseRetries; attempts >= allowed {
-			return launchCut{}, &limitRefusal{msg: fmt.Sprintf(
-				"the retry limit is reached for %s: %d Implementer Attempts, maxPhaseRetries %d allows %d",
-				spec.PhaseID, attempts, l.state.Limits.MaxPhaseRetries, allowed)}
-		}
+	if remaining := tl.Phase - used; cut.cause == "" || remaining < cut.remaining {
+		cut = launchCut{remaining: remaining, cause: artifact.CancelCausePhaseTimeLimit}
 	}
 	return cut, nil
 }

@@ -132,10 +132,29 @@ func (l *loop) createLog(rel string) (*storage.LogFile, error) {
 // created are closed, and the error is returned: the caller stops the Run handle,
 // like createLogs.
 func (l *loop) createCheckLogs(dirs []func(run int) string) (int, []checkLogs, error) {
-	if len(dirs) == 0 {
-		return 1, nil, nil
-	}
+	return l.createRoundLogs(dirs, nil)
+}
+
+// createRoundLogs is createCheckLogs for a round that writes more than logs. taken, when
+// it is not nil, says whether the run number is taken by something else that the round
+// writes (the scope report of a verification), and a number for which it reports true is
+// skipped, so that the number is free for every file of the round, also when the round
+// has no log at all (no mandatory check): then it returns the smallest number that is
+// not taken, with no log. An error of taken is returned, and creates nothing.
+func (l *loop) createRoundLogs(dirs []func(run int) string, taken func(run int) (bool, error)) (int, []checkLogs, error) {
 	for run := 1; run <= maxCheckRun; run++ {
+		if taken != nil {
+			used, err := taken(run)
+			if err != nil {
+				return 0, nil, err
+			}
+			if used {
+				continue
+			}
+		}
+		if len(dirs) == 0 {
+			return run, nil, nil
+		}
 		logs := make([]checkLogs, 0, len(dirs))
 		var created []*storage.LogFile
 		fail := func(err error) (int, []checkLogs, error) {
