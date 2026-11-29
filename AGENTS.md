@@ -72,6 +72,7 @@ names the executable (else `claude` on `PATH`) and `BELLONA_REAL_CLAUDE_MODEL` t
 | `internal/runtime/process` | Supervision of one external command: process group, staged stop, reaping, output draining |
 | `internal/runtime/claudecode` | The Claude Code adapter: one `claude -p` process per Turn, the launch receipt, the result, timeouts and staged stop |
 | `internal/workspace` | Git worktrees, Bellona-managed refs, change sets and candidate snapshots; the only package that runs Git |
+| `internal/verification` | Runs one trusted named command (a `workspace.setup` command or a check) in a worktree through `runtime/process`: argv from configuration only, timeout, deadline, staged stop, and a result for the evidence |
 | `internal/engine` | Single-writer control loop, Run creation, resume and crash recovery, Attempt launch and result classification, time and retry limits; the only importer of `storage` |
 | `internal/evals` | Formats of the evaluation tasks and result records; the sample tasks are in `evals/tasks` |
 | `internal/testutil/gitrepo` | Temporary Git repositories for tests |
@@ -92,6 +93,7 @@ Packages import only what is listed here (each also imports the standard library
 - `runtime/fake` imports `agent` and `domain`
 - `runtime/claudecode` imports `agent`, `domain` and `runtime/process`
 - `workspace` imports `runtime/process`
+- `verification` imports `runtime/process`
 - `engine` imports `agent`, `artifact`, `config`, `domain`, `fsm`, `manifest`, `projection`, `storage`,
   `strictjson`, `roles` and `version`
 - `cmd/bellona` imports `domain`, `fsm` and `version`

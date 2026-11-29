@@ -347,6 +347,17 @@
               "github.com/shutx-net/bellona/internal/runtime/process$"
             ]
           },
+          "internal/verification": {
+            "list-mode": "strict",
+            "files": [
+              "${base-path}/internal/verification/*.go",
+              "!$test"
+            ],
+            "allow": [
+              "$gostd",
+              "github.com/shutx-net/bellona/internal/runtime/process$"
+            ]
+          },
           "internal/evals": {
             "list-mode": "strict",
             "files": [
