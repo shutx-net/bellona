@@ -307,8 +307,9 @@ run `git worktree prune` in the repository. Claude Code keeps its own session da
 - **Replace refs are ignored and a repository with a grafts file is refused.** An agent works in a worktree of your
   repository and can write to its shared Git directory, so it can add replace refs (`git replace`) and a grafts file
   (`.git/info/grafts`), which make Git report other parents than the real ones. Bellona never reads replace refs
-  (`GIT_NO_REPLACE_OBJECTS=1` for every Git command), so the scope check sees the commits as they are. Git reads a grafts
-  file whatever the replace settings are, so `run` refuses a repository that has one, naming the file, and a grafts
+  (`GIT_NO_REPLACE_OBJECTS=1` for every Git command) and never reads a grafts file (`GIT_GRAFT_FILE=/dev/null`), so the
+  scope check sees the commits as they are. Your own Git still reads a grafts file, so `run` refuses a repository that
+  has one, naming the file, and a grafts
   file that appears while a Run is working blocks the Run with `missing_environment` before anything is snapshotted or
   integrated. Remove the file (Bellona never deletes it) and `resume`.
 

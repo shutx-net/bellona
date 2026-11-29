@@ -363,30 +363,32 @@ func (g *Git) UpdateRef(ctx context.Context, repo, ref, newCommit, oldCommit str
 	return err
 }
 
-// graftsPath is the file that Git reads grafts from, relative to the common Git
-// directory.
-const graftsPath = "info/grafts"
+// graftsPath is the file that Git reads grafts from by default, relative to the
+// common Git directory. It is joined to the common directory here instead of being
+// asked for with rev-parse --git-path, which would answer with GIT_GRAFT_FILE, the
+// empty file that every invocation reads its grafts from.
+var graftsPath = filepath.Join("info", "grafts")
 
 // CheckGrafts fails with ErrGrafts when the repository that contains dir (the
-// top level of the repository or of one of its worktrees) has a grafts file: Git
-// reads it whatever the replace settings are (GIT_NO_REPLACE_OBJECTS does not
-// switch it off) and lets it give any commit other parents, so the ancestry and
-// the commits of a range would not be the ones that the repository holds. The
-// file is the one that rev-parse --git-path gives for info/grafts, in the common
-// Git directory that every worktree shares; any entry at that path counts, an
+// top level of the repository or of one of its worktrees) has a grafts file. Git
+// reads one whatever the replace settings are and lets it give any commit other
+// parents. Bellona's own invocations never read it (GIT_GRAFT_FILE=/dev/null), so
+// the file cannot change what Bellona judges; it is refused because the user's own
+// Git shows a different history than the one Bellona works on. The file is
+// info/grafts in the common Git directory that every worktree shares; any entry at
+// that path counts, an
 // empty file included, so that the answer does not depend on what Git makes of
 // its content. Every operation that judges history calls it first; the engine
-// also calls it when it creates a Run. The check and the command that follows it
-// are two processes, so a file that appears between them is seen by the next
-// operation, as for the configured hooks.
+// also calls it when it creates a Run.
 func (g *Git) CheckGrafts(ctx context.Context, dir string) error {
-	path, err := g.text(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-path", graftsPath)
+	common, err := g.text(ctx, dir, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil {
 		return err
 	}
-	if !filepath.IsAbs(path) {
-		return fmt.Errorf("workspace: git rev-parse printed %q for the grafts file, which is not an absolute path", path)
+	if !filepath.IsAbs(common) {
+		return fmt.Errorf("workspace: git rev-parse printed %q for the common Git directory, which is not an absolute path", common)
 	}
+	path := filepath.Join(common, graftsPath)
 	switch _, err := os.Lstat(path); {
 	case err == nil:
 		return fmt.Errorf("%w: %s; Git lets it rewrite the history that Bellona judges, so it must not exist", ErrGrafts, path)

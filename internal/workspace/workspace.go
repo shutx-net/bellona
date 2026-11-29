@@ -54,7 +54,7 @@
 //     GIT_EXEC_PATH, so that a variable such as GIT_DIR, GIT_INDEX_FILE,
 //     GIT_AUTHOR_NAME or GIT_CONFIG_COUNT of the caller's process cannot
 //     redirect Git, and without LC_ALL. It then holds GIT_TERMINAL_PROMPT=0,
-//     GIT_NO_REPLACE_OBJECTS=1 (below), LC_ALL=C and the identity
+//     GIT_NO_REPLACE_OBJECTS=1 and GIT_GRAFT_FILE=/dev/null (below), LC_ALL=C and the identity
 //     Bellona <bellona@localhost> as author and committer, the hook switches
 //     above, and the variables that one operation
 //     sets itself (the private index file, the commit dates, GIT_OPTIONAL_LOCKS=0
@@ -76,14 +76,16 @@
 // environment, which also beats core.useReplaceRefs in any configuration file and
 // the caller's own GIT_NO_REPLACE_OBJECTS (checked on Git 2.43, 2.54, 2.55 and
 // 2.56). That variable does not reach a grafts file, which Git reads whatever the
-// replace settings are (Git 2.56 still does, with a deprecation hint), so a
-// repository that has one is refused instead: CheckGrafts fails with ErrGrafts when
-// the file that rev-parse --git-path gives for info/grafts, in the common Git
-// directory that every worktree shares, exists. ChangeSet, CommitChanges,
-// IsAncestor, Snapshot and UpdateRef call it first, so the file is noticed when it
-// appears later; the engine calls it when it creates a Run. The check and the
-// command are two processes: a file that appears between them is seen by the next
-// operation, as for the configured hooks.
+// replace settings are (Git 2.56 still does, with a deprecation hint), so every
+// invocation also has GIT_GRAFT_FILE=/dev/null: Git reads its grafts from that
+// empty file and never from info/grafts (checked on Git 2.54 and 2.56), so a grafts
+// file cannot change any answer, also one that appears while a command runs. A
+// repository that has one is refused all the same, so that the user learns that
+// Bellona does not see the history that their own Git shows: CheckGrafts fails with
+// ErrGrafts when info/grafts exists in the common Git directory that every worktree
+// shares. ChangeSet,
+// CommitChanges, IsAncestor, Snapshot and UpdateRef call it first, and the engine
+// calls it when it creates a Run.
 //
 // # Filters
 //
@@ -365,6 +367,7 @@ func (g *Git) environ(extra []string) []string {
 	all = append(all,
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_REPLACE_OBJECTS=1",
+		"GIT_GRAFT_FILE=/dev/null", // an empty file: no grafts, whatever info/grafts holds
 		"LC_ALL=C",
 		"GIT_AUTHOR_NAME="+identityName,
 		"GIT_AUTHOR_EMAIL="+identityEmail,

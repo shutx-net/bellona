@@ -218,10 +218,14 @@ report a rule that was deleted. What those rules ban stays in `.golangci.json` a
     other parents than the real ones. Every Git command has `GIT_NO_REPLACE_OBJECTS=1` in its fixed environment, which
     beats `core.useReplaceRefs` in any configuration file and the caller's own value (checked on Git 2.43, 2.54, 2.55 and
     2.56), so replace refs are never read. That variable does not reach a grafts file, which Git reads whatever the
-    replace settings are (2.56 still does, with a deprecation hint), so a repository that has one is refused:
-    `Git.CheckGrafts` fails with `ErrGrafts` when the file that `rev-parse --git-path info/grafts` gives, in the common
-    Git directory, exists, whatever it holds. `ChangeSet`, `CommitChanges`, `IsAncestor`, `Snapshot` and `UpdateRef` call
-    it first, so a file that appears later is noticed, and the engine turns the error into a Git failure
+    replace settings are (2.56 still does, with a deprecation hint), so every Git command also has
+    `GIT_GRAFT_FILE=/dev/null`: Git reads its grafts from that empty file and never from `info/grafts` (checked on 2.54
+    and 2.56), so a grafts file cannot change any answer, also one that appears between a check and a command. A
+    repository that has one is refused all the same, because the user's own Git shows another history:
+    `Git.CheckGrafts` fails with `ErrGrafts` when `info/grafts` exists in the common Git directory, whatever it holds
+    (it joins the path itself: `rev-parse --git-path` would answer with `GIT_GRAFT_FILE`). `ChangeSet`,
+    `CommitChanges`, `IsAncestor`, `Snapshot` and `UpdateRef` call it first, so a file that appears later is noticed,
+    and the engine turns the error into a Git failure
     (`missing_environment`) without snapshotting or integrating; `engine.Create` and so `bellona run` refuse such a
     repository before anything is written. Bellona never deletes the file. `replace_test.go` of `internal/workspace` and
     `review2_git_test.go` of `internal/engine` hold the controls: each test first shows that plain Git is fooled by the
@@ -237,7 +241,8 @@ report a rule that was deleted. What those rules ban stays in `.golangci.json` a
     `add -A` and `hash-object`, because the checkout and the snapshot would otherwise differ from what the user's own
     Git records, and a filter is the user's or the repository's own configuration, as the ignore rules are.
   - The environment is `Options.Env` without every `GIT_*` variable except `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
-    `GIT_CONFIG_NOSYSTEM` and `GIT_EXEC_PATH`, with `GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS=1`, `LC_ALL=C` and the
+    `GIT_CONFIG_NOSYSTEM` and `GIT_EXEC_PATH`, with `GIT_TERMINAL_PROMPT=0`, `GIT_NO_REPLACE_OBJECTS=1`,
+    `GIT_GRAFT_FILE=/dev/null`, `LC_ALL=C` and the
     identity `Bellona <bellona@localhost>`, besides the per-name hook settings. Tests build the package's `Options.Env` from
     `gitrepo.Env`.
   - `TestNoHookRunsAndNoSigningIsNeeded` registers a hook for every event of githooks(5), traditional and

@@ -215,7 +215,8 @@ func TestEnvironmentFilter(t *testing.T) {
 		}
 	}
 	for _, kv := range []string{
-		"GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "LC_ALL=C", "GIT_AUTHOR_NAME=Bellona", "GIT_AUTHOR_EMAIL=bellona@localhost",
+		"GIT_TERMINAL_PROMPT=0", "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE=/dev/null", "LC_ALL=C",
+		"GIT_AUTHOR_NAME=Bellona", "GIT_AUTHOR_EMAIL=bellona@localhost",
 		"GIT_COMMITTER_NAME=Bellona", "GIT_COMMITTER_EMAIL=bellona@localhost", "GIT_INDEX_FILE=/idx", "PATH=/other",
 	} {
 		if !slices.Contains(env, kv) {
@@ -403,6 +404,7 @@ func TestEveryInvocationIsNeutralisedAndIsolated(t *testing.T) {
 	}
 	fixedVars := map[string]string{
 		"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_NO_REPLACE_OBJECTS": "1", // replace refs are never read (replace_test.go)
+		"GIT_GRAFT_FILE":  "/dev/null", // and neither is a grafts file (replace_test.go)
 		"GIT_AUTHOR_NAME": "Bellona", "GIT_AUTHOR_EMAIL": "bellona@localhost",
 		"GIT_COMMITTER_NAME": "Bellona", "GIT_COMMITTER_EMAIL": "bellona@localhost",
 		"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",

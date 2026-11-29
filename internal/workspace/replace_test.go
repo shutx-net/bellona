@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -224,6 +225,16 @@ func TestGraftsFileIsRefused(t *testing.T) {
 		}
 		attempt("a grafts file:")
 
+		// A file that appears after the check and before the command changes nothing
+		// either: the commands themselves never read it (GIT_GRAFT_FILE=/dev/null).
+		// isAncestor is the command without the check.
+		if ok, err := g.isAncestor(ctx, repo, base, orphan); err != nil || ok {
+			t.Errorf("the ancestry command with a grafts file in place = %v, %v, want false", ok, err)
+		}
+		if parents := strings.Fields(g.mustText(t, ctx, repo, "rev-list", "--parents", "-1", orphan)); len(parents) != 1 {
+			t.Errorf("rev-list through the package reports the parents %q of the orphan, want none", parents[1:])
+		}
+
 		// An empty file counts as well: nothing depends on what Git makes of its content.
 		writeFile(t, grafts, "")
 		attempt("an empty grafts file:")
@@ -246,4 +257,15 @@ func TestGraftsFileIsRefused(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// mustText runs one Git command through the package's own invocation, as every
+// operation does, and fails the test on an error.
+func (g *Git) mustText(t *testing.T, ctx context.Context, dir string, args ...string) string {
+	t.Helper()
+	out, err := g.text(ctx, dir, nil, args...)
+	if err != nil {
+		t.Fatalf("git %s: %v", strings.Join(args, " "), err)
+	}
+	return out
 }
