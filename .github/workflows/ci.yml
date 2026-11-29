@@ -50,7 +50,10 @@ jobs:
         run: go vet ./...
 
       - name: go test
-        run: go test -race ./...
+        # The engine's tests drive whole Runs with real Git processes and take
+        # several minutes under the race detector, close to go test's default
+        # limit of 10 minutes per package.
+        run: go test -race -timeout 30m ./...
 
       - name: Requirements index
         run: python3 docs/tools/gen_index.py SPEC.md --check-only
