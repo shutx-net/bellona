@@ -120,7 +120,7 @@ func TestLifecycleCompletes(t *testing.T) {
 	wantBinding := artifact.AttemptBinding{
 		SchemaVersion: artifact.AttemptBindingSchemaVersion, AttemptID: id, Role: domain.RoleImplementer,
 		PlanRevision: 1, PhaseID: phase1, SessionID: attempt.SessionID, Runtime: "fake", Model: "m-1", Effort: "high",
-		Workspace: spec.Workspace,
+		Workspace: spec.Workspace, BaseCommit: testBase,
 	}
 	if binding != wantBinding || attempt.SessionID == "" {
 		t.Errorf("the binding is %+v, want %+v", binding, wantBinding)
@@ -219,16 +219,20 @@ func TestLifecycleCompletes(t *testing.T) {
 	}
 
 	// The tail of the lifecycle goes through the same commit path.
-	for _, p := range []domain.Payload{
-		domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: id},
-		domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase1},
-		domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1},
-		domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: id},
-		domain.FinalVerificationStarted{},
-		domain.RunCompleted{},
-	} {
-		mustPropose(t, run, p)
-		check("after " + string(p.EventType()))
+	steps := integrationSteps(t, phase1, id, testBase)
+	steps = append(steps,
+		struct {
+			payload domain.Payload
+			files   []newFile
+		}{domain.FinalVerificationStarted{Commit: targetOf(id)}, nil},
+		struct {
+			payload domain.Payload
+			files   []newFile
+		}{completedAt(targetOf(id)), nil},
+	)
+	for _, step := range steps {
+		mustPropose(t, run, step.payload, step.files...)
+		check("after " + string(step.payload.EventType()))
 	}
 	live := stateOf(t, run)
 	if live.Run.State != domain.RunStateCompleted {
@@ -639,6 +643,57 @@ func TestStartAttemptGuards(t *testing.T) {
 		}
 	})
 
+	t.Run("a missing or invalid base commit", func(t *testing.T) {
+		rt := completing(t)
+		v := newEnv(t, rt)
+		run := v.create()
+		driveToExecuting(t, run, phase1)
+		readyPhase(t, run, phase1)
+		before := fileSet(t, v.runDir(run.ID()))
+		events := len(readEvents(t, v.runDir(run.ID())))
+		for name, base := range map[string]domain.CommitID{
+			"missing":         "",
+			"a branch name":   "main",
+			"abbreviated":     testBase[:12],
+			"upper case":      domain.CommitID(strings.ToUpper(string(testBase))),
+			"one digit more":  testBase + "0",
+			"one digit fewer": testBase[:39],
+			"not hex":         domain.CommitID(strings.Repeat("g", 40)),
+			"with a newline":  testBase + "\n",
+		} {
+			spec := implementerSpec(t, phase1)
+			spec.BaseCommit = base
+			_, err := run.StartAttempt(testCtx(t), spec)
+			if !errors.Is(err, ErrInvalidAttemptSpec) || !errors.Is(err, domain.ErrInvalidID) {
+				t.Errorf("%s: StartAttempt = %v, want ErrInvalidAttemptSpec and ErrInvalidID", name, err)
+			}
+			if errors.Is(err, projection.ErrInvalidEvent) {
+				t.Errorf("%s: the refusal matches ErrInvalidEvent, which says that an event was proposed: %v", name, err)
+			}
+		}
+		// Nothing was drawn, committed or written, and nothing was launched.
+		sameFiles(t, "a refused StartAttempt", before, fileSet(t, v.runDir(run.ID())))
+		if got := len(readEvents(t, v.runDir(run.ID()))); got != events {
+			t.Errorf("the journal has %d events, was %d", got, events)
+		}
+		if rt.Starts() != 0 {
+			t.Errorf("the runtime was started %d times", rt.Starts())
+		}
+		if ph, _ := stateOf(t, run).Phase(1, phase1); ph.State != domain.PhaseStateReady {
+			t.Errorf("the Phase is %s, want Ready", ph.State)
+		}
+		// A commit of 64 digits (a SHA-256 repository) is valid.
+		long := implementerSpec(t, phase1)
+		long.BaseCommit = domain.CommitID(strings.Repeat("ab", 32))
+		id, err := run.StartAttempt(testCtx(t), long)
+		if err != nil {
+			t.Fatalf("a base commit of 64 digits: %v", err)
+		}
+		if a, err := run.AwaitAttempt(testCtx(t), id); err != nil || a.BaseCommit != long.BaseCommit {
+			t.Errorf("the Attempt is %+v (%v)", a, err)
+		}
+	})
+
 	t.Run("a request that the Attempt binding cannot hold", func(t *testing.T) {
 		rt := completing(t)
 		v := newEnv(t, rt)
@@ -649,9 +704,9 @@ func TestStartAttemptGuards(t *testing.T) {
 		events := len(readEvents(t, v.runDir(run.ID())))
 		workspace := t.TempDir()
 		for _, spec := range []AttemptSpec{
-			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, Model: strings.Repeat("m", 257)},
-			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, Effort: strings.Repeat("e", 257)},
-			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, Model: "bad\xffmodel"},
+			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, BaseCommit: testBase, Model: strings.Repeat("m", 257)},
+			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, BaseCommit: testBase, Effort: strings.Repeat("e", 257)},
+			{Role: domain.RoleImplementer, PhaseID: phase1, Workspace: workspace, BaseCommit: testBase, Model: "bad\xffmodel"},
 		} {
 			_, err := run.StartAttempt(testCtx(t), spec)
 			requireIs(t, err, projection.ErrInvalidEvent)
@@ -913,7 +968,7 @@ func TestCreateIgnoresALateCancel(t *testing.T) {
 			if s := stateOf(t, run); s.Run.State != domain.RunStateCreated || s.LastSeq != 2 {
 				t.Fatalf("the Run is %s at event %d", s.Run.State, s.LastSeq)
 			}
-			mustPropose(t, run, domain.RunPrepared{})
+			mustPropose(t, run, preparedPayload())
 
 			// And it opens again.
 			if err := run.Close(testCtx(t)); err != nil {
@@ -1010,7 +1065,7 @@ func TestLifecycleCloseWaitsForRunningAttempts(t *testing.T) {
 	// Once Close is under way, new work is refused. An illegal proposal tells
 	// when: before that the reducer rejects it, afterwards ErrClosed does.
 	waitFor(t, "Close to be accepted", func() bool {
-		_, err := run.propose(ctx, domain.RunCompleted{})
+		_, err := run.propose(ctx, completedAt(testBase))
 		return errors.Is(err, ErrClosed)
 	})
 	if _, err := run.StartAttempt(ctx, implementerSpec(t, phase1)); !errors.Is(err, ErrClosed) {
@@ -1093,4 +1148,227 @@ func TestLifecycleCloseGivesUp(t *testing.T) {
 	if rt.Starts() != 1 || rt.Resumes() != 0 {
 		t.Errorf("the runtime was started %d times and resumed %d times", rt.Starts(), rt.Resumes())
 	}
+}
+
+// The base commit that StartAttempt is given reaches the launch intent, the
+// projected Attempt and the Attempt binding, which all name the same commit.
+func TestStartAttemptRecordsTheBaseCommit(t *testing.T) {
+	v := newEnv(t, completing(t))
+	ctx := testCtx(t)
+	run := v.create()
+	driveToExecuting(t, run, phase1, phase2)
+	readyPhase(t, run, phase1)
+	readyPhase(t, run, phase2)
+	base := commitFrom("the commit that this worktree starts from")
+	spec := implementerSpec(t, phase1)
+	spec.BaseCommit = base
+	id, err := run.StartAttempt(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another Attempt starts from another commit.
+	other := implementerSpec(t, phase2)
+	other.BaseCommit = commitFrom("another commit")
+	second, err := run.StartAttempt(ctx, other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []domain.AttemptID{id, second} {
+		if _, err := run.AwaitAttempt(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runDir := v.runDir(run.ID())
+	for _, c := range []struct {
+		id   domain.AttemptID
+		want domain.CommitID
+	}{{id, base}, {second, other.BaseCommit}} {
+		a, ok := stateOf(t, run).Attempt(c.id)
+		if !ok || a.BaseCommit != c.want {
+			t.Errorf("the projected Attempt %s has the base commit %q, want %q", c.id, a.BaseCommit, c.want)
+		}
+		if b := readBinding(t, runDir, c.id); b.BaseCommit != c.want || b.SchemaVersion != 2 {
+			t.Errorf("the binding of %s is %+v, want the base commit %q under schema version 2", c.id, b, c.want)
+		}
+		found := false
+		for _, e := range readEvents(t, runDir) {
+			if p, ok := e.Payload.(domain.AttemptScheduled); ok && p.AttemptID == c.id {
+				found = true
+				if p.BaseCommit != c.want {
+					t.Errorf("AttemptScheduled of %s names the base commit %q, want %q", c.id, p.BaseCommit, c.want)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no AttemptScheduled event of %s", c.id)
+		}
+	}
+	// What is in the journal replays to the live state.
+	equalStates(t, "Replay against the live state", replayed(t, runDir), stateOf(t, run))
+}
+
+// createWithPlan makes a Run whose manifest records the hand-written plan and
+// freezes it as definitions/plan.json, as the workflow driver will, and returns
+// its ID with the Run closed. Create has no parameter for the plan yet, so the
+// test builds the manifest itself and commits the two first events through the
+// control loop of the engine, like Create does.
+func createWithPlan(t *testing.T, v *env, plan []byte) domain.RunID {
+	t.Helper()
+	ctx := testCtx(t)
+	taskData, err := strictjson.EncodeIndent(artifact.Task{SchemaVersion: artifact.TaskSchemaVersion, Request: testRequest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := domain.NewRunID(detRand(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen, err := manifest.Build(manifest.BuildInput{RunID: id, Effective: v.cfg, Roles: roles.Definitions(), Plan: plan})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits, err := v.cfg.Limits()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.CreateRun(storage.RunDir(v.root, id), storage.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := v.eng.startRun(id, store, projection.State{}, frozen.Manifest, v.cfg.Clone(), nil)
+	closeAtEnd(t, run)
+	mustPropose(t, run, domain.RunCreated{Task: refOf(t, newFile{Path: domain.TaskPath, Data: taskData})}, newFile{Path: domain.TaskPath, Data: taskData})
+	files := make([]newFile, len(frozen.Files))
+	for i, f := range frozen.Files {
+		files[i] = newFile{Path: f.Path, Data: f.Data}
+	}
+	manifestFile := files[len(files)-1] // manifest.json comes last
+	mustPropose(t, run, domain.ManifestFrozen{Manifest: refOf(t, manifestFile), Policy: frozen.Manifest.Policy, Limits: limits}, files...)
+	if err := run.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// The Run records the hand-written plan that it froze as definitions/plan.json,
+// and Open verifies it with the role definitions (R-PER-07, invariant 12).
+func TestOpenVerifiesTheFrozenPlan(t *testing.T) {
+	plan := []byte("{\n  \"schemaVersion\": 1\n}\n")
+	build := func(t *testing.T) (*env, domain.RunID) {
+		t.Helper()
+		v := newEnv(t, completing(t))
+		return v, createWithPlan(t, v, plan)
+	}
+
+	t.Run("the plan is frozen with the manifest and verified at Open", func(t *testing.T) {
+		v, id := build(t)
+		data, err := os.ReadFile(filepath.Join(v.runDir(id), filepath.FromSlash(domain.PlanInputPath)))
+		if err != nil || !bytes.Equal(data, plan) {
+			t.Fatalf("definitions/plan.json holds %q (%v), want the plan", data, err)
+		}
+		manifestData, err := os.ReadFile(filepath.Join(v.runDir(id), domain.ManifestPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := manifest.Decode(manifestData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := refOf(t, newFile{Path: domain.PlanInputPath, Data: plan}); m.Plan != want {
+			t.Errorf("the manifest refers to the plan as %+v, want %+v", m.Plan, want)
+		}
+		if m.SchemaVersion != manifest.SchemaVersion || m.EventSchemaVersion != domain.EventSchemaVersion {
+			t.Errorf("the manifest has the schema versions %d and %d", m.SchemaVersion, m.EventSchemaVersion)
+		}
+		before := fileSet(t, v.runDir(id))
+		run, rep := v.open(v.eng, id, OpenParams{})
+		if rep.SnapshotRebuilt || rep.RecoveredTail != nil {
+			t.Errorf("Open reports %+v", rep)
+		}
+		if err := run.Close(testCtx(t)); err != nil {
+			t.Fatal(err)
+		}
+		sameFiles(t, "Open of a Run with a frozen plan", before, fileSet(t, v.runDir(id)))
+	})
+
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, path string)
+		want   error
+	}{
+		{"modified by one byte", func(t *testing.T, path string) {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data[0] ^= 0x01 // the same size, other content
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, storage.ErrArtifactMismatch},
+		{"extended", func(t *testing.T, path string) {
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString("\n"); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}, storage.ErrArtifactMismatch},
+		{"removed", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}, storage.ErrArtifactMissing},
+		{"replaced by a link to an identical file", func(t *testing.T, path string) {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			copyPath := filepath.Join(filepath.Dir(path), "copy.json")
+			if err := os.WriteFile(copyPath, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("copy.json", path); err != nil {
+				t.Fatal(err)
+			}
+		}, storage.ErrSymlink},
+		{"replaced by a directory", func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, storage.ErrNotRegular},
+	}
+	for _, tc := range cases {
+		t.Run("a plan "+tc.name+" refuses the Run", func(t *testing.T) {
+			v, id := build(t)
+			tc.mutate(t, filepath.Join(v.runDir(id), filepath.FromSlash(domain.PlanInputPath)))
+			requireRefusal(t, v, id, OpenParams{}, tc.want)
+		})
+	}
+
+	t.Run("a Run without a plan has no plan file to verify", func(t *testing.T) {
+		v := newEnv(t, completing(t))
+		run := v.create()
+		id := run.ID()
+		if err := run.Close(testCtx(t)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(v.runDir(id), filepath.FromSlash(domain.PlanInputPath))); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("a Run without a plan has definitions/plan.json: %v", err)
+		}
+		reopened, _ := v.open(v.eng, id, OpenParams{})
+		if err := reopened.Close(testCtx(t)); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

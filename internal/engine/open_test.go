@@ -366,7 +366,7 @@ func TestOpenJournal(t *testing.T) {
 	t.Run("a record with a gap in the sequence", func(t *testing.T) {
 		v := fx.copy(t)
 		runDir := v.runDir(fx.id)
-		appendJournal(t, runDir, nextRecord(t, runDir, fx.id, domain.RunCompleted{}, 1)...)
+		appendJournal(t, runDir, nextRecord(t, runDir, fx.id, completedAt(testBase), 1)...)
 		requireRefusal(t, v, fx.id, OpenParams{}, storage.ErrJournalCorrupt)
 	})
 
@@ -381,7 +381,7 @@ func TestOpenJournal(t *testing.T) {
 		v := fx.copy(t)
 		runDir := v.runDir(fx.id)
 		// RunCompleted is not allowed while the Run is Executing.
-		appendJournal(t, runDir, nextRecord(t, runDir, fx.id, domain.RunCompleted{}, 0)...)
+		appendJournal(t, runDir, nextRecord(t, runDir, fx.id, completedAt(testBase), 0)...)
 		err := requireRefusal(t, v, fx.id, OpenParams{}, fsm.ErrIllegalTransition)
 		var ae *projection.ApplyError
 		if !errors.As(err, &ae) || ae.Type != domain.EventRunCompleted {
@@ -404,7 +404,7 @@ func TestOpenJournal(t *testing.T) {
 		v := fx.copy(t)
 		runDir := v.runDir(fx.id)
 		want := replayed(t, runDir)
-		record := nextRecord(t, runDir, fx.id, domain.RunCompleted{}, 0)
+		record := nextRecord(t, runDir, fx.id, completedAt(testBase), 0)
 		half := record[:len(record)/2]
 		appendJournal(t, runDir, half...)
 		before := fileSet(t, runDir)

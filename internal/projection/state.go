@@ -43,6 +43,10 @@ type State struct {
 	Amendments []Amendment   `json:"amendments"`
 	Revisions  []Revision    `json:"revisions"`
 	Attempts   []Attempt     `json:"attempts"`
+	// Verifications lists the intervals in which the Run was verifying a Phase
+	// or the whole Run, in commit order. They count as active time next to the
+	// Attempts (SPEC §11.2).
+	Verifications []VerificationInterval `json:"verifications"`
 	// Artifacts lists every artifact that a committed event refers to, in
 	// commit order and unique by path. A path is bound to one size and one
 	// hash for the life of the Run (R-PER-07).
@@ -61,6 +65,16 @@ type Run struct {
 	Task        domain.ArtifactRef `json:"task"`
 	Manifest    domain.ArtifactRef `json:"manifest,omitzero"`
 	Policy      domain.ArtifactRef `json:"policy,omitzero"`
+	// BaseCommit is the base commit that RunPrepared froze; it is absent until
+	// the Run is prepared. IntegrationHead is the commit that the integration
+	// ref points to as far as the journal knows: BaseCommit until the first
+	// PhaseAccepted, then the integration commit of the latest one. It only moves
+	// forward through a recorded integration intent (R-INT-09, R-INT-10).
+	BaseCommit      domain.CommitID `json:"baseCommit,omitzero"`
+	IntegrationHead domain.CommitID `json:"integrationHead,omitzero"`
+	// Integrations lists every integration in commit order, one per
+	// PhaseAccepted.
+	Integrations []Integration `json:"integrations"`
 	// PlanRevision is the number of the current Plan Revision; 0 until the
 	// first plan is accepted.
 	PlanRevision int `json:"planRevision"`
@@ -72,6 +86,55 @@ type Run struct {
 	// changes; they do not consume the replan counter (SPEC §6).
 	ChangeRequestCount int                 `json:"changeRequestCount"`
 	CancelReason       domain.CancelReason `json:"cancelReason,omitzero"`
+}
+
+// Integration records one integration of a Phase into the integration line: the
+// PhaseAccepted event that moved the integration head to Commit.
+type Integration struct {
+	// Seq and At are the sequence number and the time of the PhaseAccepted event.
+	Seq       uint64           `json:"seq"`
+	Revision  int              `json:"revision"`
+	PhaseID   domain.PhaseID   `json:"phaseId"`
+	AttemptID domain.AttemptID `json:"attemptId"`
+	// Commit is the integration commit: the observed value of the integration ref
+	// after the update.
+	Commit domain.CommitID `json:"commit"`
+	At     time.Time       `json:"at"`
+}
+
+// Candidate is the candidate commit of a Phase (SPEC §10.2 step 2), recorded by
+// PhaseIntegrationQueued.
+type Candidate struct {
+	// AttemptID is the Implementer Attempt whose change set was snapshotted.
+	AttemptID domain.AttemptID `json:"attemptId"`
+	Commit    domain.CommitID  `json:"commit"`
+	Tree      domain.TreeID    `json:"tree"`
+	// Base is the base commit of that Attempt: the commit that its worktree
+	// started from.
+	Base domain.CommitID `json:"base"`
+}
+
+// IntegrationIntent is the execution intent that PhaseIntegrationStarted records
+// before the integration ref is updated (SPEC §10.2 step 5, R-INT-09).
+type IntegrationIntent struct {
+	// Candidate is the candidate commit that is integrated.
+	Candidate domain.CommitID `json:"candidate"`
+	// Expected is the integration commit before the update, which the update
+	// compares with, and Target the intended integration commit.
+	Expected domain.CommitID `json:"expected"`
+	Target   domain.CommitID `json:"target"`
+}
+
+// VerificationInterval is a stretch of time in which the Run verified a Phase
+// (from PhaseVerificationStarted to the event that moves the Phase out of
+// Verifying) or the whole Run (from FinalVerificationStarted to the event that
+// leaves FinalVerification). An interval without a Phase is the final
+// verification. An interval that is not closed has no End.
+type VerificationInterval struct {
+	Revision int            `json:"revision,omitzero"`
+	PhaseID  domain.PhaseID `json:"phaseId,omitzero"`
+	Start    time.Time      `json:"start"`
+	End      time.Time      `json:"end,omitzero"`
 }
 
 // Suspension records one entry into a suspended Run state (SPEC §6).
@@ -115,6 +178,13 @@ type Phase struct {
 	ResumeState domain.PhaseState `json:"resumeState,omitzero"`
 	// RecoveryCause is the cause of the latest entry into Recovering.
 	RecoveryCause domain.PhaseRecoveryCause `json:"recoveryCause,omitzero"`
+	// Candidate is the candidate of the latest PhaseIntegrationQueued, and
+	// Integration the intent of the latest PhaseIntegrationStarted since then;
+	// both are absent until recorded. IntegrationCommit is the integration commit
+	// of the PhaseAccepted that accepted the Phase.
+	Candidate         Candidate         `json:"candidate,omitzero"`
+	Integration       IntegrationIntent `json:"integration,omitzero"`
+	IntegrationCommit domain.CommitID   `json:"integrationCommit,omitzero"`
 	// Attempts lists the Attempts scheduled for the Phase (Implementer
 	// Attempts and Evaluator Attempts of its review) in commit order.
 	Attempts  []domain.AttemptID `json:"attempts"`
@@ -130,9 +200,14 @@ type Attempt struct {
 	PhaseID   domain.PhaseID      `json:"phaseId,omitzero"`
 	SessionID domain.SessionID    `json:"sessionId,omitzero"`
 	State     domain.AttemptState `json:"state"`
+	// BaseCommit is the commit that the worktree of the Attempt starts from.
+	BaseCommit domain.CommitID `json:"baseCommit,omitzero"`
 	// Binding is the Attempt binding that the engine finalized with the launch
 	// intent (SPEC §8). Every Attempt has one.
 	Binding domain.ArtifactRef `json:"binding"`
+	// Input is the fixed input of the Attempt (R-CTX-02), absent when the launch
+	// intent referred to none.
+	Input domain.ArtifactRef `json:"input,omitzero"`
 	// Output is the validated output of a Finished Attempt.
 	Output     domain.ArtifactRef      `json:"output,omitzero"`
 	Outcome    domain.ExecutionOutcome `json:"outcome,omitzero"`
@@ -155,8 +230,8 @@ type Attempt struct {
 // empty reports whether s is the empty State, the state before RunCreated.
 func (s State) empty() bool {
 	return s.LastSeq == 0 && s.RunID == "" && s.Run.State == "" &&
-		len(s.Run.Suspensions) == 0 && len(s.Amendments) == 0 && len(s.Revisions) == 0 &&
-		len(s.Attempts) == 0 && len(s.Artifacts) == 0
+		len(s.Run.Suspensions) == 0 && len(s.Run.Integrations) == 0 && len(s.Amendments) == 0 &&
+		len(s.Revisions) == 0 && len(s.Attempts) == 0 && len(s.Verifications) == 0 && len(s.Artifacts) == 0
 }
 
 // Clone returns a deep copy of s that shares no memory with it: no slice and no
@@ -167,6 +242,7 @@ func (s State) empty() bool {
 func (s State) Clone() State {
 	c := s
 	c.Run.Suspensions = slices.Clone(s.Run.Suspensions)
+	c.Run.Integrations = slices.Clone(s.Run.Integrations)
 	if s.Amendments != nil {
 		c.Amendments = make([]Amendment, len(s.Amendments))
 		for i, a := range s.Amendments {
@@ -188,6 +264,7 @@ func (s State) Clone() State {
 			c.Attempts[i] = a
 		}
 	}
+	c.Verifications = slices.Clone(s.Verifications)
 	c.Artifacts = slices.Clone(s.Artifacts)
 	return c
 }

@@ -3,6 +3,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
 	"io"
@@ -34,7 +36,86 @@ const (
 	plannerAttempt domain.AttemptID = "attempt-ffffffffffffff01"
 
 	testRequest = "implement the requested change"
+
+	// testBase is the base commit of the Runs and Attempts of the tests: 40
+	// lowercase hex digits. No test needs a repository, so the engine never reads
+	// it from Git.
+	testBase domain.CommitID = "0123456789abcdef0123456789abcdef01234567"
 )
+
+// preparedPayload is the payload of RunPrepared that the tests commit.
+func preparedPayload() domain.RunPrepared {
+	return domain.RunPrepared{BaseCommit: testBase, Evidence: []domain.ArtifactRef{}}
+}
+
+// commitFrom returns a commit ID derived from the label: 40 lowercase hex digits.
+// The tests commit the events of the integration pipeline without a repository,
+// so the commits are made up.
+func commitFrom(label string) domain.CommitID {
+	sum := sha256.Sum256([]byte(label))
+	return domain.CommitID(hex.EncodeToString(sum[:])[:40])
+}
+
+// candidateOf, treeOf and targetOf are the candidate commit and tree that the
+// tests give an Implementer Attempt, and the integration commit that results
+// from integrating that candidate.
+func candidateOf(id domain.AttemptID) domain.CommitID {
+	return commitFrom("candidate of " + string(id))
+}
+func treeOf(id domain.AttemptID) domain.TreeID {
+	return domain.TreeID(commitFrom("tree of " + string(id)))
+}
+func targetOf(id domain.AttemptID) domain.CommitID { return commitFrom("integration of " + string(id)) }
+
+// completedAt is the payload of RunCompleted at the integration commit.
+func completedAt(commit domain.CommitID) domain.RunCompleted {
+	return domain.RunCompleted{IntegrationCommit: commit, Evidence: []domain.ArtifactRef{}}
+}
+
+// queuedFor returns the PhaseIntegrationQueued payload for the candidate of the
+// Implementer Attempt of the Phase, with the scope report and the evidence of one
+// check, and the files that the commit needs for those references.
+func queuedFor(t testing.TB, phase domain.PhaseID, id domain.AttemptID) (domain.PhaseIntegrationQueued, []newFile) {
+	t.Helper()
+	files := []newFile{
+		{Path: domain.ScopeReportPath(id, 1), Data: []byte("{\"scope\":\"report\"}\n")},
+		{Path: domain.CheckEvidencePath(domain.CandidateCheckDir(id, 1, "unit-tests")), Data: []byte("{\"check\":\"evidence\"}\n")},
+	}
+	return domain.PhaseIntegrationQueued{
+		Revision: 1, PhaseID: phase, AttemptID: id, Candidate: candidateOf(id), Tree: treeOf(id),
+		Evidence: []domain.ArtifactRef{refOf(t, files[0]), refOf(t, files[1])},
+	}, files
+}
+
+// integrationSteps returns the events that take a Phase of revision 1 whose
+// Implementer Attempt id Finished through verification, queueing, the
+// integration intent from the head, and acceptance, each with its files. The
+// integration commit of the Phase is targetOf(id).
+func integrationSteps(t testing.TB, phase domain.PhaseID, id domain.AttemptID, head domain.CommitID) []struct {
+	payload domain.Payload
+	files   []newFile
+} {
+	t.Helper()
+	queued, files := queuedFor(t, phase, id)
+	return []struct {
+		payload domain.Payload
+		files   []newFile
+	}{
+		{domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase, AttemptID: id}, nil},
+		{queued, files},
+		{domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase, Candidate: candidateOf(id), Expected: head, Target: targetOf(id)}, nil},
+		{domain.PhaseAccepted{Revision: 1, PhaseID: phase, AttemptID: id, IntegrationCommit: targetOf(id)}, nil},
+	}
+}
+
+// integrate commits the events of integrationSteps from the base commit of the
+// tests.
+func integrate(t testing.TB, run *Run, phase domain.PhaseID, id domain.AttemptID) {
+	t.Helper()
+	for _, step := range integrationSteps(t, phase, id, testBase) {
+		mustPropose(t, run, step.payload, step.files...)
+	}
+}
 
 // ---------------------------------------------------------------------------
 // Environment
@@ -201,11 +282,12 @@ func fakeRuntimeFor(desc agent.Description, script func(fake.Call) fake.Behavior
 }
 
 // implementerSpec returns the AttemptSpec of an Implementer Attempt for the
-// Phase, with a fresh temporary directory as its workspace, which every launch
-// requires. The agent of a fake runtime never touches it.
+// Phase, with a fresh temporary directory as its workspace and the base commit
+// of the tests, which every launch requires. The agent of a fake runtime never
+// touches the workspace.
 func implementerSpec(t testing.TB, phase domain.PhaseID) AttemptSpec {
 	t.Helper()
-	return AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase, Workspace: t.TempDir()}
+	return AttemptSpec{Role: domain.RoleImplementer, PhaseID: phase, Workspace: t.TempDir(), BaseCommit: testBase}
 }
 
 // repairNote is the text that the engine puts into the detail of a Turn record
@@ -307,8 +389,8 @@ func refOf(t testing.TB, f newFile) domain.ArtifactRef {
 // withBinding returns p with its binding reference set, and the binding file
 // that must be committed with it: the canonical encoding of an
 // artifact.AttemptBinding for the same Attempt, role, revision, Phase and
-// session. A proposal of AttemptScheduled needs both. The binding is not
-// validated here, so that a test can propose a payload that is invalid on
+// session and base commit. A proposal of AttemptScheduled needs both. The binding
+// is not validated here, so that a test can propose a payload that is invalid on
 // purpose.
 func withBinding(t testing.TB, p domain.AttemptScheduled) (domain.AttemptScheduled, newFile) {
 	t.Helper()
@@ -319,6 +401,7 @@ func withBinding(t testing.TB, p domain.AttemptScheduled) (domain.AttemptSchedul
 		PlanRevision:  p.Revision,
 		PhaseID:       p.PhaseID,
 		SessionID:     p.SessionID,
+		BaseCommit:    p.BaseCommit,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -328,9 +411,13 @@ func withBinding(t testing.TB, p domain.AttemptScheduled) (domain.AttemptSchedul
 	return p, f
 }
 
-// proposeScheduled commits AttemptScheduled for p with its binding file.
+// proposeScheduled commits AttemptScheduled for p with its binding file. A
+// payload without a base commit gets the one of the tests.
 func proposeScheduled(t testing.TB, run *Run, p domain.AttemptScheduled) domain.Event {
 	t.Helper()
+	if p.BaseCommit == "" {
+		p.BaseCommit = testBase
+	}
 	p, f := withBinding(t, p)
 	return mustPropose(t, run, p, f)
 }
@@ -361,7 +448,7 @@ func stateOf(t testing.TB, run *Run) projection.State {
 // PlanGenerated, and PlanAccepted. Every event goes through the commit path.
 func driveToExecuting(t testing.TB, run *Run, phaseIDs ...domain.PhaseID) {
 	t.Helper()
-	mustPropose(t, run, domain.RunPrepared{})
+	mustPropose(t, run, preparedPayload())
 	mustPropose(t, run, domain.StrategySelected{})
 	proposeScheduled(t, run, domain.AttemptScheduled{AttemptID: plannerAttempt, Role: domain.RolePlanner})
 	mustPropose(t, run, domain.AttemptStarted{AttemptID: plannerAttempt})

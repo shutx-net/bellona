@@ -63,6 +63,28 @@ func invalid(format string, args ...any) error {
 // fsm.ErrIllegalTransition. So an unknown cited Attempt in a state that the
 // tables do not allow is an illegal transition, not an invalid event.
 //
+// The rules of the workspace pipeline (M1b) are class (4), so they come after
+// the table check:
+//
+//   - RunPrepared records the base commit, which is the first integration head;
+//   - AttemptScheduled stores the base commit and the input, and refuses a session
+//     that another Attempt uses while it is Scheduled, Running, WaitingForUser or
+//     Unknown, or that an Attempt of another role used (R-RUN-12);
+//   - PhaseIntegrationQueued names the latest Implementer Attempt of the Phase,
+//     which must be Finished, and records the candidate with the base commit of
+//     that Attempt, replacing the integration intent of an earlier candidate;
+//   - PhaseIntegrationStarted names the candidate of the Phase and an expected
+//     commit that is the integration head, and records the intent (R-INT-09);
+//   - PhaseAccepted names the Attempt of the candidate and an integration commit
+//     that is the target of the intent, while the integration head is still the
+//     expected commit; it then moves the head and records the integration, so
+//     the head only moves forward through a recorded intent (R-INT-10);
+//   - FinalVerificationStarted and RunCompleted name the integration head.
+//
+// The verification intervals of the projection follow the machines: a Phase
+// that enters Verifying opens one and a Phase that leaves it closes it, and the
+// Run does the same for FinalVerification.
+//
 // Apply reads no clock: every timestamp of the new state is e.Time.
 func Apply(s State, e domain.Event) (State, error) {
 	next := s.Clone()
@@ -106,7 +128,9 @@ func (s *State) apply(e domain.Event) error {
 		err = s.attemptScheduled(e, p)
 
 	case domain.RunPrepared:
-		err = s.moveRun(e, domain.RunStateStrategySelection)
+		if err = s.moveRun(e, domain.RunStateStrategySelection); err == nil {
+			s.Run.BaseCommit, s.Run.IntegrationHead = p.BaseCommit, p.BaseCommit
+		}
 	case domain.StrategySelected:
 		err = s.moveRun(e, domain.RunStatePlanning)
 	case domain.PlanGenerated:
@@ -127,13 +151,17 @@ func (s *State) apply(e domain.Event) error {
 			s.Run.ChangeRequestCount++
 		}
 	case domain.FinalVerificationStarted:
-		err = s.moveRun(e, domain.RunStateFinalVerification)
+		if err = s.moveRun(e, domain.RunStateFinalVerification); err == nil && p.Commit != s.Run.IntegrationHead {
+			err = invalid("final verification starts at %s, but the integration head is %s", p.Commit, s.Run.IntegrationHead)
+		}
 	case domain.ReplanningStarted:
 		err = s.replanningStarted(e, p)
 	case domain.FinalEvaluationStarted:
 		err = s.moveRun(e, domain.RunStateFinalEvaluation)
 	case domain.RunCompleted:
-		err = s.moveRun(e, domain.RunStateCompleted)
+		if err = s.moveRun(e, domain.RunStateCompleted); err == nil && p.IntegrationCommit != s.Run.IntegrationHead {
+			err = invalid("the Run completes at %s, but the integration head is %s", p.IntegrationCommit, s.Run.IntegrationHead)
+		}
 	case domain.FinalEvaluationRetried:
 		err = s.finalEvaluationRetried(e, p)
 	case domain.RunSuspended:
@@ -163,17 +191,21 @@ func (s *State) apply(e domain.Event) error {
 	case domain.PhaseEvaluationStarted:
 		err = s.phaseMove(e, p.Revision, p.PhaseID, domain.PhaseStateEvaluating, nil)
 	case domain.PhaseIntegrationQueued:
-		err = s.phaseMove(e, p.Revision, p.PhaseID, domain.PhaseStateIntegrationPending, nil)
+		err = s.phaseMove(e, p.Revision, p.PhaseID, domain.PhaseStateIntegrationPending, func(ph *Phase, _ domain.PhaseState) error {
+			return s.queueCandidate(ph, p)
+		})
 	case domain.PhaseEvaluationRetried:
 		err = s.phaseMove(e, p.Revision, p.PhaseID, domain.PhaseStateEvaluating, func(ph *Phase, _ domain.PhaseState) error {
 			return s.requirePhaseAttempt(p.FailedAttemptID, p.Revision, ph.ID, domain.RoleEvaluator,
 				domain.AttemptStateFailed, domain.AttemptStateTimedOut)
 		})
 	case domain.PhaseIntegrationStarted:
-		err = s.phaseMove(e, p.Revision, p.PhaseID, domain.PhaseStateIntegrating, nil)
+		err = s.phaseMove(e, p.Revision, p.PhaseID, domain.PhaseStateIntegrating, func(ph *Phase, _ domain.PhaseState) error {
+			return s.startIntegration(ph, p)
+		})
 	case domain.PhaseAccepted:
 		err = s.phaseMove(e, p.Revision, p.PhaseID, domain.PhaseStateAccepted, func(ph *Phase, _ domain.PhaseState) error {
-			return s.requirePhaseAttempt(p.AttemptID, p.Revision, ph.ID, domain.RoleImplementer, domain.AttemptStateFinished)
+			return s.acceptPhase(e, ph, p)
 		})
 	case domain.PhaseRetryAuthorized:
 		err = s.phaseMove(e, p.Revision, p.PhaseID, domain.PhaseStateReady, nil)
@@ -311,12 +343,14 @@ func (s *State) start(e domain.Event) error {
 		return fmt.Errorf("%w: %w", ErrInvalidEvent, err)
 	}
 	*s = State{
-		RunID:      e.RunID,
-		Run:        Run{State: domain.RunStateCreated, Suspensions: []Suspension{}, CreatedAt: e.Time, Task: p.Task},
-		Amendments: []Amendment{},
-		Revisions:  []Revision{},
-		Attempts:   []Attempt{},
-		Artifacts:  []domain.ArtifactRef{},
+		RunID: e.RunID,
+		Run: Run{State: domain.RunStateCreated, Suspensions: []Suspension{}, Integrations: []Integration{},
+			CreatedAt: e.Time, Task: p.Task},
+		Amendments:    []Amendment{},
+		Revisions:     []Revision{},
+		Attempts:      []Attempt{},
+		Verifications: []VerificationInterval{},
+		Artifacts:     []domain.ArtifactRef{},
 	}
 	return s.commit(e)
 }
@@ -373,10 +407,17 @@ func (s *State) resumeState() domain.RunState {
 // moveRun moves the Run to the given state when the Run table allows it for
 // the event, with the recorded resume state as the resume argument.
 func (s *State) moveRun(e domain.Event, to domain.RunState) error {
-	if _, err := fsm.CheckRun(s.Run.State, to, e.Type, s.resumeState()); err != nil {
+	from := s.Run.State
+	if _, err := fsm.CheckRun(from, to, e.Type, s.resumeState()); err != nil {
 		return err
 	}
 	s.Run.State = to
+	switch {
+	case from != domain.RunStateFinalVerification && to == domain.RunStateFinalVerification:
+		s.openVerification(0, "", e.Time)
+	case from == domain.RunStateFinalVerification && to != domain.RunStateFinalVerification:
+		s.closeVerification(0, "", e.Time)
+	}
 	return nil
 }
 
@@ -549,7 +590,7 @@ func (s *State) phaseMove(e domain.Event, revision int, id domain.PhaseID, to do
 		return err
 	}
 	from := ph.State
-	if err := s.movePhase(e, ph, to); err != nil {
+	if err := s.movePhase(e, revision, ph, to); err != nil {
 		return err
 	}
 	if after != nil {
@@ -574,10 +615,13 @@ func (s *State) lookupPhase(revision int, id domain.PhaseID, current bool) (*Pha
 	return ph, nil
 }
 
-// movePhase moves ph to the given state when the Phase table allows it for the
-// event, with the recorded resume state of the Phase as the resume argument.
-func (s *State) movePhase(e domain.Event, ph *Phase, to domain.PhaseState) error {
-	if _, err := fsm.CheckPhase(ph.State, to, e.Type, ph.ResumeState); err != nil {
+// movePhase moves ph, the Phase of the given revision, to the given state when
+// the Phase table allows it for the event, with the recorded resume state of the
+// Phase as the resume argument. A Phase that enters Verifying opens a
+// verification interval, and one that leaves it closes the interval.
+func (s *State) movePhase(e domain.Event, revision int, ph *Phase, to domain.PhaseState) error {
+	from := ph.State
+	if _, err := fsm.CheckPhase(from, to, e.Type, ph.ResumeState); err != nil {
 		return err
 	}
 	ph.State = to
@@ -585,6 +629,95 @@ func (s *State) movePhase(e domain.Event, ph *Phase, to domain.PhaseState) error
 		ph.ResumeState = ""
 	}
 	ph.UpdatedAt = e.Time
+	switch {
+	case from != domain.PhaseStateVerifying && to == domain.PhaseStateVerifying:
+		s.openVerification(revision, ph.ID, e.Time)
+	case from == domain.PhaseStateVerifying && to != domain.PhaseStateVerifying:
+		s.closeVerification(revision, ph.ID, e.Time)
+	}
+	return nil
+}
+
+// openVerification starts a verification interval of the Phase, or of the Run
+// when the Phase is empty.
+func (s *State) openVerification(revision int, id domain.PhaseID, at time.Time) {
+	s.Verifications = append(s.Verifications, VerificationInterval{Revision: revision, PhaseID: id, Start: at})
+}
+
+// closeVerification ends the open verification interval of the Phase, or of the
+// Run when the Phase is empty. A Phase or Run can leave the state only after it
+// entered it, so an open interval exists; one that is missing is ignored.
+func (s *State) closeVerification(revision int, id domain.PhaseID, at time.Time) {
+	for i := len(s.Verifications) - 1; i >= 0; i-- {
+		v := &s.Verifications[i]
+		if v.Revision == revision && v.PhaseID == id && v.End.IsZero() {
+			v.End = at
+			return
+		}
+	}
+}
+
+// queueCandidate records the candidate of PhaseIntegrationQueued for the Phase.
+// The Attempt must be the Phase's latest Implementer Attempt and Finished: an
+// Evaluator Attempt of a phase review does not count, and a later Implementer
+// Attempt supersedes the candidate of an earlier one. The intent of an earlier
+// candidate is dropped.
+func (s *State) queueCandidate(ph *Phase, p domain.PhaseIntegrationQueued) error {
+	if err := s.requirePhaseAttempt(p.AttemptID, p.Revision, ph.ID, domain.RoleImplementer, domain.AttemptStateFinished); err != nil {
+		return err
+	}
+	for i := len(ph.Attempts) - 1; i >= 0; i-- {
+		later := s.attempt(ph.Attempts[i])
+		if later == nil || later.Role != domain.RoleImplementer {
+			continue
+		}
+		if later.ID != p.AttemptID {
+			return invalid("attempt %s is not the latest Implementer Attempt of phase %s, which is %s", p.AttemptID, ph.ID, later.ID)
+		}
+		break
+	}
+	ph.Candidate = Candidate{AttemptID: p.AttemptID, Commit: p.Candidate, Tree: p.Tree, Base: s.attempt(p.AttemptID).BaseCommit}
+	ph.Integration = IntegrationIntent{}
+	return nil
+}
+
+// startIntegration records the integration intent of PhaseIntegrationStarted. The
+// candidate must be the one of the Phase, and the expected commit the
+// integration head: the update that follows compares the ref with it.
+func (s *State) startIntegration(ph *Phase, p domain.PhaseIntegrationStarted) error {
+	switch {
+	case ph.Candidate.Commit != p.Candidate:
+		return invalid("the candidate %s is not the candidate %s of phase %s", p.Candidate, ph.Candidate.Commit, ph.ID)
+	case s.Run.IntegrationHead != p.Expected:
+		return invalid("the expected integration commit %s is not the integration head %s", p.Expected, s.Run.IntegrationHead)
+	}
+	ph.Integration = IntegrationIntent{Candidate: p.Candidate, Expected: p.Expected, Target: p.Target}
+	return nil
+}
+
+// acceptPhase checks PhaseAccepted against the recorded intent and applies it:
+// the Attempt is the one of the candidate, the integration commit is the target
+// of the intent and the integration head is still the expected commit. The head
+// then moves to the integration commit.
+func (s *State) acceptPhase(e domain.Event, ph *Phase, p domain.PhaseAccepted) error {
+	if err := s.requirePhaseAttempt(p.AttemptID, p.Revision, ph.ID, domain.RoleImplementer, domain.AttemptStateFinished); err != nil {
+		return err
+	}
+	switch {
+	case ph.Integration == (IntegrationIntent{}):
+		return invalid("phase %s has no recorded integration intent", ph.ID)
+	case p.AttemptID != ph.Candidate.AttemptID:
+		return invalid("attempt %s is not the Attempt %s of the candidate of phase %s", p.AttemptID, ph.Candidate.AttemptID, ph.ID)
+	case p.IntegrationCommit != ph.Integration.Target:
+		return invalid("the integration commit %s is not the target %s of the recorded intent", p.IntegrationCommit, ph.Integration.Target)
+	case s.Run.IntegrationHead != ph.Integration.Expected:
+		return invalid("the integration head %s is not the expected commit %s of the recorded intent", s.Run.IntegrationHead, ph.Integration.Expected)
+	}
+	ph.IntegrationCommit = p.IntegrationCommit
+	s.Run.IntegrationHead = p.IntegrationCommit
+	s.Run.Integrations = append(s.Run.Integrations, Integration{
+		Seq: e.Seq, Revision: p.Revision, PhaseID: ph.ID, AttemptID: p.AttemptID, Commit: p.IntegrationCommit, At: e.Time,
+	})
 	return nil
 }
 
@@ -635,7 +768,7 @@ func (s *State) attemptScheduled(e domain.Event, p domain.AttemptScheduled) erro
 	}
 	switch p.Role {
 	case domain.RoleImplementer:
-		if err := s.movePhase(e, ph, domain.PhaseStateRunning); err != nil {
+		if err := s.movePhase(e, p.Revision, ph, domain.PhaseStateRunning); err != nil {
 			return err
 		}
 		ph.Attempts = append(ph.Attempts, p.AttemptID)
@@ -650,18 +783,58 @@ func (s *State) attemptScheduled(e domain.Event, p domain.AttemptScheduled) erro
 			return invalid("a Run-level evaluator Attempt needs a Run in FinalEvaluation, not in %s", s.Run.State)
 		}
 	}
+	if err := s.checkSession(p); err != nil {
+		return err
+	}
 	s.Attempts = append(s.Attempts, Attempt{
 		ID:          p.AttemptID,
 		Role:        p.Role,
 		Revision:    p.Revision,
 		PhaseID:     p.PhaseID,
 		SessionID:   p.SessionID,
+		BaseCommit:  p.BaseCommit,
 		Binding:     p.Binding,
+		Input:       p.Input,
 		State:       domain.AttemptStateScheduled,
 		ScheduledAt: e.Time,
 		UpdatedAt:   e.Time,
 	})
 	return nil
+}
+
+// checkSession enforces R-RUN-12 for the session of a new Attempt: a session
+// belongs to one role, and two Attempts never run in it at once. It rejects a
+// session that an Attempt of another role has, and one that another Attempt
+// holds while it is Scheduled, Running, WaitingForUser or Unknown. A session that
+// ended Attempts of the same role used before may be used again: a later Turn
+// continues it. An Attempt without a session is never refused.
+func (s *State) checkSession(p domain.AttemptScheduled) error {
+	if p.SessionID == "" {
+		return nil
+	}
+	for _, other := range s.Attempts {
+		if other.SessionID != p.SessionID {
+			continue
+		}
+		switch {
+		case other.Role != p.Role:
+			return invalid("session %s belongs to the %s attempt %s and cannot serve a %s attempt", p.SessionID, other.Role, other.ID, p.Role)
+		case activeAttemptState(other.State):
+			return invalid("session %s is in use by attempt %s, which is %s", p.SessionID, other.ID, other.State)
+		}
+	}
+	return nil
+}
+
+// activeAttemptState reports whether an Attempt in the state may have an
+// external execution or a session in use: Scheduled, Running, WaitingForUser or
+// Unknown.
+func activeAttemptState(st domain.AttemptState) bool {
+	switch st {
+	case domain.AttemptStateScheduled, domain.AttemptStateRunning, domain.AttemptStateWaitingForUser, domain.AttemptStateUnknown:
+		return true
+	}
+	return false
 }
 
 // ---------------------------------------------------------------------------

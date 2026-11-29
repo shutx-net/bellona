@@ -10,8 +10,11 @@ import (
 	"github.com/shutx-net/bellona/internal/strictjson"
 )
 
-// SnapshotSchemaVersion is the schema version of state.json.
-const SnapshotSchemaVersion = 1
+// SnapshotSchemaVersion is the schema version of state.json. Version 2 added
+// the integration head, the candidate and integration intent of a Phase, the
+// base commit and input of an Attempt, the integrations of the Run and its
+// verification intervals (M1b).
+const SnapshotSchemaVersion = 2
 
 // ErrSnapshotVersion is wrapped by the error of DecodeSnapshot for a snapshot
 // whose schemaVersion differs from SnapshotSchemaVersion. A snapshot is only a

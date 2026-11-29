@@ -39,19 +39,19 @@ func lifecycle(t *testing.T) *run {
 		r.do(domain.PhaseEvaluationRetried{Revision: 1, PhaseID: id, FailedAttemptID: eval1})
 		eval2 := r.schedule(domain.RoleEvaluator, 1, id)
 		r.finish(eval2)
-		r.do(domain.PhaseIntegrationQueued{Revision: 1, PhaseID: id})
-		r.do(domain.PhaseIntegrationStarted{Revision: 1, PhaseID: id})
-		r.do(domain.PhaseAccepted{Revision: 1, PhaseID: id, AttemptID: impl})
+		r.do(r.queued(id))
+		r.do(r.intent(id))
+		r.do(r.accepted(id))
 	}
 	phase(phase1)
 	phase(phase2)
-	r.do(domain.FinalVerificationStarted{})
+	r.do(r.finalStarted())
 	r.do(domain.FinalEvaluationStarted{})
 	r.do(domain.RunSuspended{To: domain.RunStateBlocked, Reason: domain.SuspendReasonLimitReached,
 		ResumeState: domain.RunStateFinalEvaluation, Detail: "the evaluator ran out of retries"})
 	r.do(domain.PolicyAmended{Changes: []domain.LimitChange{{Limit: domain.LimitMaxPhaseRetries, Previous: "2", New: "4"}}})
 	r.do(domain.RunResumed{To: domain.RunStateFinalEvaluation})
-	r.do(domain.RunCompleted{})
+	r.do(r.completed())
 	return r
 }
 
@@ -214,7 +214,7 @@ func TestReplayReportsTheOffendingRecord(t *testing.T) {
 	t.Run("an illegal transition", func(t *testing.T) {
 		// RunCompleted while the Run is still Executing.
 		bad := append([]domain.Event(nil), events[:12]...)
-		bad = append(bad, mkEvent(events[11].Seq+1, domain.RunCompleted{}))
+		bad = append(bad, mkEvent(events[11].Seq+1, domain.RunCompleted{IntegrationCommit: testBase, Evidence: []domain.ArtifactRef{}}))
 		requireReplayError(t, bad, events[11].Seq+1, fsm.ErrIllegalTransition)
 	})
 	t.Run("an invalid payload", func(t *testing.T) {
@@ -227,7 +227,7 @@ func TestReplayReportsTheOffendingRecord(t *testing.T) {
 		requireReplayError(t, events[1:], at(1), ErrInvalidEvent)
 	})
 	t.Run("an event after the end", func(t *testing.T) {
-		bad := append(append([]domain.Event(nil), events...), mkEvent(events[len(events)-1].Seq+1, domain.RunPrepared{}))
+		bad := append(append([]domain.Event(nil), events...), mkEvent(events[len(events)-1].Seq+1, preparedPayload()))
 		requireReplayError(t, bad, events[len(events)-1].Seq+1, ErrInvalidEvent)
 	})
 }
@@ -263,7 +263,10 @@ func TestReplaySnapshotRoundTrip(t *testing.T) {
 	if !bytes.HasSuffix(data, []byte("}\n")) || bytes.Count(data, []byte("\n\n")) != 0 {
 		t.Errorf("the snapshot does not end in a single newline")
 	}
-	if !strings.HasPrefix(string(data), "{\n  \"schemaVersion\": 1,\n  \"state\": {\n    \"runId\": \"run-0123456789abcdef\",\n    \"lastSeq\": ") {
+	if SnapshotSchemaVersion != 2 {
+		t.Errorf("SnapshotSchemaVersion is %d, want 2 (M1b)", SnapshotSchemaVersion)
+	}
+	if !strings.HasPrefix(string(data), "{\n  \"schemaVersion\": 2,\n  \"state\": {\n    \"runId\": \"run-0123456789abcdef\",\n    \"lastSeq\": ") {
 		t.Errorf("the snapshot does not have the documented shape:\n%.200s", data)
 	}
 	again, err := EncodeSnapshot(r.state)
@@ -355,9 +358,11 @@ func TestReplaySnapshotRejects(t *testing.T) {
 		{"a null state", once("\"state\": {", "\"state\": null, \"x\": {"), []error{strictjson.ErrNull}},
 		{"a missing member", lastSeq.ReplaceAllString(good, ""), []error{strictjson.ErrMissingMember}},
 		{"a missing state", once("\"state\": {", "\"stats\": {"), nil},
-		{"a missing schema version", once("\"schemaVersion\": 1,", ""), []error{strictjson.ErrMissingMember}},
-		{"a null schema version", once("\"schemaVersion\": 1", "\"schemaVersion\": null"), []error{strictjson.ErrNull}},
-		{"a schema version of the wrong type", once("\"schemaVersion\": 1", "\"schemaVersion\": \"1\""), []error{strictjson.ErrInvalidValue}},
+		{"a missing schema version", once("\"schemaVersion\": 2,", ""), []error{strictjson.ErrMissingMember}},
+		{"a null schema version", once("\"schemaVersion\": 2", "\"schemaVersion\": null"), []error{strictjson.ErrNull}},
+		{"a schema version of the wrong type", once("\"schemaVersion\": 2", "\"schemaVersion\": \"2\""), []error{strictjson.ErrInvalidValue}},
+		{"a null list of integrations", once("\"integrations\": [", "\"integrations\": null, \"x\": ["), []error{strictjson.ErrNull}},
+		{"a null list of verification intervals", once("\"verifications\": [", "\"verifications\": null, \"x\": ["), []error{strictjson.ErrNull}},
 		{"an unknown state", once("\"state\": \"Completed\"", "\"state\": \"Nonsense\""), []error{strictjson.ErrInvalidValue, domain.ErrInvalidState}},
 		{"a duplicate member", once("\"lastSeq\"", "\"lastSeq\": 1, \"lastSeq\""), []error{strictjson.ErrDuplicateMember}},
 		{"trailing data", good + "{}", []error{strictjson.ErrTrailingData}},
@@ -387,10 +392,11 @@ func TestReplaySnapshotRejects(t *testing.T) {
 
 	t.Run("another schema version", func(t *testing.T) {
 		for _, in := range []string{
-			once("\"schemaVersion\": 1", "\"schemaVersion\": 2"),
-			once("\"schemaVersion\": 1", "\"schemaVersion\": 0"),
-			`{"schemaVersion": 2, "state": 5}`,                   // the rest does not follow this version's contract
-			`{"schemaVersion": 2, "state": {"newMember": null}}`, // not even strictly valid for this version
+			once("\"schemaVersion\": 2", "\"schemaVersion\": 1"), // the snapshot of M1a
+			once("\"schemaVersion\": 2", "\"schemaVersion\": 3"),
+			once("\"schemaVersion\": 2", "\"schemaVersion\": 0"),
+			`{"schemaVersion": 1, "state": 5}`,                   // the rest does not follow this version's contract
+			`{"schemaVersion": 3, "state": {"newMember": null}}`, // not even strictly valid for this version
 			`{"state": {}, "schemaVersion": 99}`,
 		} {
 			got, err := DecodeSnapshot([]byte(in))

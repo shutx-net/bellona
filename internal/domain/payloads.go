@@ -13,11 +13,23 @@ import (
 // validates when it is present.
 //
 // Later milestones add fields to these payloads, for example the effort and
-// model of AttemptScheduled (M2) and the base commit and baseline evidence of
-// RunPrepared (M1b). M0 defined only what it could fill. M1a added the Attempt
-// binding of AttemptScheduled and the Turn record and usage of the four
-// completion events (AttemptFinished, AttemptFailed, AttemptTimedOut and
-// AttemptCancelled) under EventSchemaVersion 2, and added no event type.
+// model of AttemptScheduled (M2). M0 defined only what it could fill. M1a added
+// the Attempt binding of AttemptScheduled and the Turn record and usage of the
+// four completion events (AttemptFinished, AttemptFailed, AttemptTimedOut and
+// AttemptCancelled) under EventSchemaVersion 2, and added no event type. M1b
+// added, under EventSchemaVersion 3 and again without a new event type, the base
+// commit and the baseline evidence of RunPrepared, the evidence of RunSuspended
+// and RunCompleted, the base commit and the input of AttemptScheduled, the
+// detail and the evidence of PhaseRecovering, the candidate of
+// PhaseIntegrationQueued, the integration intent of PhaseIntegrationStarted, the
+// observed integration commit of PhaseAccepted, the commit of
+// FinalVerificationStarted and the final integration commit of RunCompleted.
+//
+// A list of artifact references that a payload holds (the evidence members) has
+// at most maxEvidenceRefs entries, and no path appears twice in one list.
+// Commits and trees are validated with CommitID.Validate and TreeID.Validate:
+// the types check nothing on decode, so every payload that holds one calls
+// them.
 //
 // The names UserInputRequested and UserInputReceived of the example in SPEC
 // §12 are reserved for M2 and are not defined here.
@@ -188,6 +200,77 @@ func optionalID[T validatableID](pointer string, id T) error {
 	return requireID(pointer, id)
 }
 
+// maxEvidenceRefs is the largest number of references in one evidence list of a
+// payload. A payload is bounded by MaxEventSize as a whole, so a list of long
+// paths can still be refused as too large before it reaches this count.
+const maxEvidenceRefs = 256
+
+// checkRefList validates a list of artifact references: at most maxEvidenceRefs
+// entries, each reference valid and passing accept (nil accepts every path), and
+// no path twice. The pointer locates the list within the payload. accept returns
+// an error that names why the path is refused, or nil; its pointer is the one of
+// the entry.
+func checkRefList(pointer string, list []ArtifactRef, accept func(at string, r ArtifactRef) error) error {
+	if len(list) > maxEvidenceRefs {
+		return invalidField(pointer, "%d references exceed the limit of %d", len(list), maxEvidenceRefs)
+	}
+	seen := make(map[string]bool, len(list))
+	for i, r := range list {
+		at := fmt.Sprintf("%s/%d", pointer, i)
+		if err := checkRef(at, r); err != nil {
+			return err
+		}
+		if seen[r.Path] {
+			return invalidField(at+"/path", "%q is listed twice", r.Path)
+		}
+		seen[r.Path] = true
+		if accept == nil {
+			continue
+		}
+		if err := accept(at, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// verificationEvidence is the accept function of the evidence of the Run
+// (baseline, setup and final checks): the evidence record of one run of a
+// command under verification/.
+func verificationEvidence(at string, r ArtifactRef) error {
+	if !strings.HasPrefix(r.Path, VerificationDir+"/") || !IsCheckEvidencePath(r.Path) {
+		return invalidField(at+"/path", "%q is not the evidence record of a check run under %s/", r.Path, VerificationDir)
+	}
+	return nil
+}
+
+// checkEvidenceRecord is the accept function of a list that holds evidence
+// records only, wherever a command ran: the evidence record of one run of a
+// command (IsCheckEvidencePath).
+func checkEvidenceRecord(at string, r ArtifactRef) error {
+	if !IsCheckEvidencePath(r.Path) {
+		return invalidField(at+"/path", "%q is not the evidence record of a check run", r.Path)
+	}
+	return nil
+}
+
+// scopeReportOwner returns the Attempt whose evidence directory holds the scope
+// report at p, when p has the shape of one: attempts/<attempt-id>/evidence/
+// <run>/scope.json with a valid Attempt ID and a run number that
+// IsScopeReportPath accepts. The payloads that cite a scope report without
+// naming its Attempt (PhaseRecovering) use it.
+func scopeReportOwner(p string) (AttemptID, bool) {
+	parts := strings.Split(p, "/")
+	if len(parts) != 5 || parts[0] != "attempts" {
+		return "", false
+	}
+	id := AttemptID(parts[1])
+	if id.Validate() != nil || !IsScopeReportPath(id, p) {
+		return "", false
+	}
+	return id, true
+}
+
 // checkRevision validates a Plan Revision number.
 func checkRevision(pointer string, revision int) error {
 	if revision < 1 {
@@ -301,20 +384,26 @@ func (p PolicyAmended) Validate() error {
 // the Run). A Planner and a Coordinator have no Phase and an optional
 // revision. A zero revision is absent.
 //
-// Binding refers to the Attempt binding (SPEC §8) that the engine finalizes in
-// the same commit, so that the binding is persisted with the launch intent
-// (R-REC-01). Its path is AttemptBindingPath(AttemptID).
+// BaseCommit is the commit that the worktree of the Attempt starts from (SPEC
+// §8, §10.2 step 1). It is required for every role: in M1b every role works in
+// a Bellona-managed worktree. Binding refers to the Attempt binding (SPEC §8)
+// that the engine finalizes in the same commit, so that the binding is persisted
+// with the launch intent (R-REC-01). Its path is AttemptBindingPath(AttemptID).
+// Input, when present, refers to the fixed input of the Attempt that the engine
+// writes in the same commit (R-CTX-02); its path is AttemptInputPath(AttemptID).
 type AttemptScheduled struct {
-	AttemptID AttemptID   `json:"attemptId"`
-	Role      Role        `json:"role"`
-	Revision  int         `json:"revision,omitzero"`
-	PhaseID   PhaseID     `json:"phaseId,omitzero"`
-	SessionID SessionID   `json:"sessionId,omitzero"`
-	Binding   ArtifactRef `json:"binding"`
+	AttemptID  AttemptID   `json:"attemptId"`
+	Role       Role        `json:"role"`
+	Revision   int         `json:"revision,omitzero"`
+	PhaseID    PhaseID     `json:"phaseId,omitzero"`
+	SessionID  SessionID   `json:"sessionId,omitzero"`
+	BaseCommit CommitID    `json:"baseCommit"`
+	Binding    ArtifactRef `json:"binding"`
+	Input      ArtifactRef `json:"input,omitzero"`
 }
 
 func (AttemptScheduled) EventType() EventType          { return EventAttemptScheduled }
-func (p AttemptScheduled) ArtifactRefs() []ArtifactRef { return refs(p.Binding) }
+func (p AttemptScheduled) ArtifactRefs() []ArtifactRef { return refs(p.Binding, p.Input) }
 func (p AttemptScheduled) Validate() error {
 	if err := requireID("/attemptId", p.AttemptID); err != nil {
 		return err
@@ -330,6 +419,14 @@ func (p AttemptScheduled) Validate() error {
 	}
 	if err := optionalID("/sessionId", p.SessionID); err != nil {
 		return err
+	}
+	if err := requireID("/baseCommit", p.BaseCommit); err != nil {
+		return err
+	}
+	if !p.Input.IsZero() {
+		if err := checkFixedPath("/input", p.Input, AttemptInputPath(p.AttemptID)); err != nil {
+			return err
+		}
 	}
 	switch p.Role {
 	case RoleImplementer:
@@ -354,11 +451,24 @@ func (p AttemptScheduled) Validate() error {
 
 // RunPrepared commits Created to StrategySelection (run-01): the manifest is
 // frozen, the workspaces are prepared and the baseline checks passed.
-type RunPrepared struct{}
+// BaseCommit is the base commit that the Run froze (SPEC §10.2 step 1); it is
+// also the first integration head. Evidence lists the evidence records of the
+// workspace setup of the integration worktree and of the baseline checks; each
+// is the evidence record of one run of a command under verification/
+// (IsCheckEvidencePath), and the list may be empty.
+type RunPrepared struct {
+	BaseCommit CommitID      `json:"baseCommit"`
+	Evidence   []ArtifactRef `json:"evidence"`
+}
 
-func (RunPrepared) EventType() EventType        { return EventRunPrepared }
-func (RunPrepared) ArtifactRefs() []ArtifactRef { return nil }
-func (RunPrepared) Validate() error             { return nil }
+func (RunPrepared) EventType() EventType          { return EventRunPrepared }
+func (p RunPrepared) ArtifactRefs() []ArtifactRef { return refs(p.Evidence...) }
+func (p RunPrepared) Validate() error {
+	if err := requireID("/baseCommit", p.BaseCommit); err != nil {
+		return err
+	}
+	return checkRefList("/evidence", p.Evidence, verificationEvidence)
+}
 
 // StrategySelected commits StrategySelection to Planning (run-03). The
 // decision is the validated Coordinator decision, absent when no decision was
@@ -539,11 +649,15 @@ func (p PlanChangesRequested) ArtifactRefs() []ArtifactRef { return refs(p.Feedb
 func (p PlanChangesRequested) Validate() error             { return checkRef("/feedback", p.Feedback) }
 
 // FinalVerificationStarted commits Executing to FinalVerification (run-11).
-type FinalVerificationStarted struct{}
+// Commit is the integration commit that final verification examines; the
+// reducer requires it to be the integration head.
+type FinalVerificationStarted struct {
+	Commit CommitID `json:"commit"`
+}
 
 func (FinalVerificationStarted) EventType() EventType        { return EventFinalVerificationStarted }
 func (FinalVerificationStarted) ArtifactRefs() []ArtifactRef { return nil }
-func (FinalVerificationStarted) Validate() error             { return nil }
+func (p FinalVerificationStarted) Validate() error           { return requireID("/commit", p.Commit) }
 
 // ReplanningStarted commits a return to Planning for a new Plan Revision:
 // Executing (run-12), FinalVerification (run-16) or FinalEvaluation (run-18).
@@ -570,12 +684,24 @@ func (FinalEvaluationStarted) ArtifactRefs() []ArtifactRef { return nil }
 func (FinalEvaluationStarted) Validate() error             { return nil }
 
 // RunCompleted commits FinalVerification to Completed (run-15) or
-// FinalEvaluation to Completed (run-17).
-type RunCompleted struct{}
+// FinalEvaluation to Completed (run-17). IntegrationCommit is the final
+// integration commit, which the reducer requires to be the integration head.
+// Evidence lists the evidence records of the final verification; each is the
+// evidence record of one run of a command under verification/
+// (IsCheckEvidencePath), and the list may be empty.
+type RunCompleted struct {
+	IntegrationCommit CommitID      `json:"integrationCommit"`
+	Evidence          []ArtifactRef `json:"evidence"`
+}
 
-func (RunCompleted) EventType() EventType        { return EventRunCompleted }
-func (RunCompleted) ArtifactRefs() []ArtifactRef { return nil }
-func (RunCompleted) Validate() error             { return nil }
+func (RunCompleted) EventType() EventType          { return EventRunCompleted }
+func (p RunCompleted) ArtifactRefs() []ArtifactRef { return refs(p.Evidence...) }
+func (p RunCompleted) Validate() error {
+	if err := requireID("/integrationCommit", p.IntegrationCommit); err != nil {
+		return err
+	}
+	return checkRefList("/evidence", p.Evidence, verificationEvidence)
+}
 
 // FinalEvaluationRetried commits FinalEvaluation to FinalEvaluation (run-19):
 // the final Evaluator Attempt failed or returned invalid output and a new
@@ -595,17 +721,21 @@ func (p FinalEvaluationRetried) Validate() error {
 // suspended state, Reason determines it (see SuspendReason.Target), and
 // ResumeState is the state that a later RunResumed returns to: valid, not
 // terminal and different from To. RequestID is present if and only if To is
-// WaitingForUser. Detail is optional text.
+// WaitingForUser. Detail is optional text. Evidence is optional: the evidence
+// records of the failed baseline, setup or final verification that caused the
+// suspension, each the evidence record of one run of a command
+// (IsCheckEvidencePath).
 type RunSuspended struct {
 	To          RunState      `json:"to"`
 	Reason      SuspendReason `json:"reason"`
 	ResumeState RunState      `json:"resumeState"`
 	Detail      string        `json:"detail,omitzero"`
 	RequestID   RequestID     `json:"requestId,omitzero"`
+	Evidence    []ArtifactRef `json:"evidence,omitzero"`
 }
 
-func (RunSuspended) EventType() EventType        { return EventRunSuspended }
-func (RunSuspended) ArtifactRefs() []ArtifactRef { return nil }
+func (RunSuspended) EventType() EventType          { return EventRunSuspended }
+func (p RunSuspended) ArtifactRefs() []ArtifactRef { return refs(p.Evidence...) }
 func (p RunSuspended) Validate() error {
 	switch {
 	case !p.To.Suspended():
@@ -624,7 +754,10 @@ func (p RunSuspended) Validate() error {
 	if err := checkText("/detail", p.Detail); err != nil {
 		return err
 	}
-	return checkRequestPresence(p.To == RunStateWaitingForUser, p.RequestID)
+	if err := checkRequestPresence(p.To == RunStateWaitingForUser, p.RequestID); err != nil {
+		return err
+	}
+	return checkRefList("/evidence", p.Evidence, checkEvidenceRecord)
 }
 
 // RunResumed commits the return from a suspended state to the recorded resume
@@ -699,15 +832,21 @@ func (p PhaseVerificationStarted) Validate() error {
 // PhaseRecovering commits a Phase to Recovering: from Running (phase-04),
 // Verifying (phase-07), Evaluating (phase-09, phase-11) or Integrating
 // (phase-14). The cause records which condition applied and determines the
-// source state (see PhaseRecoveryCause.Source).
+// source state (see PhaseRecoveryCause.Source). Detail is optional text.
+// Evidence is optional: the scope report of an Attempt (a scope violation) and
+// the evidence records of the checks that failed, each either the scope report
+// of the Attempt whose directory holds it or the evidence record of one run of a
+// command (IsCheckEvidencePath).
 type PhaseRecovering struct {
 	Revision int                `json:"revision"`
 	PhaseID  PhaseID            `json:"phaseId"`
 	Cause    PhaseRecoveryCause `json:"cause"`
+	Detail   string             `json:"detail,omitzero"`
+	Evidence []ArtifactRef      `json:"evidence,omitzero"`
 }
 
-func (PhaseRecovering) EventType() EventType        { return EventPhaseRecovering }
-func (PhaseRecovering) ArtifactRefs() []ArtifactRef { return nil }
+func (PhaseRecovering) EventType() EventType          { return EventPhaseRecovering }
+func (p PhaseRecovering) ArtifactRefs() []ArtifactRef { return refs(p.Evidence...) }
 func (p PhaseRecovering) Validate() error {
 	if err := checkPhaseRef(p.Revision, p.PhaseID); err != nil {
 		return err
@@ -715,7 +854,15 @@ func (p PhaseRecovering) Validate() error {
 	if !p.Cause.Valid() {
 		return invalidField("/cause", "%q is not a phase recovery cause", string(p.Cause))
 	}
-	return nil
+	if err := checkText("/detail", p.Detail); err != nil {
+		return err
+	}
+	return checkRefList("/evidence", p.Evidence, func(at string, r ArtifactRef) error {
+		if _, ok := scopeReportOwner(r.Path); ok {
+			return nil
+		}
+		return checkEvidenceRecord(at, r)
+	})
 }
 
 // PhaseEvaluationStarted commits Verifying to Evaluating (phase-05): the
@@ -731,15 +878,60 @@ func (p PhaseEvaluationStarted) Validate() error           { return checkPhaseRe
 
 // PhaseIntegrationQueued commits Verifying to IntegrationPending (phase-06,
 // review deferred to the final evaluation) or Evaluating to IntegrationPending
-// (phase-08, accepted verdict).
+// (phase-08, accepted verdict). It records the candidate (SPEC §10.2 step 2):
+// AttemptID is the Implementer Attempt whose change set was snapshotted,
+// Candidate the candidate commit and Tree its tree. Evidence has at least one
+// entry: exactly one is the scope report of the Attempt (IsScopeReportPath), and
+// the others are the evidence records of the checks that ran against the
+// candidate, each below the evidence directory of the Attempt
+// (attempts/<attempt-id>/evidence/) and satisfying IsCheckEvidencePath.
 type PhaseIntegrationQueued struct {
-	Revision int     `json:"revision"`
-	PhaseID  PhaseID `json:"phaseId"`
+	Revision  int           `json:"revision"`
+	PhaseID   PhaseID       `json:"phaseId"`
+	AttemptID AttemptID     `json:"attemptId"`
+	Candidate CommitID      `json:"candidate"`
+	Tree      TreeID        `json:"tree"`
+	Evidence  []ArtifactRef `json:"evidence"`
 }
 
-func (PhaseIntegrationQueued) EventType() EventType        { return EventPhaseIntegrationQueued }
-func (PhaseIntegrationQueued) ArtifactRefs() []ArtifactRef { return nil }
-func (p PhaseIntegrationQueued) Validate() error           { return checkPhaseRef(p.Revision, p.PhaseID) }
+func (PhaseIntegrationQueued) EventType() EventType          { return EventPhaseIntegrationQueued }
+func (p PhaseIntegrationQueued) ArtifactRefs() []ArtifactRef { return refs(p.Evidence...) }
+func (p PhaseIntegrationQueued) Validate() error {
+	if err := checkPhaseRef(p.Revision, p.PhaseID); err != nil {
+		return err
+	}
+	if err := requireID("/attemptId", p.AttemptID); err != nil {
+		return err
+	}
+	if err := requireID("/candidate", p.Candidate); err != nil {
+		return err
+	}
+	if err := requireID("/tree", p.Tree); err != nil {
+		return err
+	}
+	if len(p.Evidence) == 0 {
+		return invalidField("/evidence", "no evidence, want the scope report of the Attempt and the check evidence")
+	}
+	dir := AttemptDir(p.AttemptID) + "/evidence/"
+	reports := 0
+	if err := checkRefList("/evidence", p.Evidence, func(at string, r ArtifactRef) error {
+		switch {
+		case !strings.HasPrefix(r.Path, dir):
+			return invalidField(at+"/path", "%q is not below %s", r.Path, dir)
+		case IsScopeReportPath(p.AttemptID, r.Path):
+			reports++
+		case !IsCheckEvidencePath(r.Path):
+			return invalidField(at+"/path", "%q is neither the scope report nor the evidence record of a check run", r.Path)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if reports != 1 {
+		return invalidField("/evidence", "%d scope reports of attempt %s, want exactly one", reports, p.AttemptID)
+	}
+	return nil
+}
 
 // PhaseEvaluationRetried commits Evaluating to Evaluating (phase-10): the
 // Evaluator Attempt failed or returned invalid output and a new Evaluator
@@ -760,22 +952,41 @@ func (p PhaseEvaluationRetried) Validate() error {
 }
 
 // PhaseIntegrationStarted commits IntegrationPending to Integrating
-// (phase-12).
+// (phase-12). It records the integration intent before the integration ref is
+// updated (SPEC §10.2 step 5, R-INT-09): Candidate is the candidate commit,
+// Expected the integration commit before the update, and Target the intended
+// integration commit.
 type PhaseIntegrationStarted struct {
-	Revision int     `json:"revision"`
-	PhaseID  PhaseID `json:"phaseId"`
+	Revision  int      `json:"revision"`
+	PhaseID   PhaseID  `json:"phaseId"`
+	Candidate CommitID `json:"candidate"`
+	Expected  CommitID `json:"expected"`
+	Target    CommitID `json:"target"`
 }
 
 func (PhaseIntegrationStarted) EventType() EventType        { return EventPhaseIntegrationStarted }
 func (PhaseIntegrationStarted) ArtifactRefs() []ArtifactRef { return nil }
-func (p PhaseIntegrationStarted) Validate() error           { return checkPhaseRef(p.Revision, p.PhaseID) }
+func (p PhaseIntegrationStarted) Validate() error {
+	if err := checkPhaseRef(p.Revision, p.PhaseID); err != nil {
+		return err
+	}
+	if err := requireID("/candidate", p.Candidate); err != nil {
+		return err
+	}
+	if err := requireID("/expected", p.Expected); err != nil {
+		return err
+	}
+	return requireID("/target", p.Target)
+}
 
 // PhaseAccepted commits Integrating to Accepted (phase-13). The Attempt is the
-// Implementer Attempt whose result was integrated.
+// Implementer Attempt whose result was integrated. IntegrationCommit is the
+// observed value of the integration ref after the update (R-INT-09).
 type PhaseAccepted struct {
-	Revision  int       `json:"revision"`
-	PhaseID   PhaseID   `json:"phaseId"`
-	AttemptID AttemptID `json:"attemptId"`
+	Revision          int       `json:"revision"`
+	PhaseID           PhaseID   `json:"phaseId"`
+	AttemptID         AttemptID `json:"attemptId"`
+	IntegrationCommit CommitID  `json:"integrationCommit"`
 }
 
 func (PhaseAccepted) EventType() EventType        { return EventPhaseAccepted }
@@ -784,7 +995,10 @@ func (p PhaseAccepted) Validate() error {
 	if err := checkPhaseRef(p.Revision, p.PhaseID); err != nil {
 		return err
 	}
-	return requireID("/attemptId", p.AttemptID)
+	if err := requireID("/attemptId", p.AttemptID); err != nil {
+		return err
+	}
+	return requireID("/integrationCommit", p.IntegrationCommit)
 }
 
 // PhaseRetryAuthorized commits Recovering to Ready (phase-15): a retry is

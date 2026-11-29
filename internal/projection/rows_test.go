@@ -133,7 +133,7 @@ func runEdgePrefix(t *testing.T, edge fsm.Edge, resume string) (*run, domain.Pay
 	to := domain.RunState(edge.To)
 	switch edge.Event {
 	case domain.EventRunPrepared:
-		return reachRun(t, from), domain.RunPrepared{}
+		return reachRun(t, from), preparedPayload()
 	case domain.EventStrategySelected:
 		return reachRun(t, from), domain.StrategySelected{Decision: ref(t, "attempts/"+string(attemptID(99))+"/turns/0001/output.json")}
 	case domain.EventPlanGenerated:
@@ -151,7 +151,8 @@ func runEdgePrefix(t *testing.T, edge fsm.Edge, resume string) (*run, domain.Pay
 	case domain.EventPlanChangesRequested:
 		return reachRun(t, from), domain.PlanChangesRequested{Feedback: ref(t, "plans/rev-0001/feedback.json")}
 	case domain.EventFinalVerificationStarted:
-		return reachRun(t, from), domain.FinalVerificationStarted{}
+		r := reachRun(t, from)
+		return r, r.finalStarted()
 	case domain.EventReplanningStarted:
 		cause := map[string]domain.ReplanCause{
 			"run-12": domain.ReplanCauseReplanAuthorized,
@@ -162,7 +163,8 @@ func runEdgePrefix(t *testing.T, edge fsm.Edge, resume string) (*run, domain.Pay
 	case domain.EventFinalEvaluationStarted:
 		return reachRun(t, from), domain.FinalEvaluationStarted{}
 	case domain.EventRunCompleted:
-		return reachRun(t, from), domain.RunCompleted{}
+		r := reachRun(t, from)
+		return r, r.completed()
 	case domain.EventFinalEvaluationRetried:
 		r := reachRun(t, from)
 		id := r.schedule(domain.RoleEvaluator, 0, "")
@@ -220,7 +222,35 @@ func exerciseRunEdge(t *testing.T, edge fsm.Edge, resume string) {
 	requireSame(t, "amendments", before.Amendments, after.Amendments)
 
 	ev := nextEvent(before, p)
+	// The base commit and the head change only at RunPrepared, and the verification
+	// intervals only where the Run enters or leaves FinalVerification.
+	if _, prepared := p.(domain.RunPrepared); !prepared {
+		if after.Run.BaseCommit != before.Run.BaseCommit || after.Run.IntegrationHead != before.Run.IntegrationHead {
+			t.Errorf("BaseCommit %q and IntegrationHead %q (were %q and %q)", after.Run.BaseCommit, after.Run.IntegrationHead,
+				before.Run.BaseCommit, before.Run.IntegrationHead)
+		}
+	}
+	requireSame(t, "integrations", before.Run.Integrations, after.Run.Integrations)
+	entering := before.Run.State != domain.RunStateFinalVerification && after.Run.State == domain.RunStateFinalVerification
+	leaving := before.Run.State == domain.RunStateFinalVerification && after.Run.State != domain.RunStateFinalVerification
+	switch {
+	case entering:
+		if got := len(after.Verifications); got != len(before.Verifications)+1 || !after.Verifications[got-1].End.IsZero() ||
+			after.Verifications[got-1].PhaseID != "" || !after.Verifications[got-1].Start.Equal(ev.Time) {
+			t.Errorf("entering FinalVerification: verifications %+v (were %d)", after.Verifications, len(before.Verifications))
+		}
+	case leaving:
+		if got := len(after.Verifications); got != len(before.Verifications) || !after.Verifications[got-1].End.Equal(ev.Time) {
+			t.Errorf("leaving FinalVerification: verifications %+v (were %d)", after.Verifications, len(before.Verifications))
+		}
+	default:
+		requireSame(t, "verifications", before.Verifications, after.Verifications)
+	}
 	switch p := p.(type) {
+	case domain.RunPrepared:
+		if after.Run.BaseCommit != p.BaseCommit || after.Run.IntegrationHead != p.BaseCommit {
+			t.Errorf("BaseCommit %q and IntegrationHead %q, want %q", after.Run.BaseCommit, after.Run.IntegrationHead, p.BaseCommit)
+		}
 	case domain.RunSuspended:
 		if len(after.Run.Suspensions) != len(before.Run.Suspensions)+1 {
 			t.Fatalf("the suspension stack has %d entries, want %d", len(after.Run.Suspensions), len(before.Run.Suspensions)+1)
@@ -318,7 +348,9 @@ func phaseEdgePrefix(t *testing.T, edge fsm.Edge, resume string) (*run, domain.P
 		return reachPhase(t, from), domain.PhaseReady{Revision: 1, PhaseID: phase1}
 	case domain.EventAttemptScheduled:
 		r := reachPhase(t, from)
-		return r, withBinding(domain.AttemptScheduled{AttemptID: r.newAttempt(), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1})
+		id := r.newAttempt()
+		return r, withBinding(domain.AttemptScheduled{AttemptID: id, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: sessionOf(id),
+			Input: ref(t, domain.AttemptInputPath(id))})
 	case domain.EventPhaseVerificationStarted:
 		r := reachPhase(t, from)
 		id := r.lastAttempt()
@@ -336,17 +368,19 @@ func phaseEdgePrefix(t *testing.T, edge fsm.Edge, resume string) (*run, domain.P
 	case domain.EventPhaseEvaluationStarted:
 		return reachPhase(t, from), domain.PhaseEvaluationStarted{Revision: 1, PhaseID: phase1}
 	case domain.EventPhaseIntegrationQueued:
-		return reachPhase(t, from), domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase1}
+		r := reachPhase(t, from)
+		return r, r.queued(phase1)
 	case domain.EventPhaseEvaluationRetried:
 		r := reachPhase(t, from)
 		id := r.schedule(domain.RoleEvaluator, 1, phase1)
 		r.fail(id)
 		return r, domain.PhaseEvaluationRetried{Revision: 1, PhaseID: phase1, FailedAttemptID: id}
 	case domain.EventPhaseIntegrationStarted:
-		return reachPhase(t, from), domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1}
+		r := reachPhase(t, from)
+		return r, r.intent(phase1)
 	case domain.EventPhaseAccepted:
 		r := reachPhase(t, from)
-		return r, domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: r.lastAttempt()}
+		return r, r.accepted(phase1)
 	case domain.EventPhaseRetryAuthorized:
 		return reachPhase(t, from), domain.PhaseRetryAuthorized{Revision: 1, PhaseID: phase1}
 	case domain.EventPhaseFailed:
@@ -398,7 +432,14 @@ func exercisePhaseEdge(t *testing.T, edge fsm.Edge, resume string) {
 
 	// The other Phase, the Run and the revisions' bookkeeping do not change.
 	requireSame(t, "phase-02", phaseOf(t, before, phase2), phaseOf(t, after, phase2))
-	requireSame(t, "the Run", before.Run, withUpdatedAt(after.Run, before.Run))
+	wantRun := before.Run
+	if acc, ok := p.(domain.PhaseAccepted); ok {
+		// Acceptance moves the integration head and records the integration.
+		wantRun.IntegrationHead = acc.IntegrationCommit
+		wantRun.Integrations = append(slices.Clone(before.Run.Integrations), Integration{
+			Seq: ev.Seq, Revision: 1, PhaseID: phase1, AttemptID: acc.AttemptID, Commit: acc.IntegrationCommit, At: ev.Time})
+	}
+	requireSame(t, "the Run", wantRun, withUpdatedAt(after.Run, before.Run))
 	if len(after.Revisions) != len(before.Revisions) {
 		t.Errorf("the number of revisions changed")
 	}
@@ -419,8 +460,8 @@ func exercisePhaseEdge(t *testing.T, edge fsm.Edge, resume string) {
 			t.Errorf("Phase.Attempts is %v, want %v", ph.Attempts, want)
 		}
 		a := attemptOf(t, after, p.AttemptID)
-		wantAttempt := Attempt{ID: p.AttemptID, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: session1,
-			Binding: p.Binding, State: domain.AttemptStateScheduled, ScheduledAt: ev.Time, UpdatedAt: ev.Time}
+		wantAttempt := Attempt{ID: p.AttemptID, Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1, SessionID: sessionOf(p.AttemptID),
+			BaseCommit: testBase, Binding: p.Binding, Input: p.Input, State: domain.AttemptStateScheduled, ScheduledAt: ev.Time, UpdatedAt: ev.Time}
 		if a != wantAttempt {
 			t.Errorf("created %+v, want %+v", a, wantAttempt)
 		}
@@ -432,8 +473,41 @@ func exercisePhaseEdge(t *testing.T, edge fsm.Edge, resume string) {
 			t.Errorf("RecoveryCause is %q, want %q", ph.RecoveryCause, p.Cause)
 		}
 		requireSame(t, "attempts", before.Attempts, after.Attempts)
+	case domain.PhaseIntegrationQueued:
+		if want := (Candidate{AttemptID: p.AttemptID, Commit: p.Candidate, Tree: p.Tree, Base: testBase}); ph.Candidate != want {
+			t.Errorf("Candidate is %+v, want %+v", ph.Candidate, want)
+		}
+		if ph.Integration != (IntegrationIntent{}) || ph.IntegrationCommit != "" {
+			t.Errorf("Integration %+v and IntegrationCommit %q, want none", ph.Integration, ph.IntegrationCommit)
+		}
+		requireSame(t, "attempts", before.Attempts, after.Attempts)
+	case domain.PhaseIntegrationStarted:
+		if want := (IntegrationIntent{Candidate: p.Candidate, Expected: p.Expected, Target: p.Target}); ph.Integration != want {
+			t.Errorf("Integration is %+v, want %+v", ph.Integration, want)
+		}
+		if ph.Candidate != old.Candidate || ph.IntegrationCommit != "" {
+			t.Errorf("Candidate %+v (was %+v), IntegrationCommit %q", ph.Candidate, old.Candidate, ph.IntegrationCommit)
+		}
+		requireSame(t, "attempts", before.Attempts, after.Attempts)
+	case domain.PhaseAccepted:
+		if ph.IntegrationCommit != p.IntegrationCommit || ph.Candidate != old.Candidate || ph.Integration != old.Integration {
+			t.Errorf("IntegrationCommit %q, Candidate %+v, Integration %+v", ph.IntegrationCommit, ph.Candidate, ph.Integration)
+		}
+		if after.Run.IntegrationHead != p.IntegrationCommit || len(after.Run.Integrations) != len(before.Run.Integrations)+1 {
+			t.Errorf("IntegrationHead %q, %d integrations (were %d)", after.Run.IntegrationHead, len(after.Run.Integrations), len(before.Run.Integrations))
+		}
+		requireSame(t, "attempts", before.Attempts, after.Attempts)
 	default:
 		requireSame(t, "attempts", before.Attempts, after.Attempts)
+	}
+	// The candidate, the intent and the integration commit change only with the
+	// events that record them.
+	switch p.(type) {
+	case domain.PhaseIntegrationQueued, domain.PhaseIntegrationStarted, domain.PhaseAccepted:
+	default:
+		if ph.Candidate != old.Candidate || ph.Integration != old.Integration || ph.IntegrationCommit != old.IntegrationCommit {
+			t.Errorf("%s changed the candidate, the intent or the integration commit", edge.Event)
+		}
 	}
 	if _, ok := p.(domain.AttemptScheduled); !ok {
 		if !slices.Equal(ph.Attempts, old.Attempts) {
@@ -492,7 +566,7 @@ func attemptEdgePayload(t *testing.T, r *run, edge fsm.Edge) domain.Payload {
 	to := domain.AttemptState(edge.To)
 	switch edge.Event {
 	case domain.EventAttemptStarted:
-		return domain.AttemptStarted{AttemptID: id, SessionID: session1}
+		return domain.AttemptStarted{AttemptID: id, SessionID: sessionOf(id)}
 	case domain.EventAttemptAbandoned:
 		reason := domain.AbandonReasonLaunchNotOccurred
 		if edge.Row == "attempt-09" {
@@ -565,7 +639,7 @@ func exerciseAttemptEdge(t *testing.T, edge fsm.Edge) {
 
 	switch p := p.(type) {
 	case domain.AttemptStarted:
-		if a.SessionID != session1 || !a.StartedAt.Equal(ev.Time) || !a.EndedAt.IsZero() {
+		if a.SessionID != sessionOf(id) || !a.StartedAt.Equal(ev.Time) || !a.EndedAt.IsZero() {
 			t.Errorf("SessionID %q, StartedAt %s, EndedAt %s", a.SessionID, a.StartedAt, a.EndedAt)
 		}
 	case domain.AttemptAbandoned:
@@ -702,17 +776,17 @@ func TestRowsUnlistedTransitionsAreRejected(t *testing.T) {
 			recorded := string(r.recordedResume())
 			rev := r.state.Run.PlanRevision + 1
 			implicit := []domain.Payload{
-				domain.RunPrepared{},
+				preparedPayload(),
 				domain.StrategySelected{},
 				domain.PlanGenerated{AttemptID: attemptID(90), Artifact: ref(t, domain.AttemptOutputPath(attemptID(90), 1))},
 				domain.PlanValidationFailed{Summary: "invalid"},
 				domain.PlanApprovalRequested{Artifact: ref(t, domain.AttemptOutputPath(attemptID(90), 1))},
 				domain.PlanAccepted{Revision: rev, Plan: ref(t, domain.PlanPath(rev)), Phases: planDefs()},
 				domain.PlanChangesRequested{Feedback: ref(t, "plans/rev-0001/feedback.json")},
-				domain.FinalVerificationStarted{},
+				r.finalStarted(),
 				domain.ReplanningStarted{Cause: domain.ReplanCauseReplanAuthorized},
 				domain.FinalEvaluationStarted{},
-				domain.RunCompleted{},
+				r.completed(),
 				domain.FinalEvaluationRetried{FailedAttemptID: attemptID(90)},
 				domain.RunCancelled{Reason: domain.CancelReasonUserRequest},
 			}
@@ -763,10 +837,10 @@ func TestRowsUnlistedTransitionsAreRejected(t *testing.T) {
 				withBinding(domain.AttemptScheduled{AttemptID: attemptID(91), Role: domain.RoleImplementer, Revision: 1, PhaseID: phase1}),
 				domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: unknown},
 				domain.PhaseEvaluationStarted{Revision: 1, PhaseID: phase1},
-				domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase1},
+				queuedPayload(t, phase1, unknown),
 				domain.PhaseEvaluationRetried{Revision: 1, PhaseID: phase1, FailedAttemptID: unknown},
-				domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1},
-				domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: unknown},
+				domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1, Candidate: candidateOf(unknown), Expected: testBase, Target: targetOf(unknown)},
+				domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: unknown, IntegrationCommit: targetOf(unknown)},
 				domain.PhaseRetryAuthorized{Revision: 1, PhaseID: phase1},
 				domain.PhaseFailed{Revision: 1, PhaseID: phase1},
 				domain.PhaseSuperseded{Revision: 1, PhaseID: phase1},

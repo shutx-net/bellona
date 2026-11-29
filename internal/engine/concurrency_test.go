@@ -233,7 +233,7 @@ func TestConcurrentProposals(t *testing.T) {
 			defer wg.Done()
 			<-release
 			// RunCompleted is not allowed in Executing.
-			if _, err := run.propose(ctx, domain.RunCompleted{}); !errors.Is(err, fsm.ErrIllegalTransition) {
+			if _, err := run.propose(ctx, completedAt(testBase)); !errors.Is(err, fsm.ErrIllegalTransition) {
 				failures <- fmt.Errorf("RunCompleted: %w", err)
 			}
 		}()

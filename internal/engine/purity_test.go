@@ -24,16 +24,9 @@ func completeRun(t *testing.T, v *env) domain.RunID {
 	if a, err := run.AwaitAttempt(ctx, id); err != nil || a.State != domain.AttemptStateFinished {
 		t.Fatalf("the Attempt: %v, %+v", err, a)
 	}
-	for _, p := range []domain.Payload{
-		domain.PhaseVerificationStarted{Revision: 1, PhaseID: phase1, AttemptID: id},
-		domain.PhaseIntegrationQueued{Revision: 1, PhaseID: phase1},
-		domain.PhaseIntegrationStarted{Revision: 1, PhaseID: phase1},
-		domain.PhaseAccepted{Revision: 1, PhaseID: phase1, AttemptID: id},
-		domain.FinalVerificationStarted{},
-		domain.RunCompleted{},
-	} {
-		mustPropose(t, run, p)
-	}
+	integrate(t, run, phase1, id)
+	mustPropose(t, run, domain.FinalVerificationStarted{Commit: targetOf(id)})
+	mustPropose(t, run, completedAt(targetOf(id)))
 	if err := run.Close(ctx); err != nil {
 		t.Fatal(err)
 	}

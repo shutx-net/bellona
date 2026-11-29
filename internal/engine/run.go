@@ -28,6 +28,12 @@ type AttemptSpec struct {
 	// until M1b gives every role a Bellona-managed worktree, which then replaces
 	// it.
 	Workspace string
+	// BaseCommit is the commit that the workspace of the Attempt starts from
+	// (SPEC §8, §10.2 step 1). It is required: a valid domain.CommitID. The
+	// engine records it in AttemptScheduled and in the Attempt binding. The
+	// workflow driver of M1b fills it with the commit of the worktree that it
+	// created for the Attempt; until then a caller names it.
+	BaseCommit domain.CommitID
 }
 
 // Run is the handle of an open Run. It holds the Run lock from Create or Open
@@ -116,7 +122,8 @@ func (r *Run) State(ctx context.Context) (projection.State, error) {
 // after Close, with an error wrapping ErrRunFailed after a storage failure, with
 // ErrNoOutputContract for a role that has no output contract, with ErrNoRuntime
 // when the engine has no runtime, with ErrInvalidAttemptSpec for a workspace
-// that is missing, relative, not in clean form or not a directory, with
+// that is missing, relative, not in clean form or not a directory and for a base
+// commit that is missing or not a valid commit ID, with
 // ErrRuntimeMismatch unless the manifest records the engine's runtime for the
 // role, with ErrLimitReached when the launch would exceed the Run time limit,
 // the Phase time limit or the retry limit of the Phase (a Run whose time is used

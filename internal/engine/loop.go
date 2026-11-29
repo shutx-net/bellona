@@ -419,8 +419,8 @@ const maxWorkspaceBytes = 4096
 //
 //  1. the guards: the handle is open and has not failed, the role has an output
 //     contract, the engine has a runtime;
-//  2. the workspace is an absolute, clean path of an existing directory
-//     (ErrInvalidAttemptSpec);
+//  2. the workspace is an absolute, clean path of an existing directory and the
+//     base commit is a valid commit ID (ErrInvalidAttemptSpec);
 //  3. the runtime is described, the first time (a created Run already has its
 //     description), and the manifest records this runtime for the role
 //     (ErrRuntimeMismatch);
@@ -457,6 +457,9 @@ func (l *loop) startAttempt(req request) reply {
 	}
 	if err := checkWorkspace(spec.Workspace); err != nil {
 		return reply{err: err}
+	}
+	if err := spec.BaseCommit.Validate(); err != nil {
+		return reply{err: fmt.Errorf("%w: the base commit: %w", ErrInvalidAttemptSpec, err)}
 	}
 	desc, err := l.describe(req.ctx, rt)
 	if err != nil {
@@ -498,7 +501,7 @@ func (l *loop) startAttempt(req request) reply {
 			return reply{err: fmt.Errorf("engine: draw a session ID: %w", err)}
 		}
 	}
-	scheduled := domain.AttemptScheduled{AttemptID: id, Role: spec.Role, PhaseID: spec.PhaseID, SessionID: session}
+	scheduled := domain.AttemptScheduled{AttemptID: id, Role: spec.Role, PhaseID: spec.PhaseID, SessionID: session, BaseCommit: spec.BaseCommit}
 	if spec.Role.PhaseBound() {
 		scheduled.Revision = l.state.Run.PlanRevision
 	}
@@ -543,7 +546,7 @@ func (l *loop) startAttempt(req request) reply {
 	// validate is a rejected proposal like an event that does not validate: the
 	// error matches projection.ErrInvalidEvent, and nothing was committed.
 	binding, err := l.attemptBinding(scheduled, bindingValues{
-		runtime: desc.Name, model: model, effort: effort, workspace: spec.Workspace,
+		runtime: desc.Name, model: model, effort: effort, workspace: spec.Workspace, baseCommit: spec.BaseCommit,
 	})
 	if err != nil {
 		return reply{err: err}
@@ -913,15 +916,17 @@ type attemptBindingFile struct {
 
 // bindingValues are the members of the Attempt binding that the launch resolves:
 // the runtime that serves the Attempt, the model and effort after the settings of
-// the role were applied, and the workspace.
+// the role were applied, the workspace, and the base commit that the workspace
+// starts from.
 type bindingValues struct {
 	runtime, model, effort, workspace string
+	baseCommit                        domain.CommitID
 }
 
 // attemptBinding builds the Attempt binding of the Attempt that scheduled
 // describes: schema version, Attempt ID, role, Plan Revision and Phase, session
-// ID, and the runtime, model, effort and workspace of v, and encodes it
-// canonically. It validates the binding itself, because encoding does not, and
+// ID, and the runtime, model, effort, workspace and base commit of v, and encodes
+// it canonically. It validates the binding itself, because encoding does not, and
 // wraps a failure in projection.ErrInvalidEvent.
 func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, v bindingValues) (attemptBindingFile, error) {
 	binding := artifact.AttemptBinding{
@@ -935,6 +940,7 @@ func (l *loop) attemptBinding(scheduled domain.AttemptScheduled, v bindingValues
 		Model:         v.model,
 		Effort:        v.effort,
 		Workspace:     v.workspace,
+		BaseCommit:    v.baseCommit,
 	}
 	if err := binding.Validate(); err != nil {
 		return attemptBindingFile{}, fmt.Errorf("%w: the Attempt binding: %w", projection.ErrInvalidEvent, err)

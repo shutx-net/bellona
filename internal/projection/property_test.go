@@ -82,6 +82,7 @@ func TestPropertyRandomEvents(t *testing.T) {
 			t.Errorf("no %s event was accepted in %d steps", typ, totalSteps)
 		}
 	}
+	t.Logf("accepted per event type: %v", acceptedTypes)
 	walked := 0
 	var unwalked []oracleKey
 	for k := range o.fixed {
@@ -439,6 +440,160 @@ func (w *walker) checkAccepted(before, after State, e domain.Event) {
 	if want := b2i(o.events[fsm.MachineAttempt][typ]); changedAttempts != want {
 		fail("%d Attempts changed, want %d", changedAttempts, want)
 	}
+	checkPipeline(fail, before, after, e)
+}
+
+// checkPipeline verifies the rules of the workspace pipeline (M1b) from the
+// states before and after and from the event alone: the base commit and the
+// integration head, the candidate and the intent of a Phase, the sessions of
+// the Attempts, and the verification intervals. It shares no code with the
+// reducer.
+func checkPipeline(fail func(string, ...any), before, after State, e domain.Event) {
+	b, a := before.Run, after.Run
+	phaseAfter := func(revision int, id domain.PhaseID) Phase {
+		ph, _ := after.Phase(revision, id)
+		return ph
+	}
+	phaseBefore := func(revision int, id domain.PhaseID) Phase {
+		ph, _ := before.Phase(revision, id)
+		return ph
+	}
+
+	// The base commit, the head and the integrations of the Run.
+	switch p := e.Payload.(type) {
+	case domain.RunPrepared:
+		if a.BaseCommit != p.BaseCommit || a.IntegrationHead != p.BaseCommit || len(a.Integrations) != 0 {
+			fail("RunPrepared left the base commit %q, the head %q and %d integrations", a.BaseCommit, a.IntegrationHead, len(a.Integrations))
+		}
+	case domain.PhaseAccepted:
+		old, ph := phaseBefore(p.Revision, p.PhaseID), phaseAfter(p.Revision, p.PhaseID)
+		want := Integration{Seq: e.Seq, Revision: p.Revision, PhaseID: p.PhaseID, AttemptID: p.AttemptID, Commit: p.IntegrationCommit, At: e.Time}
+		switch {
+		case old.Integration.Target != p.IntegrationCommit || old.Integration.Expected != b.IntegrationHead || old.Candidate.AttemptID != p.AttemptID:
+			fail("PhaseAccepted was applied with the intent %+v of the candidate %+v, the head %q and the event %+v", old.Integration, old.Candidate, b.IntegrationHead, p)
+		case a.IntegrationHead != p.IntegrationCommit || ph.IntegrationCommit != p.IntegrationCommit || a.BaseCommit != b.BaseCommit:
+			fail("PhaseAccepted left the head %q and the integration commit %q", a.IntegrationHead, ph.IntegrationCommit)
+		case len(a.Integrations) != len(b.Integrations)+1 || a.Integrations[len(a.Integrations)-1] != want ||
+			!slices.Equal(a.Integrations[:len(b.Integrations)], b.Integrations):
+			fail("the integrations are %+v, want %+v appended to %+v", a.Integrations, want, b.Integrations)
+		}
+	default:
+		if a.BaseCommit != b.BaseCommit || a.IntegrationHead != b.IntegrationHead || !slices.Equal(a.Integrations, b.Integrations) {
+			fail("the base commit, the head or the integrations changed")
+		}
+	}
+
+	// The candidate, the intent and the integration commit of the Phase.
+	switch p := e.Payload.(type) {
+	case domain.PhaseIntegrationQueued:
+		ph, impl := phaseAfter(p.Revision, p.PhaseID), Attempt{}
+		for _, id := range ph.Attempts {
+			if at, _ := after.Attempt(id); at.Role == domain.RoleImplementer {
+				impl = at // the latest Implementer Attempt of the Phase
+			}
+		}
+		want := Candidate{AttemptID: p.AttemptID, Commit: p.Candidate, Tree: p.Tree, Base: impl.BaseCommit}
+		if impl.ID != p.AttemptID || impl.State != domain.AttemptStateFinished || ph.Candidate != want || ph.Integration != (IntegrationIntent{}) {
+			fail("PhaseIntegrationQueued left the candidate %+v (want %+v) and the intent %+v; the latest Implementer Attempt is %s (%s)",
+				ph.Candidate, want, ph.Integration, impl.ID, impl.State)
+		}
+	case domain.PhaseIntegrationStarted:
+		old, ph := phaseBefore(p.Revision, p.PhaseID), phaseAfter(p.Revision, p.PhaseID)
+		want := IntegrationIntent{Candidate: p.Candidate, Expected: p.Expected, Target: p.Target}
+		if old.Candidate.Commit != p.Candidate || b.IntegrationHead != p.Expected || ph.Integration != want || ph.Candidate != old.Candidate {
+			fail("PhaseIntegrationStarted was applied to the candidate %q with the head %q, and left the intent %+v", old.Candidate.Commit, b.IntegrationHead, ph.Integration)
+		}
+	case domain.FinalVerificationStarted:
+		if p.Commit != b.IntegrationHead {
+			fail("FinalVerificationStarted was applied at %q, the head is %q", p.Commit, b.IntegrationHead)
+		}
+	case domain.RunCompleted:
+		if p.IntegrationCommit != b.IntegrationHead {
+			fail("RunCompleted was applied at %q, the head is %q", p.IntegrationCommit, b.IntegrationHead)
+		}
+	}
+	for _, r := range after.Revisions {
+		for _, ph := range r.Phases {
+			old := phaseBefore(r.Number, ph.ID)
+			touched := false
+			switch p := e.Payload.(type) {
+			case domain.PhaseIntegrationQueued:
+				touched = p.Revision == r.Number && p.PhaseID == ph.ID
+			case domain.PhaseIntegrationStarted:
+				touched = p.Revision == r.Number && p.PhaseID == ph.ID
+			case domain.PhaseAccepted:
+				touched = p.Revision == r.Number && p.PhaseID == ph.ID
+			}
+			if !touched && old.ID != "" && (ph.Candidate != old.Candidate || ph.Integration != old.Integration || ph.IntegrationCommit != old.IntegrationCommit) {
+				fail("%s changed the candidate, the intent or the integration commit of %s", e.Type, ph.ID)
+			}
+		}
+	}
+
+	// The sessions of the Attempts (R-RUN-12): a new Attempt shares a session only
+	// with ended Attempts of its own role, and keeps what the event named.
+	if p, ok := e.Payload.(domain.AttemptScheduled); ok {
+		for _, other := range before.Attempts {
+			active := other.State == domain.AttemptStateScheduled || other.State == domain.AttemptStateRunning ||
+				other.State == domain.AttemptStateWaitingForUser || other.State == domain.AttemptStateUnknown
+			if p.SessionID != "" && other.SessionID == p.SessionID && (active || other.Role != p.Role) {
+				fail("attempt %s was scheduled in session %s, which attempt %s (%s, %s) has", p.AttemptID, p.SessionID, other.ID, other.Role, other.State)
+			}
+		}
+		if n := len(after.Attempts); after.Attempts[n-1].BaseCommit != p.BaseCommit || after.Attempts[n-1].Input != p.Input {
+			fail("the new Attempt has the base commit %q and the input %v", after.Attempts[n-1].BaseCommit, after.Attempts[n-1].Input)
+		}
+	}
+
+	// The verification intervals: one open interval for each Phase in Verifying and
+	// one for the Run in FinalVerification; the old intervals change only by being
+	// closed at the event time, and the new ones start at it.
+	open, want := 0, 0
+	for _, v := range after.Verifications {
+		if v.End.IsZero() {
+			open++
+		} else if v.End.Before(v.Start) {
+			fail("the interval %+v ends before it starts", v)
+		}
+	}
+	for _, r := range after.Revisions {
+		for _, ph := range r.Phases {
+			if ph.State == domain.PhaseStateVerifying {
+				want++
+				found := 0
+				for _, v := range after.Verifications {
+					if v.Revision == r.Number && v.PhaseID == ph.ID && v.End.IsZero() {
+						found++
+					}
+				}
+				if found != 1 {
+					fail("phase %s of revision %d is Verifying and has %d open intervals", ph.ID, r.Number, found)
+				}
+			}
+		}
+	}
+	if after.Run.State == domain.RunStateFinalVerification {
+		want++
+	}
+	if open != want {
+		fail("%d open verification intervals, want %d", open, want)
+	}
+	if len(after.Verifications) < len(before.Verifications) {
+		fail("the verification intervals shrank")
+	}
+	for i, v := range after.Verifications {
+		if i >= len(before.Verifications) {
+			if !v.Start.Equal(e.Time) || !v.End.IsZero() {
+				fail("the new interval %+v does not start at the event time", v)
+			}
+			continue
+		}
+		old := before.Verifications[i]
+		if v.Revision != old.Revision || v.PhaseID != old.PhaseID || !v.Start.Equal(old.Start) ||
+			(!v.End.Equal(old.End) && !(old.End.IsZero() && v.End.Equal(e.Time))) {
+			fail("the interval %+v became %+v", old, v)
+		}
+	}
 }
 
 // show returns the canonical encoding of a state for a failure message.
@@ -555,8 +710,63 @@ func pick[T any](g *gen, xs []T) T { return xs[g.rng.IntN(len(xs))] }
 
 func (g *gen) fresh() int { g.counter++; return 1000 + g.counter }
 
+// session returns a session for an Attempt: mostly one that no other Attempt has
+// (a fixture's session is its own, R-RUN-12), and now and then one of three that
+// are shared, so that the rule is exercised in both directions.
 func (g *gen) session() domain.SessionID {
+	if g.p(0.8) {
+		return domain.SessionID(fmt.Sprintf("session-%d", g.fresh()))
+	}
 	return pick(g, []domain.SessionID{session1, "s-two", "s-three"})
+}
+
+// commit returns a commit from a small pool, valid always.
+func (g *gen) commit() domain.CommitID { return commitFrom(fmt.Sprintf("pool %d", g.n(4))) }
+
+// tree returns a tree from a small pool.
+func (g *gen) tree() domain.TreeID {
+	return domain.TreeID(commitFrom(fmt.Sprintf("tree pool %d", g.n(4))))
+}
+
+// head returns the integration head of the state, or with probability chaos (and
+// before the Run is prepared) a commit of the pool.
+func (g *gen) head() domain.CommitID {
+	if h := g.st.Run.IntegrationHead; h != "" && !g.p(g.chaos) {
+		return h
+	}
+	return g.commit()
+}
+
+// implementer returns the latest Implementer Attempt of the Phase, or with
+// probability chaos (and when there is none) any Attempt or an unknown one.
+func (g *gen) implementer(revision int, id domain.PhaseID) domain.AttemptID {
+	ph := g.phaseData(revision, id)
+	for i := len(ph.Attempts) - 1; i >= 0 && !g.p(g.chaos); i-- {
+		if a, ok := g.st.Attempt(ph.Attempts[i]); ok && a.Role == domain.RoleImplementer {
+			return a.ID
+		}
+	}
+	return g.attempt(nil)
+}
+
+// candidateEvidence returns the evidence of a candidate of the Attempt: the scope
+// report and the evidence of up to two checks.
+func (g *gen) candidateEvidence(id domain.AttemptID) []domain.ArtifactRef {
+	out := []domain.ArtifactRef{g.ref(domain.ScopeReportPath(id, 1+g.n(2)))}
+	for _, check := range []string{"unit-tests", "lint"}[:g.n(3)] {
+		out = append(out, g.ref(domain.CheckEvidencePath(domain.CandidateCheckDir(id, 1+g.n(2), check))))
+	}
+	return out
+}
+
+// verificationEvidence returns up to two evidence records of the Run under
+// verification/, for the payloads that carry them.
+func (g *gen) verificationEvidence() []domain.ArtifactRef {
+	out := []domain.ArtifactRef{}
+	for _, check := range []string{"unit-tests", "lint"}[:g.n(3)] {
+		out = append(out, g.ref(domain.CheckEvidencePath(domain.BaselineCheckDir(1+g.n(2), check))))
+	}
+	return out
 }
 
 // ref returns a reference to the path; with probability chaos its content
@@ -605,24 +815,44 @@ var diverting = []domain.EventType{
 	domain.EventAttemptAwaitingInput, domain.EventPlanValidationFailed, domain.EventPlanChangesRequested,
 }
 
-// followUp returns the event type that obviously follows from the state: a
-// retry after a failed Evaluator Attempt, or the verification after a finished
-// Implementer Attempt. Chains like these are too long to happen by chance.
+// followUp returns an event type that obviously follows from the state: a retry
+// after a failed Evaluator Attempt, the verification after a finished Implementer
+// Attempt, and the steps of the integration pipeline of a Phase (queueing,
+// integrating, accepting). Chains like these are too long to happen by chance.
 func (g *gen) followUp() (domain.EventType, bool) {
 	failed := func(a Attempt) bool {
 		return a.State == domain.AttemptStateFailed || a.State == domain.AttemptStateTimedOut
 	}
+	var out []domain.EventType
 	if rev, ok := g.st.CurrentRevision(); ok {
 		for _, ph := range rev.Phases {
-			if len(ph.Attempts) == 0 {
-				continue
+			var last Attempt
+			if len(ph.Attempts) > 0 {
+				last, _ = g.st.Attempt(ph.Attempts[len(ph.Attempts)-1])
 			}
-			last, _ := g.st.Attempt(ph.Attempts[len(ph.Attempts)-1])
 			switch {
 			case ph.State == domain.PhaseStateEvaluating && last.Role == domain.RoleEvaluator && failed(last):
-				return domain.EventPhaseEvaluationRetried, true
+				out = append(out, domain.EventPhaseEvaluationRetried)
+			case ph.State == domain.PhaseStateEvaluating && last.Role == domain.RoleEvaluator && last.State == domain.AttemptStateScheduled:
+				out = append(out, domain.EventAttemptStarted)
+			case ph.State == domain.PhaseStateEvaluating && last.Role == domain.RoleEvaluator && last.State == domain.AttemptStateRunning:
+				out = append(out, domain.EventAttemptFailed, domain.EventAttemptFinished)
+			case ph.State == domain.PhaseStateEvaluating && last.Role == domain.RoleEvaluator && last.State == domain.AttemptStateFinished:
+				out = append(out, domain.EventPhaseIntegrationQueued)
+			case ph.State == domain.PhaseStateEvaluating && last.Role == domain.RoleImplementer:
+				out = append(out, domain.EventAttemptScheduled)
 			case ph.State == domain.PhaseStateRunning && last.Role == domain.RoleImplementer && last.State == domain.AttemptStateFinished:
-				return domain.EventPhaseVerificationStarted, true
+				out = append(out, domain.EventPhaseVerificationStarted)
+			case ph.State == domain.PhaseStateRunning && last.Role == domain.RoleImplementer && last.State == domain.AttemptStateScheduled:
+				out = append(out, domain.EventAttemptStarted)
+			case ph.State == domain.PhaseStateRunning && last.Role == domain.RoleImplementer && last.State == domain.AttemptStateRunning:
+				out = append(out, domain.EventAttemptFinished)
+			case ph.State == domain.PhaseStateVerifying:
+				out = append(out, domain.EventPhaseIntegrationQueued, domain.EventPhaseIntegrationQueued, domain.EventPhaseEvaluationStarted)
+			case ph.State == domain.PhaseStateIntegrationPending:
+				out = append(out, domain.EventPhaseIntegrationStarted)
+			case ph.State == domain.PhaseStateIntegrating:
+				out = append(out, domain.EventPhaseAccepted)
 			}
 		}
 	}
@@ -630,13 +860,16 @@ func (g *gen) followUp() (domain.EventType, bool) {
 		for i := len(g.st.Attempts) - 1; i >= 0; i-- {
 			if a := g.st.Attempts[i]; a.Role == domain.RoleEvaluator && a.PhaseID == "" {
 				if failed(a) {
-					return domain.EventFinalEvaluationRetried, true
+					out = append(out, domain.EventFinalEvaluationRetried)
 				}
 				break
 			}
 		}
 	}
-	return "", false
+	if len(out) == 0 {
+		return "", false
+	}
+	return pick(g, out), true
 }
 
 func (g *gen) pickType() domain.EventType {
@@ -842,6 +1075,10 @@ func (g *gen) attemptScheduled() domain.Payload {
 	if g.p(0.5) {
 		p.SessionID = g.session()
 	}
+	p.BaseCommit = g.head()
+	if g.p(0.3) {
+		p.Input = g.ref(domain.AttemptInputPath(p.AttemptID))
+	}
 	// The binding is finalized with the launch intent, at the path of the
 	// Attempt. The payload rules that reject a binding at another path are
 	// tested in package domain, so the reference is plain here: a plain
@@ -935,6 +1172,9 @@ func (g *gen) runSuspended() domain.Payload {
 	if g.p(0.3) {
 		p.Detail = "detail " + strconv.Itoa(g.n(100))
 	}
+	if g.p(0.2) {
+		p.Evidence = g.verificationEvidence()
+	}
 	return p
 }
 
@@ -993,7 +1233,7 @@ func (g *gen) fill(typ domain.EventType) domain.Payload {
 		return g.attemptScheduled()
 
 	case domain.EventRunPrepared:
-		return domain.RunPrepared{}
+		return domain.RunPrepared{BaseCommit: g.commit(), Evidence: g.verificationEvidence()}
 	case domain.EventStrategySelected:
 		if g.p(0.5) {
 			return domain.StrategySelected{Decision: g.ref("attempts/" + string(attemptID(g.fresh())) + "/turns/0001/output.json")}
@@ -1026,7 +1266,7 @@ func (g *gen) fill(typ domain.EventType) domain.Payload {
 	case domain.EventPlanChangesRequested:
 		return domain.PlanChangesRequested{Feedback: g.ref(fmt.Sprintf("plans/rev-%04d/feedback-%d.json", 1+g.n(3), g.n(3)))}
 	case domain.EventFinalVerificationStarted:
-		return domain.FinalVerificationStarted{}
+		return domain.FinalVerificationStarted{Commit: g.head()}
 	case domain.EventReplanningStarted:
 		cause := pick(g, domain.ReplanCauses())
 		for _, c := range domain.ReplanCauses() {
@@ -1038,7 +1278,7 @@ func (g *gen) fill(typ domain.EventType) domain.Payload {
 	case domain.EventFinalEvaluationStarted:
 		return domain.FinalEvaluationStarted{}
 	case domain.EventRunCompleted:
-		return domain.RunCompleted{}
+		return domain.RunCompleted{IntegrationCommit: g.head(), Evidence: g.verificationEvidence()}
 	case domain.EventFinalEvaluationRetried:
 		return domain.FinalEvaluationRetried{FailedAttemptID: g.attempt(func(a Attempt) bool {
 			return a.Role == domain.RoleEvaluator && a.PhaseID == "" && (a.State == domain.AttemptStateFailed || a.State == domain.AttemptStateTimedOut)
@@ -1077,13 +1317,22 @@ func (g *gen) fill(typ domain.EventType) domain.Payload {
 				cause = c
 			}
 		}
-		return domain.PhaseRecovering{Revision: rev, PhaseID: id, Cause: cause}
+		p := domain.PhaseRecovering{Revision: rev, PhaseID: id, Cause: cause}
+		if g.p(0.3) {
+			p.Detail = "the check failed"
+		}
+		if g.p(0.3) {
+			p.Evidence = g.candidateEvidence(g.implementer(rev, id))
+		}
+		return p
 	case domain.EventPhaseEvaluationStarted:
 		rev, id := g.phaseFor(typ)
 		return domain.PhaseEvaluationStarted{Revision: rev, PhaseID: id}
 	case domain.EventPhaseIntegrationQueued:
 		rev, id := g.phaseFor(typ)
-		return domain.PhaseIntegrationQueued{Revision: rev, PhaseID: id}
+		attempt := g.implementer(rev, id)
+		return domain.PhaseIntegrationQueued{Revision: rev, PhaseID: id, AttemptID: attempt, Candidate: g.commit(), Tree: g.tree(),
+			Evidence: g.candidateEvidence(attempt)}
 	case domain.EventPhaseEvaluationRetried:
 		rev, id := g.phaseFor(typ)
 		return domain.PhaseEvaluationRetried{Revision: rev, PhaseID: id, FailedAttemptID: g.attempt(func(a Attempt) bool {
@@ -1091,12 +1340,25 @@ func (g *gen) fill(typ domain.EventType) domain.Payload {
 		})}
 	case domain.EventPhaseIntegrationStarted:
 		rev, id := g.phaseFor(typ)
-		return domain.PhaseIntegrationStarted{Revision: rev, PhaseID: id}
+		candidate := g.phaseData(rev, id).Candidate.Commit
+		if candidate == "" || g.p(g.chaos) {
+			candidate = g.commit()
+		}
+		return domain.PhaseIntegrationStarted{Revision: rev, PhaseID: id, Candidate: candidate, Expected: g.head(),
+			Target: commitFrom(fmt.Sprintf("integration %d", g.fresh()))}
 	case domain.EventPhaseAccepted:
 		rev, id := g.phaseFor(typ)
-		return domain.PhaseAccepted{Revision: rev, PhaseID: id, AttemptID: g.attempt(func(a Attempt) bool {
-			return a.Role == domain.RoleImplementer && a.PhaseID == id && a.State == domain.AttemptStateFinished
-		})}
+		ph := g.phaseData(rev, id)
+		attempt, commit := ph.Candidate.AttemptID, ph.Integration.Target
+		if attempt == "" || g.p(g.chaos) {
+			attempt = g.attempt(func(a Attempt) bool {
+				return a.Role == domain.RoleImplementer && a.PhaseID == id && a.State == domain.AttemptStateFinished
+			})
+		}
+		if commit == "" || g.p(g.chaos) {
+			commit = g.commit()
+		}
+		return domain.PhaseAccepted{Revision: rev, PhaseID: id, AttemptID: attempt, IntegrationCommit: commit}
 	case domain.EventPhaseRetryAuthorized:
 		rev, id := g.phaseFor(typ)
 		return domain.PhaseRetryAuthorized{Revision: rev, PhaseID: id}

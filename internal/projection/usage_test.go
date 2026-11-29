@@ -275,15 +275,17 @@ func TestUsageRunTotals(t *testing.T) {
 // reducer stores it, and the aggregation reads it back.
 func TestUsageThroughEvents(t *testing.T) {
 	r := reachRun(t, domain.RunStatePlanning)
-	first := r.schedule(domain.RoleCoordinator, 0, "")
+	// The three Attempts of one role share a session, one after the other (R-RUN-12).
+	shared := func(p *domain.AttemptScheduled) { p.SessionID = session1 }
+	first := r.scheduleWith(domain.RoleCoordinator, 0, "", shared)
 	r.do(domain.AttemptStarted{AttemptID: first})
 	r.do(domain.AttemptFinished{AttemptID: first, Output: ref(t, domain.AttemptOutputPath(first, 1)),
 		Turn: ref(t, domain.TurnRecordPath(first, 1)), Usage: cumulative(1.0, 1000)})
-	second := r.schedule(domain.RoleCoordinator, 0, "") // the same session: session1
+	second := r.scheduleWith(domain.RoleCoordinator, 0, "", shared) // the same session: session1
 	r.do(domain.AttemptStarted{AttemptID: second})
 	r.do(domain.AttemptFailed{AttemptID: second, Outcome: domain.OutcomeFailed,
 		Turn: ref(t, domain.TurnRecordPath(second, 1)), Usage: cumulative(1.5, 1800)})
-	third := r.schedule(domain.RoleCoordinator, 0, "")
+	third := r.scheduleWith(domain.RoleCoordinator, 0, "", shared)
 	r.do(domain.AttemptStarted{AttemptID: third}) // Running: ignored
 
 	if got := attemptOf(t, r.state, first); got.Turn != ref(t, domain.TurnRecordPath(first, 1)) || got.Usage.CostUSD == nil || *got.Usage.CostUSD != 1.0 {
