@@ -1,12 +1,15 @@
 package claudestub_test
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1421,6 +1425,497 @@ func TestTheReadyLineComesBeforeEveryByteOfStandardOutput(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// WriteFiles
+// ---------------------------------------------------------------------------
+
+// filesBelow returns the regular files below dir, as slash-separated paths
+// relative to it, with the mode of each, and the directories below it, with a
+// trailing slash.
+func filesBelow(t *testing.T, dir string) map[string]fs.FileMode {
+	t.Helper()
+	out := map[string]fs.FileMode{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			rel += "/"
+		}
+		out[filepath.ToSlash(rel)] = info.Mode().Perm()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A barrier of one party holds the stub after the files are written and before
+// the result, so that the test can look at the state in between.
+func TestWriteFilesWritesTheFilesAndReplacesAFileThatExists(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "existing.txt"), []byte("old content, longer than the new one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"top.txt":              "top\n",
+		"existing.txt":         "new",
+		"src/pkg/deep/file.go": "package deep\n\n// Non-ASCII text: café\n",
+		"src/pkg/empty.go":     "",
+	}
+	b := claudestub.NewBarrier(t, 1)
+	h := launch{dir: dir, prompt: prompt(claudestub.Scenario{WriteFiles: files, Barrier: b.Name()})}.start(t)
+
+	if _, err := b.Arrived(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	// The stub holds at the barrier: it wrote the init event and the assistant
+	// record, wrote the files and has not written the result.
+	h.recordOfKind("system/init")
+	h.recordOfKind("assistant")
+	if h.exited() || slices.Contains(kinds(h.records()), "result") {
+		t.Fatalf("the stub ended or wrote a result before the barrier released it: %q", h.out.all())
+	}
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
+		if err != nil || string(got) != want {
+			t.Errorf("%s holds %q (%v), want %q", name, got, err, want)
+		}
+	}
+	modes := filesBelow(t, dir)
+	wantNames := []string{
+		"existing.txt", "src/", "src/pkg/", "src/pkg/deep/", "src/pkg/deep/file.go", "src/pkg/empty.go", "top.txt",
+	}
+	if got := slices.Sorted(maps.Keys(modes)); !slices.Equal(got, wantNames) {
+		t.Errorf("the working directory holds %v, want %v", got, wantNames)
+	}
+	for name, mode := range modes {
+		limit := fs.FileMode(0o644) // umask can only remove bits
+		if strings.HasSuffix(name, "/") {
+			limit = 0o750
+		}
+		if name != "existing.txt" && mode&^limit != 0 {
+			t.Errorf("%s has mode %o, want no bit beyond %o", name, mode, limit)
+		}
+	}
+
+	b.Release()
+	wantExit(t, h.wait(), 0)
+	if r := h.result(); r["subtype"] != "success" {
+		t.Errorf("result %v", r)
+	}
+}
+
+// The files are written after the init event and before the result: a hang
+// before the init event, and one before the result, bound the step.
+func TestWriteFilesComesAfterTheInitEventAndBeforeTheResult(t *testing.T) {
+	files := map[string]string{"dir/file.txt": "x"}
+
+	t.Run("before init", func(t *testing.T) {
+		dir := t.TempDir()
+		h := launch{dir: dir, prompt: prompt(claudestub.Scenario{HangBeforeInit: true, WriteFiles: files})}.start(t)
+		h.waitStderr(claudestub.HangingBeforeInitLine)
+		if got := filesBelow(t, dir); len(got) != 0 {
+			t.Errorf("the stub wrote %v before its init event", got)
+		}
+		h.signal(syscall.SIGTERM)
+		wantExit(t, h.wait(), 143)
+		if got := filesBelow(t, dir); len(got) != 0 {
+			t.Errorf("the stub wrote %v after it was stopped before its init event", got)
+		}
+	})
+	t.Run("before result", func(t *testing.T) {
+		dir := t.TempDir()
+		h := launch{dir: dir, prompt: prompt(claudestub.Scenario{HangBeforeResult: true, WriteFiles: files})}.start(t)
+		h.waitStderr(claudestub.HangingBeforeResultLine)
+		if got, err := os.ReadFile(filepath.Join(dir, "dir", "file.txt")); err != nil || string(got) != "x" {
+			t.Errorf("dir/file.txt holds %q (%v) when the stub hangs before the result, want x", got, err)
+		}
+		h.signal(syscall.SIGTERM)
+		wantExit(t, h.wait(), 143)
+	})
+}
+
+func TestWriteFilesRefusesEveryInvalidPath(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		files map[string]string
+		want  string
+	}{
+		{"an absolute path", map[string]string{"/abs.txt": "x"}, "writeFiles"},
+		{"an empty path", map[string]string{"": "x"}, "writeFiles"},
+		{"an empty segment", map[string]string{"a//b": "x"}, "writeFiles"},
+		{"a trailing slash", map[string]string{"a/": "x"}, "writeFiles"},
+		{"a dot", map[string]string{".": "x"}, "writeFiles"},
+		{"a leading dot segment", map[string]string{"./a": "x"}, "writeFiles"},
+		{"a dot segment in the middle", map[string]string{"a/./b": "x"}, "writeFiles"},
+		{"a double dot", map[string]string{"..": "x"}, "writeFiles"},
+		{"a path that leaves the directory", map[string]string{"../outside.txt": "x"}, "writeFiles"},
+		{"a double dot in the middle", map[string]string{"a/../b": "x"}, "writeFiles"},
+		{"a trailing double dot", map[string]string{"a/..": "x"}, "writeFiles"},
+		{"the .git entry", map[string]string{".git": "x"}, ".git"},
+		{"a file under .git", map[string]string{".git/config": "x"}, ".git"},
+		{"a deep file under .git", map[string]string{".git/hooks/post-checkout": "x"}, ".git"},
+		{"a NUL", map[string]string{"a\x00b": "x"}, "NUL"},
+		{"a file and its directory", map[string]string{"a": "x", "a/b": "y"}, "directory"},
+		{"a valid path next to an invalid one", map[string]string{"ok.txt": "x", "../bad.txt": "y"}, "writeFiles"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			dir := filepath.Join(parent, "work")
+			if err := os.Mkdir(dir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			h := launch{dir: dir, prompt: prompt(claudestub.Scenario{WriteFiles: tc.files})}.start(t)
+			wantExit(t, h.wait(), 2)
+			got := h.errs.text()
+			if !strings.Contains(got, "stub: invalid directive") || !strings.Contains(got, "writeFiles") || !strings.Contains(got, tc.want) {
+				t.Errorf("standard error %q, want an invalid directive that names writeFiles and %q", got, tc.want)
+			}
+			if got := h.out.text(); got != "" {
+				t.Errorf("standard output %q, want nothing", got)
+			}
+			if got := filesBelow(t, dir); len(got) != 0 {
+				t.Errorf("the working directory holds %v, want nothing", got)
+			}
+			if entries, err := os.ReadDir(parent); err != nil || len(entries) != 1 {
+				t.Errorf("the parent directory holds %v (%v), want only the working directory", entries, err)
+			}
+		})
+	}
+}
+
+// A symbolic link that leaves the working directory does not take a write out
+// of it, and the stub ends with code 2 without a result.
+func TestWriteFilesNeverWritesOutsideTheWorkingDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target func(outside string) string
+	}{
+		{"an absolute link", func(outside string) string { return outside }},
+		{"a relative link", func(string) string { return filepath.Join("..", "outside") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			dir, outside := filepath.Join(parent, "work"), filepath.Join(parent, "outside")
+			for _, d := range []string{dir, outside} {
+				if err := os.Mkdir(d, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(tc.target(outside), filepath.Join(dir, "link")); err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{"link/escaped.txt": "x", "other.txt": "y"}
+			h := launch{dir: dir, prompt: prompt(claudestub.Scenario{WriteFiles: files})}.start(t)
+			wantExit(t, h.wait(), 2)
+			if got := h.errs.text(); !strings.Contains(got, "cannot write") || !strings.Contains(got, "link/escaped.txt") {
+				t.Errorf("standard error %q, want a failed write of link/escaped.txt", got)
+			}
+			if got := filesBelow(t, outside); len(got) != 0 {
+				t.Errorf("the stub wrote %v outside its working directory", got)
+			}
+			if slices.Contains(kinds(h.records()), "result") {
+				t.Errorf("the stub wrote a result after it failed to write: %q", h.out.all())
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The barrier
+// ---------------------------------------------------------------------------
+
+// rawSeq makes the names of the abstract sockets that the tests listen on
+// themselves unique within the test binary.
+var rawSeq atomic.Int32
+
+// rawBarrier listens on a fresh abstract socket, as a test double of a barrier
+// that behaves as the test says, and hands every accepted connection to the
+// test. The listener closes at the end of the test.
+func rawBarrier(t *testing.T) (name string, conns <-chan net.Conn, closeListener func()) {
+	t.Helper()
+	name = fmt.Sprintf("@claudestub-test-raw-%d-%d", os.Getpid(), rawSeq.Add(1))
+	ln, err := net.Listen("unix", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() }) // a second close, after closeListener, reports an error that changes nothing
+	ch := make(chan net.Conn, 4)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			ch <- conn
+		}
+	}()
+	return name, ch, func() { _ = ln.Close() } // the test only needs the name to stop answering
+}
+
+// accepted returns the next connection that rawBarrier accepted, and closes it
+// at the end of the test.
+func accepted(t *testing.T, h *host, conns <-chan net.Conn) net.Conn {
+	t.Helper()
+	select {
+	case conn := <-conns:
+		t.Cleanup(func() { _ = conn.Close() }) // the test may have closed the connection already
+		if err := conn.SetDeadline(time.Now().Add(safety)); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	case <-h.ctx.Done():
+		t.Fatalf("the stub did not connect to the barrier; standard error: %q", h.errs.all())
+		return nil
+	}
+}
+
+func TestBarrierHoldsTwoStubsAtTheSameTimeUntilItIsReleased(t *testing.T) {
+	const idA, idB = "aaaaaaaa-1111-4222-8333-444444444444", "bbbbbbbb-1111-4222-8333-444444444444"
+	b := claudestub.NewBarrier(t, 2)
+	if got := b.Name(); !strings.HasPrefix(got, "@") || len(got) < 2 {
+		t.Fatalf("the barrier is named %q, want an abstract socket name that starts with @", got)
+	}
+	// The reported session ID is not the one that the barrier gets.
+	a := launch{args: args("--session-id", idA), prompt: prompt(claudestub.Scenario{
+		Barrier: b.Name(), Receipt: claudestub.ReceiptOverride{SessionID: "reported-only"},
+	})}.start(t)
+	c := launch{args: args("--session-id", idB), prompt: prompt(claudestub.Scenario{Barrier: b.Name()})}.start(t)
+
+	ids, err := b.Arrived(a.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := slices.Sorted(slices.Values(ids)); !slices.Equal(got, []string{idA, idB}) {
+		t.Errorf("the barrier saw %q, want the session IDs %q", ids, []string{idA, idB})
+	}
+	// Both stubs are in the middle of their run: each has written its init
+	// event, and neither has ended or written a result.
+	for _, h := range []*host{a, c} {
+		h.recordOfKind("system/init")
+		if h.exited() || slices.Contains(kinds(h.records()), "result") {
+			t.Errorf("a stub ended or wrote a result before the release: %q", h.out.all())
+		}
+	}
+
+	b.Release()
+	b.Release() // a second release changes nothing
+	for _, h := range []*host{a, c} {
+		wantExit(t, h.wait(), 0)
+		if r := h.result(); r["subtype"] != "success" {
+			t.Errorf("result %v", r)
+		}
+	}
+	again, err := b.Arrived(a.ctx)
+	if err != nil || len(again) != 2 {
+		t.Errorf("Arrived after the release returned %q (%v), want the two session IDs again", again, err)
+	}
+}
+
+func TestBarrierThatIsReleasedBeforeAPartyArrivesLetsItThrough(t *testing.T) {
+	b := claudestub.NewBarrier(t, 1)
+	b.Release()
+	h := launch{args: args("--session-id", "cccccccc-1111-4222-8333-444444444444"), prompt: prompt(claudestub.Scenario{Barrier: b.Name()})}.start(t)
+	wantExit(t, h.wait(), 0)
+	if r := h.result(); r["subtype"] != "success" {
+		t.Errorf("result %v", r)
+	}
+	if ids, err := b.Arrived(h.ctx); err != nil || !slices.Equal(ids, []string{"cccccccc-1111-4222-8333-444444444444"}) {
+		t.Errorf("the barrier saw %q (%v), want the session ID of the stub", ids, err)
+	}
+}
+
+func TestBarrierArrivedEndsWithTheContext(t *testing.T) {
+	b := claudestub.NewBarrier(t, 2)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ids, err := b.Arrived(ctx)
+	if !errors.Is(err, context.Canceled) || ids != nil {
+		t.Errorf("Arrived returned %q and %v, want no IDs and context.Canceled", ids, err)
+	}
+	if !strings.Contains(err.Error(), "0 of 2") {
+		t.Errorf("the error %q does not say how many parties arrived", err)
+	}
+}
+
+// The listener closes at the end of the test, and with it the name: a stub that
+// outlived the test would find nobody to connect to.
+func TestBarrierListenerClosesAtTheEndOfTheTest(t *testing.T) {
+	var name string
+	t.Run("the test that owns the barrier", func(t *testing.T) {
+		b := claudestub.NewBarrier(t, 1)
+		name = b.Name()
+		conn, err := net.Dial("unix", name)
+		if err != nil {
+			t.Fatalf("the barrier does not accept a connection during the test: %v", err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if conn, err := net.Dial("unix", name); err == nil {
+		_ = conn.Close()
+		t.Errorf("the barrier %s still accepts connections after its test ended", name)
+	}
+}
+
+func TestBarrierNamesAreFresh(t *testing.T) {
+	a, b := claudestub.NewBarrier(t, 1), claudestub.NewBarrier(t, 1)
+	if a.Name() == b.Name() {
+		t.Errorf("two barriers share the name %q", a.Name())
+	}
+}
+
+func TestBarrierNameMustBeAnAbstractSocketName(t *testing.T) {
+	for _, tc := range []struct{ name, directive string }{
+		{"a path", `BELLONA-STUB {"barrier":"/tmp/barrier"}`},
+		{"a name without the @", `BELLONA-STUB {"barrier":"barrier"}`},
+		{"the @ alone", `BELLONA-STUB {"barrier":"@"}`},
+		{"a NUL", `BELLONA-STUB {"barrier":"@a\u0000b"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := launch{prompt: tc.directive + "\n"}.start(t)
+			wantExit(t, h.wait(), 2)
+			if got := h.errs.text(); !strings.Contains(got, "stub: invalid directive") || !strings.Contains(got, "barrier") {
+				t.Errorf("standard error %q, want an invalid directive that names barrier", got)
+			}
+			if got := h.out.text(); got != "" {
+				t.Errorf("standard output %q, want nothing", got)
+			}
+		})
+	}
+}
+
+// A barrier that is never released ends the stub with code 3 when the lifetime
+// ends. The lifetime of 1 second is the bound of the test, not a way to wait.
+func TestBarrierThatIsNeverReleasedEndsTheStubWithCode3AfterItsLifetime(t *testing.T) {
+	b := claudestub.NewBarrier(t, 1)
+	h := launch{prompt: prompt(claudestub.Scenario{Barrier: b.Name(), LifetimeSeconds: 1})}.start(t)
+	if _, err := b.Arrived(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	wantExit(t, h.wait(), 3)
+	got := h.errs.text()
+	if !strings.Contains(got, claudestub.BarrierTimeoutLine+"\n") || !strings.Contains(got, "lifetime") {
+		t.Errorf("standard error %q, want the line %q and a note that the lifetime ended", got, claudestub.BarrierTimeoutLine)
+	}
+	if slices.Contains(kinds(h.records()), "result") {
+		t.Errorf("the stub wrote a result without a release: %q", h.out.all())
+	}
+}
+
+// With nobody listening the stub fails at once, not after its lifetime: the
+// default lifetime of 60 seconds is longer than the time that a test waits.
+func TestBarrierThatCannotBeReachedEndsTheStubWithCode3(t *testing.T) {
+	name, _, closeListener := rawBarrier(t)
+	closeListener()
+	h := launch{prompt: prompt(claudestub.Scenario{Barrier: name})}.start(t)
+	wantExit(t, h.wait(), 3)
+	got := h.errs.text()
+	if !strings.Contains(got, claudestub.BarrierTimeoutLine+"\n") || !strings.Contains(got, "cannot connect") {
+		t.Errorf("standard error %q, want the line %q and the failed connection", got, claudestub.BarrierTimeoutLine)
+	}
+	if slices.Contains(kinds(h.records()), "result") {
+		t.Errorf("the stub wrote a result without a barrier: %q", h.out.all())
+	}
+}
+
+// The wire protocol: the stub writes its session ID and a newline, and any line
+// releases it. A connection that ends without a line is no release.
+func TestBarrierProtocolIsTheSessionIDLineAndAnyLineReleases(t *testing.T) {
+	const id = "dddddddd-1111-4222-8333-444444444444"
+	name, conns, _ := rawBarrier(t)
+	h := launch{args: args("--session-id", id), prompt: prompt(claudestub.Scenario{Barrier: name})}.start(t)
+	conn := accepted(t, h, conns)
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil || line != id+"\n" {
+		t.Fatalf("the stub wrote %q (%v), want its session ID and a newline", line, err)
+	}
+	if h.exited() {
+		t.Fatal("the stub ended before the line that releases it")
+	}
+	if _, err := conn.Write([]byte("whatever\n")); err != nil {
+		t.Fatal(err)
+	}
+	wantExit(t, h.wait(), 0)
+	if r := h.result(); r["subtype"] != "success" {
+		t.Errorf("result %v", r)
+	}
+}
+
+func TestBarrierThatClosesTheConnectionWithoutALineDoesNotReleaseTheStub(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		write string
+	}{
+		{"nothing", ""},
+		{"a partial line", "no newline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name, conns, _ := rawBarrier(t)
+			h := launch{prompt: prompt(claudestub.Scenario{Barrier: name})}.start(t)
+			conn := accepted(t, h, conns)
+			if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write([]byte(tc.write)); err != nil {
+				t.Fatal(err)
+			}
+			if err := conn.Close(); err != nil {
+				t.Fatal(err)
+			}
+			wantExit(t, h.wait(), 3)
+			got := h.errs.text()
+			if !strings.Contains(got, claudestub.BarrierTimeoutLine+"\n") || !strings.Contains(got, "did not release") {
+				t.Errorf("standard error %q, want the line %q and the cause", got, claudestub.BarrierTimeoutLine)
+			}
+			if slices.Contains(kinds(h.records()), "result") {
+				t.Errorf("the stub wrote a result without a release: %q", h.out.all())
+			}
+		})
+	}
+}
+
+// The barrier is a blocking point like the others: a signal that is not ignored
+// ends the wait.
+func TestBarrierIsInterruptedBySignalsLikeEveryBlockingPoint(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sig  syscall.Signal
+		code int
+	}{
+		{"SIGINT", syscall.SIGINT, 0},
+		{"SIGTERM", syscall.SIGTERM, 143},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := claudestub.NewBarrier(t, 1)
+			h := launch{prompt: prompt(claudestub.Scenario{Barrier: b.Name()})}.start(t)
+			if _, err := b.Arrived(h.ctx); err != nil {
+				t.Fatal(err)
+			}
+			h.signal(tc.sig)
+			wantExit(t, h.wait(), tc.code)
+			if tc.sig == syscall.SIGINT {
+				if r := h.result(); r["subtype"] != "error_during_execution" {
+					t.Errorf("result %v, want the error_during_execution result of an interrupted Turn", r)
+				}
+			} else if slices.Contains(kinds(h.records()), "result") {
+				t.Errorf("a terminated stub wrote a result: %q", h.out.all())
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
 // The directive
 // ---------------------------------------------------------------------------
 
@@ -1478,8 +1973,15 @@ func TestDirectiveRendersOneLineThatDecodesToTheScenario(t *testing.T) {
 		FloodBytes: 1, OversizedRecord: 60, HangBeforeInit: true, HangBeforeResult: true,
 		LingerAfterResult: true, ReportEnv: true, ReportArgs: true, RecordLaunch: "/r",
 		APIRetries: 1, RateLimit: true, LifetimeSeconds: 5,
+		WriteFiles: map[string]string{"a/b.txt": "b", "c": ""}, Barrier: "@barrier",
 	}
 	line := claudestub.Directive(full)
+	for range 20 {
+		// The members of a map come in the order of their names, every time.
+		if again := claudestub.Directive(full); again != line {
+			t.Fatalf("the directive of one scenario differs between calls:\n%s%s", line, again)
+		}
+	}
 	body, ok := strings.CutPrefix(line, claudestub.DirectivePrefix+" ")
 	if !ok || !strings.HasSuffix(body, "\n") || strings.Count(line, "\n") != 1 {
 		t.Fatalf("the directive %q is not the prefix, a space and one line", line)
@@ -1503,10 +2005,10 @@ func TestDirectiveRendersOneLineThatDecodesToTheScenario(t *testing.T) {
 	}
 	slices.Sort(names)
 	want := []string{
-		"apiRetries", "childLock", "costUsd", "denials", "exitCode", "floodBytes", "hangBeforeInit",
+		"apiRetries", "barrier", "childLock", "costUsd", "denials", "exitCode", "floodBytes", "hangBeforeInit",
 		"hangBeforeResult", "ignoreSignals", "interruptResult", "lifetimeSeconds", "lingerAfterResult",
 		"output", "oversizedRecord", "rateLimit", "receipt", "recordLaunch", "reportArgs", "reportEnv",
-		"result", "spawnChild", "subagentsSpawned", "usage",
+		"result", "spawnChild", "subagentsSpawned", "usage", "writeFiles",
 	}
 	if !slices.Equal(names, want) {
 		t.Errorf("member names %v, want %v", names, want)

@@ -45,13 +45,20 @@
 //  4. The init event, then the stub_child, stub_env and stub_args records.
 //  5. The api_retry events and the rate_limit_event.
 //  6. One assistant record with a text block and a tool_use block named Read.
-//  7. FloodBytes and OversizedRecord, then HangBeforeResult.
-//  8. The result record, then LingerAfterResult, then the exit.
+//  7. WriteFiles, then Barrier.
+//  8. FloodBytes and OversizedRecord, then HangBeforeResult.
+//  9. The result record, then LingerAfterResult, then the exit.
 //
 // Every record is one line of compact JSON. The queued signals are looked at
 // between the steps and at every blocking point. A blocking point also ends
 // when the real-time lifetime of the scenario ends, with code 3, so that a
 // failing test leaks no process.
+//
+// WriteFiles stands in for an Implementer that changes the files of its
+// worktree, and Barrier for the proof that two agent processes run at the same
+// time: every party that reaches the barrier waits there until the test, which
+// holds the Barrier that NewBarrier returned, has seen all of them arrive and
+// releases them. A test waits for the arrival, never for a delay.
 //
 // The lines that the stub writes to standard error at its blocking points
 // (the *Line constants) are there for tests: a test waits for one instead of
@@ -70,15 +77,20 @@
 package claudestub
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -138,6 +150,12 @@ const (
 	// SIGINT and SIGTERM that Scenario.IgnoreSignals made the stub ignore.
 	IgnoredInterruptLine = "stub: ignored SIGINT"
 	IgnoredTerminateLine = "stub: ignored SIGTERM"
+	// BarrierTimeoutLine is written when Scenario.Barrier ends the stub with
+	// code 3 because the stub did not pass the barrier: it could not connect,
+	// the barrier closed the connection without a release line, or the lifetime
+	// ended first. In the last case the line "stub: the lifetime ended" follows;
+	// in the others a line that names the cause does.
+	BarrierTimeoutLine = "stub: barrier not passed"
 )
 
 // defaultLifetime is the real-time life of a blocking point when the scenario
@@ -548,8 +566,8 @@ func runStub(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	for _, step := range []func() outcome{
 		s.recordLaunch, s.spawnChild, s.hangBeforeInit, s.emitInit, s.emitReports,
-		s.emitAPIRetries, s.emitRateLimit, s.emitAssistant, s.flood, s.oversized,
-		s.hangBeforeResult, s.emitResult, s.linger,
+		s.emitAPIRetries, s.emitRateLimit, s.emitAssistant, s.writeFiles, s.passBarrier,
+		s.flood, s.oversized, s.hangBeforeResult, s.emitResult, s.linger,
 	} {
 		o := s.poll()
 		if o == proceed {
@@ -896,6 +914,88 @@ func (s *stub) emitAssistant() outcome {
 		SessionID: s.sessionID,
 	})
 }
+
+// writeFiles writes the files of Scenario.WriteFiles below the working
+// directory, in the order of their names. It goes through os.Root, so that a
+// symbolic link that leaves the working directory cannot take a file out of it.
+func (s *stub) writeFiles() outcome {
+	if len(s.sc.WriteFiles) == 0 {
+		return proceed
+	}
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return s.fail(2, "cannot open the working directory: %v", err)
+	}
+	defer closeQuietly(root)
+	for _, name := range slices.Sorted(maps.Keys(s.sc.WriteFiles)) {
+		if dir := path.Dir(name); dir != "." {
+			if err := root.MkdirAll(dir, 0o750); err != nil {
+				return s.fail(2, "cannot write %q: %v", name, err)
+			}
+		}
+		if err := root.WriteFile(name, []byte(s.sc.WriteFiles[name]), 0o644); err != nil {
+			return s.fail(2, "cannot write %q: %v", name, err)
+		}
+	}
+	return proceed
+}
+
+// passBarrier connects to the barrier of the scenario, reports the session ID of
+// the run and waits for the line that releases it. The exchange runs in a
+// goroutine so that the wait is the one of every blocking point: a signal that
+// is not ignored, or the end of the lifetime, ends it.
+func (s *stub) passBarrier() outcome {
+	if s.sc.Barrier == "" {
+		return proceed
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var failure error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		failure = s.crossBarrier(ctx)
+	}()
+	if o := s.wait(done); o != proceed {
+		cancel()
+		<-done
+		if o == expired {
+			s.note(BarrierTimeoutLine)
+		}
+		return o
+	}
+	if failure != nil {
+		s.note(BarrierTimeoutLine)
+		return s.fail(3, "%v", failure)
+	}
+	return proceed
+}
+
+// crossBarrier is the exchange with the barrier: it writes the session ID of
+// the run, not the one that Receipt.SessionID reports, and a newline, and reads
+// one line. A connection that ends before a whole line came in is a failure,
+// not a release. Cancelling ctx ends the exchange.
+func (s *stub) crossBarrier(ctx context.Context) error {
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "unix", s.sc.Barrier)
+	if err != nil {
+		return fmt.Errorf("cannot connect to the barrier %s: %w", s.sc.Barrier, err)
+	}
+	defer closeQuietly(conn)
+	stop := context.AfterFunc(ctx, func() { closeQuietly(conn) })
+	defer stop()
+	if _, err := io.WriteString(conn, s.sessionID+"\n"); err != nil {
+		return fmt.Errorf("cannot report to the barrier %s: %w", s.sc.Barrier, err)
+	}
+	if _, err := bufio.NewReader(conn).ReadString('\n'); err != nil {
+		return fmt.Errorf("the barrier %s did not release the stub: %w", s.sc.Barrier, err)
+	}
+	return nil
+}
+
+// closeQuietly closes c and drops the error: what it closes is a connection or a
+// directory handle that the stub has no further use for.
+func closeQuietly(c io.Closer) { _ = c.Close() }
 
 // noiseLine is the size of a line of flood noise, newline included.
 const noiseLine = 1024

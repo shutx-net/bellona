@@ -3,6 +3,8 @@ package claudestub
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -130,9 +132,28 @@ type Scenario struct {
 	APIRetries int `json:"apiRetries,omitzero"`
 	// RateLimit writes one rate_limit_event.
 	RateLimit bool `json:"rateLimit,omitzero"`
-	// LifetimeSeconds is the real-time life of every blocking point, 60 when
-	// it is 0. When it ends, the stub returns code 3.
+	// LifetimeSeconds is the real-time life of every blocking point, the
+	// barrier included, 60 when it is 0. When it ends, the stub returns code 3.
 	LifetimeSeconds int `json:"lifetimeSeconds,omitzero"`
+	// WriteFiles makes the stub write files below its working directory, after
+	// the init event and the assistant record and before the result, as an
+	// Implementer that changes its worktree does. The key is a relative path
+	// with "/" as separator, the value the whole content. Missing directories
+	// are created (mode 0o750), a file that exists is replaced (mode 0o644 for
+	// a new one). A key is invalid, and so is the directive, when it is empty,
+	// absolute, has an empty, "." or ".." segment, starts with the segment
+	// ".git", holds a NUL, or is the directory of another key. The stub never
+	// writes outside its working directory: a symbolic link that leaves it
+	// makes the write fail, and the stub ends with code 2.
+	WriteFiles map[string]string `json:"writeFiles,omitzero"`
+	// Barrier holds the stub at a barrier, after WriteFiles and before the
+	// result. It is the name of an abstract Unix socket, which starts with "@"
+	// (see NewBarrier). The stub connects, writes its session ID and a
+	// newline, and blocks until it reads a line. When it cannot connect, the
+	// barrier closes the connection without a line, or the lifetime ends, the
+	// stub writes BarrierTimeoutLine to standard error and ends with code 3. A
+	// signal that is not ignored ends the wait as at every blocking point.
+	Barrier string `json:"barrier,omitzero"`
 }
 
 // Denial is a call that the host refused, as reported in the result.
@@ -161,9 +182,11 @@ type ReceiptOverride struct {
 
 // Directive renders the line that carries a Scenario in a prompt: the
 // directive prefix, a space, the compact JSON of the Scenario and a newline.
-// A caller puts it anywhere in the instructions of a Turn.
+// A caller puts it anywhere in the instructions of a Turn. The line is the same
+// for the same Scenario: the members of WriteFiles come in the order of their
+// names.
 func Directive(s Scenario) string {
-	b, err := json.Marshal(s)
+	b, err := json.Marshal(s, json.Deterministic(true))
 	if err != nil {
 		panic("claudestub: cannot encode the scenario: " + err.Error())
 	}
@@ -260,6 +283,57 @@ func (s Scenario) validate() error {
 		return errors.New("subagentsSpawned is negative")
 	case s.CostUSD != nil && *s.CostUSD < 0:
 		return errors.New("costUsd is negative")
+	}
+	if s.Barrier != "" {
+		if name, ok := strings.CutPrefix(s.Barrier, "@"); !ok || name == "" || strings.ContainsRune(name, 0) {
+			return fmt.Errorf("barrier %q is not the name of an abstract socket: it starts with @ and has a name after it", s.Barrier)
+		}
+	}
+	return checkWriteFiles(s.WriteFiles)
+}
+
+// checkWriteFiles checks the keys of Scenario.WriteFiles. It reports the first
+// invalid key in sorted order.
+func checkWriteFiles(files map[string]string) error {
+	names := slices.Sorted(maps.Keys(files))
+	for _, name := range names {
+		if err := checkWritePath(name); err != nil {
+			return fmt.Errorf("writeFiles %q: %w", name, err)
+		}
+	}
+	// A key that is the directory of another key cannot be both a file and a
+	// directory.
+	for _, name := range names {
+		for i := range len(name) {
+			if name[i] != '/' {
+				continue
+			}
+			if _, ok := files[name[:i]]; ok {
+				return fmt.Errorf("writeFiles %q is a file and the directory of %q", name[:i], name)
+			}
+		}
+	}
+	return nil
+}
+
+// checkWritePath checks one key of Scenario.WriteFiles: a plain relative path
+// that stays below the working directory and is not under .git, where the
+// stub would damage the worktree it stands in for.
+func checkWritePath(name string) error {
+	if strings.ContainsRune(name, 0) {
+		return errors.New("the path holds a NUL")
+	}
+	segments := strings.Split(name, "/")
+	for _, seg := range segments {
+		switch seg {
+		case "":
+			return errors.New("the path is empty, absolute or has an empty segment")
+		case ".", "..":
+			return fmt.Errorf("the path has the segment %q", seg)
+		}
+	}
+	if segments[0] == ".git" {
+		return errors.New("the path is under .git")
 	}
 	return nil
 }
