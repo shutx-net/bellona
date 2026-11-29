@@ -157,3 +157,62 @@ func (l *LogFile) Close() error {
 	}
 	return l.err
 }
+
+// LogEntry is one log file of a Run as ListLogs finds it.
+type LogEntry struct {
+	// Path is the Run-relative path with slashes: a Turn log (domain.IsTurnLogPath)
+	// or a log of one run of a command (domain.IsCheckLogPath).
+	Path string
+	// Size is the number of bytes that the file holds now. A log that a process is
+	// still filling grows.
+	Size int64
+}
+
+// ListLogs lists every log file of the Run in runDir with its size, sorted by path: the
+// three logs of every Turn below attempts/ and the two logs of every run of a command
+// below attempts/ and verification/. It reads the directories and not the journal, so it
+// finds the logs that no event refers to as well (the logs are never artifacts, SPEC §12):
+// those of a job that Close cancelled, of a check that never ran and of a Turn that is
+// still running. It takes no lock and changes nothing, so it works while another process
+// holds the Run, and it is the only way for a reader to learn what logs exist, because
+// nothing reads a log back to rebuild state. A symbolic link is never followed and an
+// entry that is not a regular file is left out, even when its name is that of a log; a
+// directory that does not exist yet (no Attempt has run, or no command) has no logs.
+func ListLogs(runDir string) ([]LogEntry, error) {
+	root, err := openRunRoot(runDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close() //nolint:errcheck // the root only held the directory open for the walk; a close error loses nothing
+	fsys := root.FS()
+	var entries []LogEntry
+	for _, top := range []string{"attempts", domain.VerificationDir} {
+		// WalkDir would follow a link in the place of the top directory; Lstat does not.
+		switch fi, err := root.Lstat(top); {
+		case errors.Is(err, fs.ErrNotExist):
+			continue // nothing has been written there yet
+		case err != nil:
+			return nil, &PathError{Path: top, Err: err}
+		case !fi.IsDir():
+			continue // a link or a file in the place of the directory holds no logs
+		}
+		err := fs.WalkDir(fsys, top, func(p string, d fs.DirEntry, err error) error {
+			switch {
+			case err != nil:
+				return &PathError{Path: p, Err: err}
+			case !d.Type().IsRegular() || !(domain.IsTurnLogPath(p) || domain.IsCheckLogPath(p)):
+				return nil
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return &PathError{Path: p, Err: err}
+			}
+			entries = append(entries, LogEntry{Path: p, Size: fi.Size()})
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return entries, nil
+}

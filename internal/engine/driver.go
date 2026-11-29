@@ -43,8 +43,16 @@ import (
 //     verification when every Phase is Accepted (final.go);
 //   - FinalVerification: verify the final integration commit and complete the Run, or
 //     block it (final.go);
-//   - every other state: nothing; the cancellation and the resume arrive in the next
-//     phases of M1b.
+//   - every other state (the suspended states and the terminal ones): nothing. A
+//     Blocked Run goes on when the user resumes it (Run.Resume, run.go), and a Run in
+//     RecoveryRequired waits for the reconciliation of M3.
+//
+// Two things come before every one of these steps (cancel.go). A cancellation that is
+// under way has precedence over every step: while it lasts, nothing is committed but the
+// completion events of the Attempts that it cancels, and the results of the jobs are
+// dropped, until RunCancelled is committed. And an Attempt that a crash left Scheduled or
+// Running, with no worker in this handle, is first marked Unknown (stepLeft), so that the
+// steps below treat it like any other Attempt of unknown outcome and never launch it again.
 //
 // A step never calls advance, and it commits events only through the one commit
 // path of the loop. A commit that the reducer or the contract refuses is a bug of
@@ -295,8 +303,9 @@ func (l *loop) cancelJob() {
 }
 
 // handleJob turns the result of the job into events. The result of a job that
-// ends while the handle is closing or has failed commits nothing: Close cancelled
-// the job, or the Run stops, and the next Open and Execute do the work again.
+// ends while the handle is closing or has failed, or while the Run is being cancelled,
+// commits nothing: Close or the cancellation stopped the job, or the Run stops, and a
+// later Open and Execute do the work again.
 func (l *loop) handleJob(res jobResult) {
 	l.active--
 	if l.job != nil {
@@ -317,6 +326,10 @@ func (l *loop) handleJob(res jobResult) {
 		return
 	case l.closing:
 		l.eng.logger.Info("a job on the command lane ended while the Run was closing; its result is dropped",
+			"run", l.id)
+		return
+	case l.cancel != nil:
+		l.eng.logger.Info("a job on the command lane ended while the Run was being cancelled; its result is dropped",
 			"run", l.id)
 		return
 	}
@@ -341,6 +354,13 @@ func (l *loop) execute(req request) {
 	}
 	l.driving = true
 	l.executing = append(l.executing, req.reply)
+	// A request that another process left while no engine drove the Run, or while a
+	// handle of it was closed, cancels the Run before anything else happens, and from
+	// here on the poll looks for one every Options.PollInterval (cancel.go).
+	if !l.state.Run.State.Terminal() {
+		l.checkCancelRequest()
+		l.armPoll()
+	}
 }
 
 // refuseExecute says why the Run cannot be driven: the handle has failed or is
@@ -370,6 +390,9 @@ func (l *loop) refuseExecute() error {
 func (l *loop) advance() {
 	if l.failed != nil || l.closing {
 		return
+	}
+	if l.cancel != nil {
+		return // the cancellation goes first; the Execute calls wait for its end (stepCancel)
 	}
 	// An error of the driver that a job result caused is dealt with before anything
 	// else starts: the driver stops, and no step restarts what failed.
@@ -403,14 +426,18 @@ func (l *loop) answerExecuting(r reply) {
 // active, so the Run is not idle while it runs. step does nothing for a handle
 // that has failed or is closing, and for a Run that is terminal or suspended.
 func (l *loop) step() bool {
-	if l.failed != nil || l.closing {
-		return false
+	if l.failed != nil || l.closing || l.cancel != nil {
+		return false // a cancellation that is under way has precedence over every step
 	}
 	switch s := l.state.Run.State; {
 	case s.Terminal(), s.Suspended():
 		return false
 	case l.holdAt != "" && s == l.holdAt:
 		return false // a test pinned the driver to this state (holdDriverAt)
+	case l.stepLeft():
+		return true
+	case l.failed != nil || l.driveErr != nil:
+		return false // the commit of AttemptOutcomeUnknown stopped the handle or the driver
 	case s == domain.RunStateCreated:
 		return l.prepare()
 	case s == domain.RunStateStrategySelection:
@@ -1035,11 +1062,36 @@ func (l *loop) leftWithoutWorker() bool {
 	})
 }
 
+// stepLeft commits AttemptOutcomeUnknown (row attempt-10) for the first Attempt that is
+// Scheduled or Running in the projected state and that no worker of this handle runs: a
+// crash, or a handle that stopped without waiting for its workers, left it, so its process
+// may still be alive and its outcome is not known (SPEC §12.1: "Running / outcome unknown").
+// It never launches the Attempt again and never decides how it ended (invariant 11): the
+// steps that follow move its Phase to RecoveryRequired (phase-19) and, once nothing runs,
+// the Run (run-24, unknown_outcome); what resolves them is the reconciliation of M3.
+//
+// It is the one step that reads the workers of this handle, and it is safe to take at any
+// time: startAttempt registers the worker of an Attempt in the same turn of the loop that
+// commits AttemptScheduled, so no step sees an Attempt without a worker unless a crash left
+// it (or a failed handle, which takes no step). It runs only for a Run that Execute drives,
+// so Open, Cancel and the readers never commit it, and it comes first in every step of a
+// driven Run.
+func (l *loop) stepLeft() bool {
+	for _, a := range l.state.Attempts {
+		if _, running := l.workers[a.ID]; pending(a) && !running {
+			l.eng.logger.Warn("an Attempt was left running without a worker of this handle; its outcome is unknown",
+				"run", l.id, "attempt", a.ID, "role", string(a.Role), "state", string(a.State))
+			return l.driverCommit(domain.AttemptOutcomeUnknown{AttemptID: a.ID})
+		}
+	}
+	return false
+}
+
 // dispatchStopped reports whether no new Phase is dispatched: an outcome is
-// uncertain, an Attempt was left without a worker by a crash, or a missing
-// environment is waiting to be reported.
+// uncertain, an Attempt was left without a worker by a crash, a missing
+// environment is waiting to be reported, or the Run is being cancelled.
 func (l *loop) dispatchStopped(rev projection.Revision) bool {
-	return l.sched.environment != nil || l.uncertainOutcome(rev) || l.leftWithoutWorker()
+	return l.cancel != nil || l.sched.environment != nil || l.uncertainOutcome(rev) || l.leftWithoutWorker()
 }
 
 // refusePhase remembers that a limit refuses the launch of the Phase until the next

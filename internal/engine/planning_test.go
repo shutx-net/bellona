@@ -545,8 +545,9 @@ func TestPlanningHoldDriverAt(t *testing.T) {
 }
 
 // A Planner Attempt that a crash left Scheduled or Running is never launched again
-// (invariant 11): the driver decides from the projected state, not from the workers
-// that it started, and Open and Execute find an Attempt without a worker.
+// (invariant 11): Open and Execute find an Attempt without a worker, Execute marks it
+// Unknown (row attempt-10) and the Run is suspended to RecoveryRequired with the reason
+// unknown_outcome (row run-24), resume Planning, which M1b cannot resume.
 func TestPlanningDoesNotLaunchThePlannerAgainAfterACrash(t *testing.T) {
 	started := make(chan fake.Call, 1)
 	gate := make(chan struct{})
@@ -590,9 +591,14 @@ func TestPlanningDoesNotLaunchThePlannerAgainAfterACrash(t *testing.T) {
 	if rt.Starts() != 1 {
 		t.Errorf("the Planner was started %d times, want only the first", rt.Starts())
 	}
-	if s.Run.State != domain.RunStatePlanning || len(s.Attempts) != 1 || len(readEvents(t, runDir)) != events {
-		t.Errorf("the Run is %s with %d Attempts after %d events (were %d): the driver must wait for the reconciliation",
-			s.Run.State, len(s.Attempts), len(readEvents(t, runDir)), events)
+	sus := suspension(t, s)
+	if s.Run.State != domain.RunStateRecoveryRequired || sus.Reason != domain.SuspendReasonUnknownOutcome || sus.ResumeState != domain.RunStatePlanning ||
+		len(s.Attempts) != 1 || len(readEvents(t, runDir)) != events+2 {
+		t.Errorf("the Run is %s with %+v and %d Attempts after %d events (were %d): want RecoveryRequired, unknown_outcome, resume Planning and two events more",
+			s.Run.State, sus, len(s.Attempts), len(readEvents(t, runDir)), events)
+	}
+	if got, _ := s.Attempt(planner.ID); got.State != domain.AttemptStateUnknown {
+		t.Errorf("the Planner Attempt is %s, want Unknown", got.State)
 	}
 }
 
@@ -917,7 +923,10 @@ func TestCrashDuringPlanAcceptance(t *testing.T) {
 // The exported methods of *Run, each of which was examined: none launches an
 // Attempt in a directory that the caller gives (R-WS-02, invariant 9). A method
 // that is added to this list must be examined the same way.
-var runExportedMethods = []string{"AwaitAttempt", "Close", "Execute", "ID", "State"}
+//
+// Cancel only stops the Attempts that the handle runs and commits RunCancelled; Resume only
+// commits RunResumed. Neither takes a directory or launches anything.
+var runExportedMethods = []string{"AwaitAttempt", "Cancel", "Close", "Execute", "ID", "Resume", "State"}
 
 func TestRunExportsNoMethodThatLaunchesAnAttempt(t *testing.T) {
 	spec := reflect.TypeFor[AttemptSpec]()

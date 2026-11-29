@@ -92,6 +92,45 @@
 // no side effects (invariant 13), and Attempts whose outcome is uncertain are
 // reported, not rerun (invariant 11). Reconciliation is M3.
 //
+// Run.Resume continues a Blocked Run (row run-23): it commits RunResumed to the recorded
+// resume state, and the next Execute, or the driver that already runs, does what that state
+// calls for. It does not look at the cause, so a baseline that still fails, a setup that
+// still fails or a limit that is still used up block the Run again at once (SPEC §6.3). A
+// Run in RecoveryRequired, WaitingForUser or WaitingApproval is refused with ErrNotAvailable,
+// because the reconciliation of an uncertain outcome is M3 and the answers to questions and
+// the approval of a plan are M2. Execute never launches an Attempt again that a crash left
+// Scheduled or Running (invariant 11): for each of them it commits AttemptOutcomeUnknown
+// (row attempt-10), and the Phase and the Run are suspended as RecoveryRequired. A Phase in
+// Verifying or Integrating, and a Run in Created or FinalVerification, continue through the
+// state-driven steps of the driver.
+//
+// # Cancellation
+//
+// Run.Cancel stops dispatch, asks every running Attempt to cancel (the staged stop of
+// R-PROC-04, cancel cause requested) and stops the job on the command lane, waits until
+// every execution of the handle has ended and its completion event is committed, and then
+// commits RunCancelled with the reason user_request (row run-26). It is refused with
+// ErrNeedsReconciliation, committing nothing, while an Attempt is Unknown or one that a
+// crash left Scheduled or Running has no execution in the handle, and with ErrTerminal for a
+// Completed or Cancelled Run. Another process cannot reach the handle, so Engine.Cancel
+// writes cancel-request.json into the Run directory (storage.RequestCancel, without the
+// Run lock) when another process holds the Run, and the control loop of that process looks
+// for the file when Execute starts and then every Options.PollInterval, on Options.After,
+// and cancels as Run.Cancel does. When nobody holds the Run, Engine.Cancel opens it, commits
+// RunCancelled itself and closes it: a suspended Run has no control loop. Bellona never
+// removes the request file, a worktree, a candidate or a log.
+//
+// # Reading a Run
+//
+// Engine.Read and Engine.Inspect read a Run while another process holds it: they take no lock,
+// write nothing, recover nothing and never call the runtime. Read replays the complete
+// records of the journal (an incomplete trailing record that another process is appending is
+// ignored and left in place, corruption in the middle of the journal is an error) and reads the
+// manifest with its size and hash verified. Inspect adds the decoded evidence that events refer
+// to, every log with its size and every worktree round with its HEAD, its changes (a read-only
+// workspace.Status), the candidate that preserves it and whether it holds changes that nothing
+// preserves (R-WS-07). The command line reads the state directory through StateRoot.
+//
 // # The runtime
 //
 // An engine has one agent runtime for every role (M1a; several arrive in M5).
@@ -427,6 +466,11 @@ type Options struct {
 	// independent of GitEnv, which is the environment of Git itself. Empty gives the
 	// commands an empty environment.
 	CommandEnv []string
+	// PollInterval is the interval at which the control loop of a Run that Execute drives
+	// looks for a cancellation request that another process wrote into the Run directory
+	// (Engine.Cancel, storage.RequestCancel), counted on After. Zero means one second. A
+	// negative value is an error.
+	PollInterval time.Duration
 
 	// createLogErr, when set, is asked before the control loop creates a Turn
 	// log, with the Run-relative path of the log; a non-nil error stands for a
@@ -464,6 +508,8 @@ type Engine struct {
 	plannerRuntime func(plan []byte) (agent.Runtime, error)
 	// commandEnv is a copy of Options.CommandEnv.
 	commandEnv []string
+	// pollInterval is Options.PollInterval with its default applied.
+	pollInterval time.Duration
 
 	createLogErr      func(rel string) error
 	integrationHook   func(stage integrationStage, phase domain.PhaseID) error
@@ -476,6 +522,9 @@ func New(opts Options) (*Engine, error) {
 	if !filepath.IsAbs(opts.StateRoot) {
 		return nil, fmt.Errorf("engine: the state root %q is not an absolute path", opts.StateRoot)
 	}
+	if opts.PollInterval < 0 {
+		return nil, fmt.Errorf("engine: the poll interval %s is negative", opts.PollInterval)
+	}
 	e := &Engine{
 		stateRoot:         filepath.Clean(opts.StateRoot),
 		runtime:           opts.Runtime,
@@ -487,6 +536,7 @@ func New(opts Options) (*Engine, error) {
 		maxLog:            opts.MaxLogBytes,
 		plannerRuntime:    opts.PlannerRuntime,
 		commandEnv:        slices.Clone(opts.CommandEnv),
+		pollInterval:      opts.PollInterval,
 		createLogErr:      opts.createLogErr,
 		integrationHook:   opts.integrationHook,
 		recordVersions:    opts.recordVersions,
@@ -497,6 +547,9 @@ func New(opts Options) (*Engine, error) {
 	}
 	if e.after == nil {
 		e.after = time.After
+	}
+	if e.pollInterval == 0 {
+		e.pollInterval = defaultPollInterval
 	}
 	if e.rand == nil {
 		e.rand = rand.Reader

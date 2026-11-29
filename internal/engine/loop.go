@@ -38,6 +38,8 @@ const (
 	reqStart
 	reqAwait
 	reqCancel
+	reqCancelRun
+	reqResume
 	reqExecute
 	reqHold
 	reqClose
@@ -120,6 +122,14 @@ type loop struct {
 	// limit refused, and a missing environment that stops the dispatch (driver.go).
 	// None of it is needed to replay the journal.
 	sched scheduling
+	// cancel is the cancellation that is under way, nil when there is none; poll is
+	// the timer that asks, every Options.PollInterval, whether another process
+	// requested one (nil until the first Execute); cancelRefused is the last reason
+	// that a request found by the poll was refused for, so that it is logged once
+	// (cancel.go).
+	cancel        *cancellation
+	poll          <-chan time.Time
+	cancelRefused string
 
 	desc    agent.Description // what the runtime reported about itself
 	hasDesc bool              // desc is set
@@ -202,10 +212,12 @@ func (e *Engine) startRunWithPlan(id domain.RunID, store *storage.Store, state p
 	return newRun(l)
 }
 
-// run is the loop. It serves requests, worker results and job results one at a
-// time until a Close finds no worker and no job left (or the Run failed), or a
-// forced stop arrives. After each of them, when Execute has started the workflow
-// driver, the driver takes what steps the change allows (advance).
+// run is the loop. It serves requests, worker results, job results and the poll
+// timer one at a time until a Close finds no worker and no job left (or the Run
+// failed), or a forced stop arrives. After each of them a cancellation that is under
+// way is completed when nothing runs any more (stepCancel), and, when Execute has
+// started the workflow driver, the driver takes what steps the change allows
+// (advance).
 func (l *loop) run() {
 	for {
 		select {
@@ -215,10 +227,13 @@ func (l *loop) run() {
 			l.handleResult(res)
 		case res := <-l.jobs:
 			l.handleJob(res)
+		case <-l.poll:
+			l.pollFired()
 		case <-l.force:
 			l.finish()
 			return
 		}
+		l.stepCancel()
 		if l.driving {
 			l.advance()
 		}
@@ -249,6 +264,7 @@ func (l *loop) finish() {
 		w <- reply{err: waitErr}
 	}
 	l.executing = nil
+	l.answerCancel(waitErr)
 	l.exit.err = err
 	close(l.done)
 }
@@ -273,6 +289,7 @@ func (l *loop) fail(what string, cause error) error {
 			w <- reply{err: l.failedErr()}
 		}
 		l.executing = nil
+		l.answerCancel(l.failedErr())
 	}
 	return l.failedErr()
 }
@@ -310,6 +327,10 @@ func (l *loop) handle(req request) {
 		l.await(req)
 	case reqCancel:
 		req.reply <- reply{err: l.cancelAttempt(req.attempt)}
+	case reqCancelRun:
+		l.beginCancel(req.reply)
+	case reqResume:
+		req.reply <- reply{err: l.resume()}
 	case reqExecute:
 		l.execute(req)
 	case reqHold:
@@ -523,6 +544,8 @@ func (l *loop) startAttempt(req request) reply {
 		return reply{err: l.failedErr()}
 	case l.closing:
 		return reply{err: ErrClosed}
+	case l.cancel != nil:
+		return reply{err: ErrCancelling}
 	}
 	contract, ok := contractFor(spec.Role)
 	if !ok {
@@ -1184,8 +1207,9 @@ func (l *loop) handleResult(res workerResult) {
 	// was its last execution, unless the driver follows this result: it settles the
 	// Phases of a Run in Executing first (the event that the end of an Attempt calls
 	// for) and then decides on the limit itself, after a missing environment that it
-	// has to report, which outranks the limit (stepIdle).
-	if res.final() && l.sched.environment == nil && !l.driverSettles() {
+	// has to report, which outranks the limit (stepIdle). Nothing but the completion
+	// events of the Attempts is committed while a cancellation is under way.
+	if res.final() && l.sched.environment == nil && l.cancel == nil && !l.driverSettles() {
 		l.checkRunTime(l.eng.clock())
 	}
 }

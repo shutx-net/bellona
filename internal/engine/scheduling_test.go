@@ -1024,11 +1024,13 @@ func TestUnknownOutcomeDuringTheSetupOfAnotherPhasePreventsItsLaunch(t *testing.
 	}
 }
 
-// A Run opened after a crash that left an Implementer Scheduled or Running is left alone:
-// no other Phase is dispatched, the Implementer is not launched again, and the Run is
-// neither suspended nor blocked. The reconciliation of the Attempt is not a step of the
-// driver (invariant 11).
-func TestScheduleLeavesACrashedImplementerAttemptToTheReconciliation(t *testing.T) {
+// A Run opened after a crash that left Implementers Scheduled or Running is never launched
+// again (invariant 11): Execute marks each Attempt Unknown (row attempt-10) and nothing
+// else, no other Phase is dispatched and no Implementer is started again; the Phases are
+// suspended to RecoveryRequired (phase-19) and, once nothing runs, the Run (run-24,
+// unknown_outcome). The reconciliation that resumes it is M3 (resume_test.go examines the
+// events in detail).
+func TestScheduleMarksACrashedImplementerAttemptUnknownAndNeverLaunchesItAgain(t *testing.T) {
 	started := make(chan fake.Call, 2)
 	gate := make(chan struct{})
 	rt := fakeRuntime(func(fake.Call) fake.Behavior {
@@ -1065,14 +1067,24 @@ func TestScheduleLeavesACrashedImplementerAttemptToTheReconciliation(t *testing.
 	if len(rep.UncertainAttempts) != 2 {
 		t.Errorf("Open reports the uncertain Attempts %v, want both", rep.UncertainAttempts)
 	}
+	if got := len(readEvents(t, runDir)); got != events {
+		t.Errorf("Open committed %d events: it never launches, resumes or marks an Attempt", got-events)
+	}
 	s := execute(t, reopened)
 
-	if rt.Starts() != 2 || len(readEvents(t, runDir)) != events {
-		t.Errorf("%d executions were started and the journal has %d events (it had %d): the driver must leave the Attempts alone",
-			rt.Starts(), len(readEvents(t, runDir)), events)
+	if rt.Starts() != 2 {
+		t.Errorf("%d executions were started, want only the first two", rt.Starts())
 	}
-	if s.Run.State != domain.RunStateExecuting || len(s.Run.Suspensions) != 0 {
-		t.Errorf("the Run is %s with %+v, want Executing and idle", s.Run.State, s.Run.Suspensions)
+	if got := len(readEvents(t, runDir)) - events; got != 5 {
+		t.Errorf("Execute committed %d events, want 5: two AttemptOutcomeUnknown, two PhaseSuspended and RunSuspended", got)
+	}
+	for _, a := range left {
+		if got, _ := s.Attempt(a); got.State != domain.AttemptStateUnknown {
+			t.Errorf("the Attempt %s is %s, want Unknown", a, got.State)
+		}
+	}
+	if s.Run.State != domain.RunStateRecoveryRequired || suspension(t, s).Reason != domain.SuspendReasonUnknownOutcome {
+		t.Errorf("the Run is %s with %+v, want RecoveryRequired with unknown_outcome", s.Run.State, s.Run.Suspensions)
 	}
 }
 

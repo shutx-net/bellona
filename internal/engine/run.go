@@ -196,6 +196,16 @@ func (r *Run) AwaitAttempt(ctx context.Context, id domain.AttemptID) (projection
 // caller's wait: when it ends, Execute returns ctx.Err() and the loop goes on
 // driving until Close. Cancelling the Run is a separate operation.
 //
+// Two things come before every step of the driver. A cancellation request that another
+// process wrote into the Run directory is looked for when Execute starts and then every
+// Options.PollInterval, and a request found cancels the Run as Cancel does (cancel.go); while
+// a cancellation is under way, the driver takes no step and Execute waits for RunCancelled. And
+// an Attempt that a crash left Scheduled or Running, with no execution in this handle, is
+// never launched again (invariant 11): Execute commits AttemptOutcomeUnknown for it (row
+// attempt-10), its Phase is suspended to RecoveryRequired and the Run, once nothing runs, to
+// RecoveryRequired with the reason unknown_outcome (rows phase-19 and run-24). The
+// reconciliation that resumes such a Run is M3.
+//
 // It refuses a Run without a repository, or an engine without Git, with
 // ErrNoRepository; a frozen policy that M1b cannot honour with ErrNotAvailable
 // (checkAvailable); a closed handle with ErrClosed and a failed one with an error
@@ -204,6 +214,54 @@ func (r *Run) AwaitAttempt(ctx context.Context, id domain.AttemptID) (projection
 func (r *Run) Execute(ctx context.Context) (projection.State, error) {
 	rep, err := r.call(ctx, request{kind: reqExecute})
 	return rep.state, err
+}
+
+// Resume continues a Blocked Run (SPEC §6.3, row run-23): it commits RunResumed to the resume
+// state that the suspension recorded. It says nothing about the cause: the user fixed the
+// environment, or amended a limit, and a Run whose cause persists is blocked again by the
+// next Execute, which is how a baseline that still fails, a setup that still fails, a plan
+// that is still invalid or a limit that is still used up are reported again (SPEC §6.3). When
+// the handle already drives the Run (an Execute was called), the driver follows the event and
+// the Run goes on without a second call.
+//
+// What M1b cannot continue is refused with ErrNotAvailable, committing nothing: a Run in
+// RecoveryRequired (the reconciliation of an uncertain outcome is M3), in WaitingForUser (the
+// answer to a question is M2) and in WaitingApproval (plan approval is M2). A Run that is
+// Completed or Cancelled returns ErrTerminal. A Run in any other state is not suspended, so
+// there is nothing to resume and Resume does nothing and returns nil. It returns ErrClosed after
+// Close, ErrCancelling while the Run is being cancelled, and an error wrapping ErrRunFailed
+// after a storage failure.
+func (r *Run) Resume(ctx context.Context) error {
+	_, err := r.call(ctx, request{kind: reqResume})
+	return err
+}
+
+// resume serves a Resume request.
+func (l *loop) resume() error {
+	switch s := l.state.Run.State; {
+	case l.failed != nil:
+		return l.failedErr()
+	case l.closing:
+		return ErrClosed
+	case l.cancel != nil:
+		return ErrCancelling
+	case s.Terminal():
+		return ErrTerminal
+	case s == domain.RunStateRecoveryRequired:
+		return fmt.Errorf("%w: a Run in RecoveryRequired waits for the reconciliation of its uncertain outcome, which is M3", ErrNotAvailable)
+	case s == domain.RunStateWaitingForUser:
+		return fmt.Errorf("%w: a Run in WaitingForUser waits for the answer to a question, which is M2", ErrNotAvailable)
+	case s == domain.RunStateWaitingApproval:
+		return fmt.Errorf("%w: a Run in WaitingApproval waits for the approval of its plan, which is M2", ErrNotAvailable)
+	case s != domain.RunStateBlocked:
+		return nil // not suspended: there is nothing to resume
+	}
+	n := len(l.state.Run.Suspensions)
+	if n == 0 {
+		return fmt.Errorf("%w: the Run is Blocked and records no suspension", ErrInconsistentRun)
+	}
+	_, err := l.commit(domain.RunResumed{To: l.state.Run.Suspensions[n-1].ResumeState}, nil)
+	return err
 }
 
 // cancelAttempt asks the worker of a running Attempt to cancel its execution
