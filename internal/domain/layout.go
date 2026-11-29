@@ -8,6 +8,17 @@ import (
 
 // Run-relative layout of SPEC §12. Storage, the manifest and the engine share
 // it so that no package other than storage needs to import storage.
+//
+// M1b adds the frozen hand-written plan (PlanInputPath), the cancellation
+// request that another process writes (CancelRequestPath), the Run-level
+// verification evidence under VerificationDir and the evidence of one Attempt
+// under attempts/<attempt-id>/evidence. Every run of a command gets a directory
+// with a four-digit run number, because storage creates logs exclusively and
+// artifacts are immutable: a rerun after a resume, or after a job that Close
+// cancelled, never collides with the files of an earlier run. The engine picks
+// the smallest free number. Below the run number of an Attempt lie the scope
+// report (scope.json) and the directory checks/, which holds one directory per
+// check, so that no command name can collide with the scope report.
 const (
 	TaskPath       = "task.json"
 	ManifestPath   = "manifest.json"
@@ -18,7 +29,34 @@ const (
 	DefinitionsDir = "definitions"
 	LogsDir        = "logs"
 	WorktreesDir   = "worktrees"
+
+	// PlanInputPath is the hand-written plan that the engine froze when it
+	// created the Run, so that a resumed Run never rereads the user's file.
+	PlanInputPath = DefinitionsDir + "/plan.json"
+	// CancelRequestPath is the file that another process writes to ask for
+	// cancellation (SPEC §15). It is reserved: the request is never an artifact.
+	CancelRequestPath = "cancel-request.json"
+	// VerificationDir holds the Run-level evidence: baseline checks, final
+	// checks and workspace setup.
+	VerificationDir = "verification"
 )
+
+// The names of the Bellona-managed worktrees, relative to the Run's workspace
+// root. They are file system names, never Run-relative artifact paths.
+const (
+	// IntegrationWorktree is the worktree of the integration line: the Planner
+	// Attempt, workspace setup and the baseline checks run there.
+	IntegrationWorktree = "integration"
+	// FinalWorktree is the fresh worktree at the final integration commit, where
+	// final verification runs.
+	FinalWorktree = "final"
+)
+
+// PhaseWorktree returns the name of the worktree of one Phase of a plan
+// revision: rev-<revision, four digits>/<phase-id>.
+func PhaseWorktree(revision int, id PhaseID) string {
+	return fmt.Sprintf("rev-%04d/%s", revision, id)
+}
 
 // RoleDefinitionPath returns the path of the frozen definition of role r:
 // definitions/roles/<role>.md.
@@ -43,6 +81,13 @@ func AttemptDir(id AttemptID) string {
 // writes with the launch intent: attempts/<attempt-id>/attempt.json (SPEC §8).
 func AttemptBindingPath(id AttemptID) string {
 	return AttemptDir(id) + "/attempt.json"
+}
+
+// AttemptInputPath returns the path of the fixed input of an Attempt, which the
+// engine writes with the launch intent: attempts/<attempt-id>/input.json
+// (R-CTX-02).
+func AttemptInputPath(id AttemptID) string {
+	return AttemptDir(id) + "/input.json"
 }
 
 // TurnDir returns the directory of one Turn of an Attempt:
@@ -124,19 +169,143 @@ func IsTurnLogPath(p string) bool {
 	return false
 }
 
+// The largest run number that a check directory can name: the number has four
+// digits.
+const maxRunNumber = 9999
+
+// candidateChecksDir is the directory, below the run number of an Attempt's
+// evidence, that holds one directory per check. It keeps the checks apart from
+// scope.json, so that a command with any valid name (scope.json is one) has a
+// path of its own.
+const candidateChecksDir = "checks"
+
+// ScopeReportPath returns the path of the scope report of the run-th scope
+// inspection of an Attempt:
+// attempts/<attempt-id>/evidence/<run, four digits>/scope.json.
+func ScopeReportPath(id AttemptID, run int) string {
+	return fmt.Sprintf("%s/evidence/%04d/scope.json", AttemptDir(id), run)
+}
+
+// IsScopeReportPath reports whether p is exactly ScopeReportPath(id, n) for a
+// run number n from 1 to 9999. A spelling that differs from the canonical path,
+// such as an unpadded or signed number, is not accepted.
+func IsScopeReportPath(id AttemptID, p string) bool {
+	rest, found := strings.CutPrefix(p, AttemptDir(id)+"/evidence/")
+	if !found {
+		return false
+	}
+	number, found := strings.CutSuffix(rest, "/scope.json")
+	if !found {
+		return false
+	}
+	n, err := strconv.Atoi(number)
+	return err == nil && n >= 1 && n <= maxRunNumber && ScopeReportPath(id, n) == p
+}
+
+// CandidateCheckDir returns the directory of the run-th run of a check against
+// the candidate of an Attempt:
+// attempts/<attempt-id>/evidence/<run, four digits>/checks/<check>. The checks
+// lie one level below the run number, so that no check name can equal the scope
+// report of the same run (ScopeReportPath), whatever the name is.
+func CandidateCheckDir(id AttemptID, run int, check string) string {
+	return fmt.Sprintf("%s/evidence/%04d/%s/%s", AttemptDir(id), run, candidateChecksDir, check)
+}
+
+// BaselineCheckDir returns the directory of the run-th run of a baseline check:
+// verification/baseline/<run, four digits>/<check>.
+func BaselineCheckDir(run int, check string) string {
+	return fmt.Sprintf("%s/baseline/%04d/%s", VerificationDir, run, check)
+}
+
+// FinalCheckDir returns the directory of the run-th run of a final check:
+// verification/final/<run, four digits>/<check>.
+func FinalCheckDir(run int, check string) string {
+	return fmt.Sprintf("%s/final/%04d/%s", VerificationDir, run, check)
+}
+
+// SetupDir returns the directory of the run-th run of a workspace setup command
+// in a worktree: verification/setup/<worktree>/<run, four digits>/<command>.
+// The worktree is one of the worktree names (IntegrationWorktree, FinalWorktree
+// or PhaseWorktree), so it may hold a slash.
+func SetupDir(worktree string, run int, command string) string {
+	return fmt.Sprintf("%s/setup/%s/%04d/%s", VerificationDir, worktree, run, command)
+}
+
+// CheckEvidenceName is the file name of the evidence record in a directory of
+// one run of a named command.
+const CheckEvidenceName = "evidence.json"
+
+// CheckEvidencePath returns the path of the evidence record in the directory
+// dir of one run of a command (one of the directories above): dir/evidence.json.
+func CheckEvidencePath(dir string) string {
+	return dir + "/" + CheckEvidenceName
+}
+
+// CheckLogPath returns the path of one log in the directory dir of one run of a
+// command: dir/stdout.log or dir/stderr.log. The name is LogStdout or LogStderr:
+// a command has no events log.
+func CheckLogPath(dir string, name LogName) string {
+	return dir + "/" + string(name)
+}
+
+// checkFile returns the last segment of p when p names a file in the directory
+// of one run of a command: a path with at least one directory segment below
+// verification/, or at least one directory segment below
+// attempts/<segment>/evidence/<segment>/checks/, and no empty segment. Only the
+// shape is checked, like IsTurnLogPath, so that a path that merely resembles one
+// is reserved as well. Neither the evidence directory of an Attempt itself
+// (attempts/<segment>/evidence/<file>) nor the scope report
+// (attempts/<segment>/evidence/<segment>/scope.json) is such a place.
+func checkFile(p string) (name string, ok bool) {
+	parts := strings.Split(p, "/")
+	for _, part := range parts {
+		if part == "" {
+			return "", false
+		}
+	}
+	switch {
+	case parts[0] == VerificationDir && len(parts) >= 3:
+	case parts[0] == "attempts" && len(parts) >= 7 && parts[2] == "evidence" && parts[4] == candidateChecksDir:
+	default:
+		return "", false
+	}
+	return parts[len(parts)-1], true
+}
+
+// IsCheckEvidencePath reports whether p names the evidence record of one run of
+// a command: its last segment is evidence.json, and it lies under verification/
+// or under attempts/<segment>/evidence/<segment>/checks/. Only the shape is
+// checked.
+func IsCheckEvidencePath(p string) bool {
+	name, ok := checkFile(p)
+	return ok && name == CheckEvidenceName
+}
+
+// IsCheckLogPath reports whether p names a log of one run of a command: its last
+// segment is stdout.log or stderr.log, and it lies under verification/ or under
+// attempts/<segment>/evidence/<segment>/checks/. Only the shape is checked. These
+// logs are reserved like the Turn logs: the engine fills them while the command
+// runs, so no event refers to them and storage never finalizes an artifact there.
+func IsCheckLogPath(p string) bool {
+	name, ok := checkFile(p)
+	return ok && (LogName(name) == LogStdout || LogName(name) == LogStderr)
+}
+
 // IsReservedPath reports whether p names a file or directory that the engine
 // owns and that is never an artifact: the journal, the snapshot, the lock
-// file, everything under logs and worktrees, and the three logs of a Turn (see
-// IsTurnLogPath). The Turn logs live in the Turn directory beside output.json
-// and turn.json, but the log writers of the engine fill them while the Turn
-// runs, so no event can refer to them and storage never finalizes an artifact
-// there.
+// file, the cancellation request, everything under logs and worktrees, the
+// three logs of a Turn (see IsTurnLogPath) and the two logs of a run of a
+// command (see IsCheckLogPath). The Turn logs live in the Turn directory beside
+// output.json and turn.json, but the log writers of the engine fill them while
+// the Turn runs, so no event can refer to them and storage never finalizes an
+// artifact there. The same holds for the logs of a command. The evidence record
+// beside them is an artifact: it is written once, when the command has ended.
 func IsReservedPath(p string) bool {
 	switch p {
-	case EventsPath, SnapshotPath, LockPath:
+	case EventsPath, SnapshotPath, LockPath, CancelRequestPath:
 		return true
 	}
-	if IsTurnLogPath(p) {
+	if IsTurnLogPath(p) || IsCheckLogPath(p) {
 		return true
 	}
 	first, _, _ := strings.Cut(p, "/")

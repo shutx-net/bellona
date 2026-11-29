@@ -329,6 +329,12 @@ func TestDecodeRejectsInvalidValues(t *testing.T) {
 		{"protected path dot dot", ver(`"protectedPaths":["../x"]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/0"},
 		{"protected path inner dot dot", ver(`"protectedPaths":["a/../b"]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/0"},
 		{"protected path trailing dot dot", ver(`"protectedPaths":["a/.."]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/0"},
+		{"protected path negation", ver(`"protectedPaths":["!a"]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/0"},
+		{"protected path empty segment", ver(`"protectedPaths":["ok","a//b"]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/1"},
+		{"protected path trailing slash", ver(`"protectedPaths":["a/"]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/0"},
+		{"protected path dot segment", ver(`"protectedPaths":["./a"]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/0"},
+		{"protected path double star in a segment", ver(`"protectedPaths":["a**b"]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/0"},
+		{"protected path too long", ver(`"protectedPaths":["` + strings.Repeat("a", 1025) + `"]`), strictjson.ErrInvalidValue, "/verification/protectedPaths/0"},
 
 		{"setup name", ws(`"setup":["deps","Bad Name"]`), strictjson.ErrInvalidValue, "/workspace/setup/1"},
 		{"setup duplicate", ws(`"setup":["deps","deps"]`), strictjson.ErrInvalidValue, "/workspace/setup/1"},
@@ -368,6 +374,66 @@ func TestDecodeRejectsEmptyStringMembers(t *testing.T) {
 	}
 }
 
+// TestProtectedPathsGrammar checks that verification.protectedPaths accepts
+// exactly the change-scope grammar of SPEC §8, through Decode and through
+// Validate, and that an error names the entry that failed.
+func TestProtectedPathsGrammar(t *testing.T) {
+	for _, accepted := range [][]string{
+		{"**/*_test.go"}, {"internal/**"}, {"a/*.go"}, {"**/*_test.go", "internal/**", "a/*.go"}, {"Makefile", "go.mod"},
+	} {
+		cfg := Config{SchemaVersion: SchemaVersion, Verification: Verification{ProtectedPaths: accepted}}
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("Validate rejected %q: %v", accepted, err)
+		}
+		for _, p := range accepted {
+			if _, err := domain.ParseScopePattern(p); err != nil {
+				t.Errorf("the grammar rejects %q, which the configuration accepts: %v", p, err)
+			}
+		}
+	}
+	for _, rejected := range []string{"/a", "a/../b", "../a", "!a", "a//b", "a/", "a**b", "./a", ".", "", `a\b`, "a\x00b", "a\xffb"} {
+		cfg := Config{SchemaVersion: SchemaVersion, Verification: Verification{ProtectedPaths: []string{"ok/**", rejected}}}
+		err := cfg.Validate()
+		if !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, strictjson.ErrInvalidValue) {
+			t.Errorf("Validate(%q) = %v, want ErrInvalidConfig and strictjson.ErrInvalidValue", rejected, err)
+			continue
+		}
+		var se *strictjson.Error
+		if !errors.As(err, &se) || se.Pointer != "/verification/protectedPaths/1" {
+			t.Errorf("Validate(%q): error %v does not name /verification/protectedPaths/1", rejected, err)
+		}
+		if _, perr := domain.ParseScopePattern(rejected); perr == nil {
+			t.Errorf("the grammar accepts %q, which the configuration rejects", rejected)
+		}
+	}
+	// The grammar error is the reason in the detail of the error.
+	cfg := Config{SchemaVersion: SchemaVersion, Verification: Verification{ProtectedPaths: []string{"a**b"}}}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "**") {
+		t.Errorf("the error does not say why the pattern is rejected: %v", err)
+	}
+}
+
+// TestCommandNamesFollowTheDomainRule checks that the names that
+// domain.ValidateCommandName accepts are the names that configuration accepts,
+// in every place that lists or defines a command, and that the messages still
+// quote the pattern.
+func TestCommandNamesFollowTheDomainRule(t *testing.T) {
+	for _, name := range []string{"a", "0", "lint", "go.test-1_x", strings.Repeat("a", 64), "Lint", "-x", "a/b", "", strings.Repeat("a", 65), "a b", ".x"} {
+		want := domain.ValidateCommandName(name) == nil
+		defined := Config{SchemaVersion: SchemaVersion, Commands: map[string]Command{name: {Argv: []string{"x"}}}}
+		listed := Config{SchemaVersion: SchemaVersion, Verification: Verification{RequiredChecks: []string{name}}}
+		for what, cfg := range map[string]Config{"commands key": defined, "requiredChecks": listed} {
+			err := cfg.Validate()
+			if (err == nil) != want {
+				t.Errorf("%s %q: Validate = %v, domain says accepted=%v", what, name, err, want)
+			}
+			if err != nil && !strings.Contains(err.Error(), domain.CommandNamePattern) {
+				t.Errorf("%s %q: the message does not quote the pattern: %v", what, name, err)
+			}
+		}
+	}
+}
+
 func TestDecodeAccepts(t *testing.T) {
 	tests := []struct{ name, in string }{
 		{"schema version only", doc("")},
@@ -387,6 +453,7 @@ func TestDecodeAccepts(t *testing.T) {
 		{"evaluator subagents readOnly", agent("evaluator", `"subagents":"readOnly"`)},
 		{"implementer extras", agent("implementer", `"scopeEnforcement":"host","allowedCommands":["fmt"],"env":["GOFLAGS","HOME_X"]`)},
 		{"protected path pattern", ver(`"protectedPaths":["**/*_test.go","docs/**","a..b/c"]`)},
+		{"protected path grammar", ver(`"protectedPaths":["**/*_test.go","internal/**","a/*.go","**","Makefile",".github/**"]`)},
 		{"command name with dots", cmds(`"go.test-1_x":{"argv":["go","test"]}`)},
 		{"absolute root", ws(`"root":"/var/lib/bellona"`)},
 		{"false boolean", doc(`"execution":{"requirePlanApproval":false},"workspace":{"requireCleanRepository":false}`)},

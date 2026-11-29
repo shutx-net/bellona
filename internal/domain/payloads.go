@@ -452,6 +452,14 @@ func (p PlanAccepted) Validate() error {
 	return checkPhaseGraph("/phases", p.Phases)
 }
 
+// ValidatePhaseGraph validates the Phase definitions of a plan revision with the
+// rules of PlanAccepted: one to 256 Phases with distinct valid IDs, each
+// dependency naming another listed Phase, none repeated, and no cycle. The
+// pointers of its errors read like those of PlanAccepted, starting at /phases.
+func ValidatePhaseGraph(phases []PhaseDefinition) error {
+	return checkPhaseGraph("/phases", phases)
+}
+
 // checkPhaseGraph validates the Phase definitions of a plan revision.
 func checkPhaseGraph(pointer string, phases []PhaseDefinition) error {
 	if n := len(phases); n < 1 || n > maxPlanPhases {
